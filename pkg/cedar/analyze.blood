@@ -1,0 +1,495 @@
+namespace cedar
+
+/// Finite authorization domain over which policies are exhaustively analyzed.
+@derive(Eq, Show)
+pub struct AnalysisDomain {
+    pub principals: Vec<EntityUid>
+    pub actions: Vec<EntityUid>
+    pub resources: Vec<EntityUid>
+    pub contexts: Vec<Vec<ValueEntry>>
+    pub store: EntityStore
+}
+
+/// Build an `AnalysisDomain` using all entities in `store` as candidate
+/// principals and resources. Defaults `contexts` to `[[]]` if empty.
+pub fn AnalysisDomain.from_store(
+    store: EntityStore,
+    actions: Vec<EntityUid>,
+    contexts: Vec<Vec<ValueEntry>>,
+) -> AnalysisDomain {
+    let principals: Vec<EntityUid> = []
+    let resources: Vec<EntityUid> = []
+    for ent in store.entities {
+        principals.push(ent.uid.clone())
+        resources.push(ent.uid.clone())
+    }
+    let effective_contexts: Vec<Vec<ValueEntry>> = if contexts.is_empty() {
+        [[]]
+    } else {
+        contexts.clone()
+    }
+    AnalysisDomain {
+        principals: move principals,
+        actions: actions.clone(),
+        resources: move resources,
+        contexts: move effective_contexts,
+        store: store.clone(),
+    }
+}
+
+/// Filter restricting which `(principal, action, resource)` triples in an
+/// `AnalysisDomain` are checked by invariant verification.
+@derive(Eq, Show)
+pub struct RequestFilter {
+    pub principal_type: Option<Path>
+    pub principal_uid: Option<EntityUid>
+    pub action_uid: Option<EntityUid>
+    pub resource_type: Option<Path>
+    pub resource_uid: Option<EntityUid>
+}
+
+/// Unconstrained `RequestFilter` matching every request in a domain.
+pub fn RequestFilter.any() -> RequestFilter {
+    RequestFilter {
+        principal_type: .None,
+        principal_uid: .None,
+        action_uid: .None,
+        resource_type: .None,
+        resource_uid: .None,
+    }
+}
+
+/// Outcome of an exhaustive finite-domain invariant check.
+@derive(Eq, Show)
+pub enum InvariantVerdict {
+    Proved { checked: u64 }
+    Violated { counterexample: Request, response: AuthResponse, checked: u64 }
+}
+
+/// Single request whose authorization decision changed between two policy sets.
+@derive(Eq, Show)
+pub struct DiffExample {
+    pub request: Request
+    pub old_response: AuthResponse
+    pub new_response: AuthResponse
+}
+
+/// Complete differential analysis report comparing an old and new `PolicySet`.
+@derive(Eq, Show)
+pub struct PolicyDiffReport {
+    pub total_checked: u64
+    pub unchanged_allow: u64
+    pub unchanged_deny: u64
+    pub newly_allowed: Vec<DiffExample>
+    pub newly_denied: Vec<DiffExample>
+}
+
+/// True when `old_set` and `new_set` produce identical decisions across the entire domain.
+pub fn PolicyDiffReport.is_equivalent(r: PolicyDiffReport) -> bool {
+    r.newly_allowed.is_empty() && r.newly_denied.is_empty()
+}
+
+/// True when `new_set` never allows a request that `old_set` denied (no privilege escalations).
+pub fn PolicyDiffReport.is_no_more_permissive(r: PolicyDiffReport) -> bool {
+    r.newly_allowed.is_empty()
+}
+
+/// True when `new_set` introduces no privilege escalations and revokes at least one previously allowed request.
+pub fn PolicyDiffReport.is_strictly_more_restrictive(r: PolicyDiffReport) -> bool {
+    r.newly_allowed.is_empty() && !r.newly_denied.is_empty()
+}
+
+priv fn an_effective_contexts(domain: AnalysisDomain) -> Vec<Vec<ValueEntry>> {
+    if domain.contexts.is_empty() {
+        [[]]
+    } else {
+        domain.contexts.clone()
+    }
+}
+
+priv fn an_match_principal_filter(filter: RequestFilter, p: EntityUid) -> bool {
+    if filter.principal_type is .Some(ty) {
+        if p.entity_type != ty {
+            return false
+        }
+    }
+    if filter.principal_uid is .Some(uid) {
+        if p != uid {
+            return false
+        }
+    }
+    true
+}
+
+priv fn an_match_action_filter(filter: RequestFilter, a: EntityUid) -> bool {
+    if filter.action_uid is .Some(uid) {
+        if a != uid {
+            return false
+        }
+    }
+    true
+}
+
+priv fn an_match_resource_filter(filter: RequestFilter, r: EntityUid) -> bool {
+    if filter.resource_type is .Some(ty) {
+        if r.entity_type != ty {
+            return false
+        }
+    }
+    if filter.resource_uid is .Some(uid) {
+        if r != uid {
+            return false
+        }
+    }
+    true
+}
+
+/// Exhaustively verify that NO request matching `filter` in `domain` is allowed.
+/// Returns `.Violated` with the first counterexample `Request` and full `AuthResponse` trace
+/// on the first `.Allow`; otherwise `.Proved { checked }`.
+pub fn verify_never_allow(
+    policies: PolicySet,
+    domain: AnalysisDomain,
+    filter: RequestFilter,
+) -> InvariantVerdict {
+    let contexts = an_effective_contexts(domain)
+    let checked: u64 = 0
+
+    for p in domain.principals {
+        if !an_match_principal_filter(filter, p) {
+            continue
+        }
+        for a in domain.actions {
+            if !an_match_action_filter(filter, a) {
+                continue
+            }
+            for r in domain.resources {
+                if !an_match_resource_filter(filter, r) {
+                    continue
+                }
+                for ctx in contexts {
+                    let req = Request {
+                        principal: p.clone(),
+                        action: a.clone(),
+                        resource: r.clone(),
+                        context: ctx.clone(),
+                    }
+                    checked += 1
+                    let resp = authorize(policies, domain.store, req)
+                    if resp.decision == .Allow {
+                        return .Violated {
+                            counterexample: move req,
+                            response: move resp,
+                            checked,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    .Proved { checked }
+}
+
+/// Exhaustively verify that EVERY request matching `filter` in `domain` is allowed.
+/// Returns `.Violated` with the first counterexample `Request` and full `AuthResponse` trace
+/// on the first `.Deny`; otherwise `.Proved { checked }`.
+pub fn verify_must_allow(
+    policies: PolicySet,
+    domain: AnalysisDomain,
+    filter: RequestFilter,
+) -> InvariantVerdict {
+    let contexts = an_effective_contexts(domain)
+    let checked: u64 = 0
+
+    for p in domain.principals {
+        if !an_match_principal_filter(filter, p) {
+            continue
+        }
+        for a in domain.actions {
+            if !an_match_action_filter(filter, a) {
+                continue
+            }
+            for r in domain.resources {
+                if !an_match_resource_filter(filter, r) {
+                    continue
+                }
+                for ctx in contexts {
+                    let req = Request {
+                        principal: p.clone(),
+                        action: a.clone(),
+                        resource: r.clone(),
+                        context: ctx.clone(),
+                    }
+                    checked += 1
+                    let resp = authorize(policies, domain.store, req)
+                    if resp.decision == .Deny {
+                        return .Violated {
+                            counterexample: move req,
+                            response: move resp,
+                            checked,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    .Proved { checked }
+}
+
+/// Exhaustively compare `old_set` vs `new_set` across `domain`, recording every
+/// privilege escalation (`Deny -> Allow` in `newly_allowed`) and every access
+/// revocation (`Allow -> Deny` in `newly_denied`).
+pub fn diff_policy_sets(
+    old_set: PolicySet,
+    new_set: PolicySet,
+    domain: AnalysisDomain,
+) -> PolicyDiffReport {
+    let contexts = an_effective_contexts(domain)
+    let total_checked: u64 = 0
+    let unchanged_allow: u64 = 0
+    let unchanged_deny: u64 = 0
+    let newly_allowed: Vec<DiffExample> = []
+    let newly_denied: Vec<DiffExample> = []
+
+    for p in domain.principals {
+        for a in domain.actions {
+            for r in domain.resources {
+                for ctx in contexts {
+                    let req = Request {
+                        principal: p.clone(),
+                        action: a.clone(),
+                        resource: r.clone(),
+                        context: ctx.clone(),
+                    }
+                    total_checked += 1
+                    let old_resp = authorize(old_set, domain.store, req)
+                    let new_resp = authorize(new_set, domain.store, req)
+                    match old_resp.decision {
+                        .Allow => {
+                            if new_resp.decision == .Allow {
+                                unchanged_allow += 1
+                            } else {
+                                newly_denied.push(DiffExample {
+                                    request: move req,
+                                    old_response: move old_resp,
+                                    new_response: move new_resp,
+                                })
+                            }
+                        }
+                        .Deny => {
+                            if new_resp.decision == .Deny {
+                                unchanged_deny += 1
+                            } else {
+                                newly_allowed.push(DiffExample {
+                                    request: move req,
+                                    old_response: move old_resp,
+                                    new_response: move new_resp,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    PolicyDiffReport {
+        total_checked,
+        unchanged_allow,
+        unchanged_deny,
+        newly_allowed: move newly_allowed,
+        newly_denied: move newly_denied,
+    }
+}
+
+/// Find every `Permit` policy index that NEVER contributes to an `.Allow` decision
+/// anywhere in `domain` (either never matched or always overridden by a `Forbid`).
+pub fn find_shadowed_permits(policies: PolicySet, domain: AnalysisDomain) -> Vec<u64> {
+    let n = policies.policies.len()
+    let total_permits: u64 = 0
+    for i in 0..n {
+        if policies.policies[i].effect == .Permit {
+            total_permits += 1
+        }
+    }
+    if total_permits == 0 {
+        return []
+    }
+
+    let contributed: Vec<bool> = Vec.filled(n, false)
+    let active_permits: u64 = 0
+    let contexts = an_effective_contexts(domain)
+
+    for p in domain.principals {
+        if active_permits == total_permits {
+            break
+        }
+        for a in domain.actions {
+            if active_permits == total_permits {
+                break
+            }
+            for r in domain.resources {
+                if active_permits == total_permits {
+                    break
+                }
+                for ctx in contexts {
+                    let req = Request {
+                        principal: p.clone(),
+                        action: a.clone(),
+                        resource: r.clone(),
+                        context: ctx.clone(),
+                    }
+                    let resp = authorize(policies, domain.store, req)
+                    if resp.decision == .Allow {
+                        for idx in resp.determining_policies {
+                            if idx < n && !contributed[idx] {
+                                contributed[idx] = true
+                                active_permits += 1
+                            }
+                        }
+                        if active_permits == total_permits {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let shadowed: Vec<u64> = []
+    for i in 0..n {
+        if policies.policies[i].effect == .Permit && !contributed[i] {
+            shadowed.push(i)
+        }
+    }
+    shadowed
+}
+
+priv fn an_push_path(mut out: std.bytes.Bytes, path: Path) {
+    for ns in path.namespaces {
+        out.push_str(ns)
+        out.push_str("::")
+    }
+    out.push_str(path.basename)
+}
+
+priv fn an_push_uid(mut out: std.bytes.Bytes, uid: EntityUid) {
+    an_push_path(mut out, uid.entity_type)
+    out.push_str("::\"")
+    for i in 0..uid.id.len() {
+        let b = uid.id.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn an_trace_id_for(resp: AuthResponse, idx: u64) -> Option<str> {
+    for tr in resp.traces {
+        if tr.index == idx {
+            return tr.id.clone()
+        }
+    }
+    .None
+}
+
+priv fn an_push_policy_list(mut out: std.bytes.Bytes, resp: AuthResponse) {
+    if resp.determining_policies.is_empty() {
+        out.push_str("none (default deny)")
+        return
+    }
+    for i in 0..resp.determining_policies.len() {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        let pidx = resp.determining_policies[i]
+        out.push_byte('#')
+        out.push_u64(pidx)
+        if an_trace_id_for(resp, pidx) is .Some(pid) {
+            out.push_str(" (@id(\"")
+            out.push_str(pid)
+            out.push_str("\"))")
+        }
+    }
+}
+
+priv fn an_push_diff_example(mut out: std.bytes.Bytes, ex: DiffExample) {
+    out.push_str("  - principal=")
+    an_push_uid(mut out, ex.request.principal)
+    out.push_str(", action=")
+    an_push_uid(mut out, ex.request.action)
+    out.push_str(", resource=")
+    an_push_uid(mut out, ex.request.resource)
+    if !ex.request.context.is_empty() {
+        out.push_str(", context={")
+        for i in 0..ex.request.context.len() {
+            if i > 0 {
+                out.push_str(", ")
+            }
+            out.push_str(ex.request.context[i].key)
+        }
+        out.push_byte('}')
+    }
+    out.push_str("\n    old: ")
+    out.push_str(if ex.old_response.decision == .Allow { "Allow" } else { "Deny" })
+    out.push_str(" [")
+    an_push_policy_list(mut out, ex.old_response)
+    out.push_str("] -> new: ")
+    out.push_str(if ex.new_response.decision == .Allow { "Allow" } else { "Deny" })
+    out.push_str(" [")
+    an_push_policy_list(mut out, ex.new_response)
+    out.push_str("]\n")
+}
+
+/// Format a `PolicyDiffReport` as a clean, human-readable summary of total
+/// checked requests, unchanged counts, regressions (`newly_allowed`), and
+/// revocations (`newly_denied`).
+pub fn format_diff_report(report: PolicyDiffReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Policy Diff Report (")
+    if report.is_equivalent() {
+        out.push_str("EQUIVALENT")
+    } else if report.is_strictly_more_restrictive() {
+        out.push_str("STRICTLY MORE RESTRICTIVE")
+    } else if report.newly_denied.is_empty() {
+        out.push_str("MORE PERMISSIVE / REGRESSION")
+    } else {
+        out.push_str("MIXED CHANGES / REGRESSION")
+    }
+    out.push_str(")\n")
+
+    out.push_str("Total checked: ")
+    out.push_u64(report.total_checked)
+    out.push_str("\nUnchanged allow: ")
+    out.push_u64(report.unchanged_allow)
+    out.push_str("\nUnchanged deny: ")
+    out.push_u64(report.unchanged_deny)
+    out.push_str("\nNewly allowed (regressions): ")
+    out.push_u64(report.newly_allowed.len())
+    out.push_str("\nNewly denied (revocations): ")
+    out.push_u64(report.newly_denied.len())
+    out.push_byte('\n')
+
+    if !report.newly_allowed.is_empty() {
+        out.push_str("\nRegressions (Deny -> Allow):\n")
+        for ex in report.newly_allowed {
+            an_push_diff_example(mut out, ex)
+        }
+    }
+
+    if !report.newly_denied.is_empty() {
+        out.push_str("\nRevocations (Allow -> Deny):\n")
+        for ex in report.newly_denied {
+            an_push_diff_example(mut out, ex)
+        }
+    }
+
+    out.to_str() ?? ""
+}

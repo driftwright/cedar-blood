@@ -1,0 +1,12 @@
+{
+  "principal": { "type": "PhotoFlash::User", "id": "alice" },
+  "action": { "type": "PhotoFlash::Action", "id": "viewPhoto" },
+  "resource": { "type": "PhotoFlash::Photo", "id": "sunset.jpg" },
+  "context": {
+    "network": {
+      "source_ip": { "__extn": { "fn": "ip", "arg": "10.24.0.15" } },
+      "authenticated": true
+    },
+    "quality_score": { "__extn": { "fn": "decimal", "arg": "0.95" } }
+  }
+}

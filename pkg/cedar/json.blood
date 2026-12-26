@@ -1,0 +1,596 @@
+namespace cedar
+
+/// Error raised when parsing Cedar JSON inputs (`entities.json`, `request.json`, or entity UIDs).
+@derive(Eq, Show)
+pub struct JsonError {
+    pub message: str
+}
+
+/// Construct a `JsonError` with the given human-readable message.
+pub fn JsonError.new(msg: str) -> JsonError {
+    JsonError { message: msg.clone() }
+}
+
+priv fn jsn_is_reserved_keyword(s: str) -> bool {
+    s == "true" || s == "false" || s == "if" || s == "then" || s == "else"
+        || s == "in" || s == "is" || s == "has" || s == "like"
+}
+
+priv fn jsn_is_valid_ident(s: str) -> bool {
+    if s.is_empty() || jsn_is_reserved_keyword(s) {
+        return false
+    }
+    let c0 = s.byte(0)
+    let first_ok = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_'
+    if !first_ok {
+        return false
+    }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn jsn_parse_type_path(s: str) -> Path fails { JsonError } {
+    if s.is_empty() {
+        fail JsonError.new("entity type cannot be empty")
+    }
+    let parts = s.split("::")
+    let count = parts.len()
+    if count == 0 {
+        fail JsonError.new("entity type cannot be empty")
+    }
+    for part in parts {
+        if !jsn_is_valid_ident(part) {
+            fail JsonError.new("invalid Cedar entity type `$s`")
+        }
+    }
+    let namespaces: Vec<str> = []
+    for i in 0..(count - 1) {
+        namespaces.push(parts[i].clone())
+    }
+    Path {
+        namespaces: move namespaces,
+        basename: parts[count - 1].clone(),
+    }
+}
+
+/// Parse a Cedar entity UID string such as `User::"alice"` or `PhotoFlash::Photo::"p1"`.
+pub fn parse_entity_uid_str(s: str) -> EntityUid fails { JsonError } {
+    let expr = parse_expr(s) catch {
+        ParseError { message, .. } => fail JsonError.new("invalid entity UID `$s`: $message")
+    }
+    match expr {
+        .EntityUid(uid) => uid
+        _ => fail JsonError.new("expected Cedar entity UID (e.g. `User::\"alice\"`), got `$s`")
+    }
+}
+
+priv fn jsn_parse_uid_obj(v: std.json.Value) -> EntityUid fails { JsonError } {
+    let .Object { keys, values } = v else {
+        fail JsonError.new("expected JSON object `{\"type\": ..., \"id\": ...}` for entity UID")
+    }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    let ty_opt: Option<str> = .None
+    let id_opt: Option<str> = .None
+    for i in 0..n {
+        let k = keys.get(i)
+        let val = values.get(i)
+        if k == "type" {
+            if ty_opt is .Some(_) {
+                fail JsonError.new("duplicate `type` field in entity UID object")
+            }
+            let .Str { value } = val else {
+                fail JsonError.new("entity UID `type` field must be a string")
+            }
+            ty_opt = .Some(value.clone())
+        } else if k == "id" {
+            if id_opt is .Some(_) {
+                fail JsonError.new("duplicate `id` field in entity UID object")
+            }
+            let .Str { value } = val else {
+                fail JsonError.new("entity UID `id` field must be a string")
+            }
+            id_opt = .Some(value.clone())
+        } else {
+            fail JsonError.new("unexpected field `$k` in entity UID object")
+        }
+    }
+    let .Some(ty_str) = ty_opt else {
+        fail JsonError.new("missing required `type` field in entity UID object")
+    }
+    let .Some(id_str) = id_opt else {
+        fail JsonError.new("missing required `id` field in entity UID object")
+    }
+    let entity_type = jsn_parse_type_path(ty_str)?
+    EntityUid { entity_type: move entity_type, id: move id_str }
+}
+
+priv fn jsn_parse_entity_uid(v: std.json.Value) -> EntityUid fails { JsonError } {
+    match v {
+        .Str { value } => parse_entity_uid_str(value)?
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            if n == 1 && keys.get(0) == "__entity" {
+                jsn_parse_uid_obj(values.get(0))?
+            } else {
+                jsn_parse_uid_obj(v)?
+            }
+        }
+        _ => fail JsonError.new("expected entity UID as string, `{\"type\", \"id\"}`, or `{\"__entity\": ...}`")
+    }
+}
+
+priv fn jsn_parse_extn(v: std.json.Value) -> Value fails { JsonError } {
+    let .Object { keys, values } = v else {
+        fail JsonError.new("`__extn` value must be a JSON object `{\"fn\": ..., \"arg\": ...}`")
+    }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    let fn_opt: Option<str> = .None
+    let arg_opt: Option<str> = .None
+    for i in 0..n {
+        let k = keys.get(i)
+        let val = values.get(i)
+        if k == "fn" {
+            if fn_opt is .Some(_) {
+                fail JsonError.new("duplicate `fn` field in `__extn` object")
+            }
+            let .Str { value } = val else {
+                fail JsonError.new("`__extn` `fn` field must be a string")
+            }
+            fn_opt = .Some(value.clone())
+        } else if k == "arg" {
+            if arg_opt is .Some(_) {
+                fail JsonError.new("duplicate `arg` field in `__extn` object")
+            }
+            let .Str { value } = val else {
+                fail JsonError.new("`__extn` `arg` field must be a string")
+            }
+            arg_opt = .Some(value.clone())
+        } else {
+            fail JsonError.new("unexpected field `$k` in `__extn` object")
+        }
+    }
+    let .Some(fn_name) = fn_opt else {
+        fail JsonError.new("missing required `fn` field in `__extn` object")
+    }
+    let .Some(arg_str) = arg_opt else {
+        fail JsonError.new("missing required `arg` field in `__extn` object")
+    }
+    if fn_name == "ip" {
+        let ip = IpAddr.parse(arg_str) catch {
+            ExtError { message } => fail JsonError.new("invalid `ip` extension argument `$arg_str`: $message")
+        }
+        return .Ip(ip)
+    }
+    if fn_name == "decimal" {
+        let dec = Decimal.parse(arg_str) catch {
+            ExtError { message } => fail JsonError.new("invalid `decimal` extension argument `$arg_str`: $message")
+        }
+        return .Dec(dec)
+    }
+    fail JsonError.new("unknown Cedar extension function `$fn_name`")
+}
+
+priv fn jsn_entries_has_key(entries: Vec<ValueEntry>, key: str) -> bool {
+    for e in entries {
+        if e.key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn jsn_parse_record_entries(v: std.json.Value, label: str) -> Vec<ValueEntry> fails { JsonError } {
+    let .Object { keys, values } = v else {
+        fail JsonError.new("expected JSON object for $label")
+    }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    let out: Vec<ValueEntry> = Vec.with_capacity<ValueEntry>(n)
+    for i in 0..n {
+        let k = keys.get(i)
+        if k == "__entity" || k == "__extn" {
+            fail JsonError.new("reserved key `$k` cannot appear as an attribute in $label")
+        }
+        if jsn_entries_has_key(out, k) {
+            fail JsonError.new("duplicate key `$k` in $label")
+        }
+        let val = jsn_parse_value(values.get(i))?
+        out.push(ValueEntry { key: k.clone(), value: move val })
+    }
+    out
+}
+
+priv fn jsn_parse_value(v: std.json.Value) -> Value fails { JsonError } {
+    match v {
+        .Null => fail JsonError.new("Cedar values cannot be JSON null")
+        .Bool { value } => .Bool(value)
+        .Number { value } => {
+            let .Some(n) = v.as_i64() else {
+                fail JsonError.new("Cedar Long requires an exact 64-bit integer, got `${value.text}`")
+            }
+            .Long(n)
+        }
+        .Str { value } => .Str(value.clone())
+        .List { items } => {
+            let vals: Vec<Value> = Vec.with_capacity<Value>(items.len())
+            for i in 0..items.len() {
+                vals.push(jsn_parse_value(items.get(i))?)
+            }
+            value_set_from(vals)
+        }
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            if n == 1 && keys.get(0) == "__entity" {
+                let uid = jsn_parse_uid_obj(values.get(0))?
+                return .Entity(move uid)
+            }
+            if n == 1 && keys.get(0) == "__extn" {
+                return jsn_parse_extn(values.get(0))?
+            }
+            let entries = jsn_parse_record_entries(v, "Cedar record")?
+            .Record(move entries)
+        }
+    }
+}
+
+priv fn jsn_parse_json_root(src: str) -> std.json.Value fails { JsonError } {
+    match try std.json.Value.parse(src) {
+        .Ok(v) => v
+        .Err(err) => fail JsonError.new("invalid JSON: ${err.format()}")
+    }
+}
+
+/// Parse an official Cedar `entities.json` array into an `EntityStore`.
+///
+/// Accepts `{"type": "...", "id": "..."}`, `{"__entity": {"type": "...", "id": "..."}}`,
+/// or `"Type::\"id\""` strings for `uid` and `parents`. Supports all Cedar JSON value
+/// encodings inside `attrs` (bool, exact i64, string, sets, records, `__entity`, and
+/// `__extn` for `ip` and `decimal`).
+pub fn parse_entities_json(src: str) -> EntityStore fails { JsonError } {
+    let root = jsn_parse_json_root(src)?
+    let .List { items } = root else {
+        fail JsonError.new("entities JSON root must be a JSON array")
+    }
+    let store = EntityStore.new()
+    for i in 0..items.len() {
+        let elem = items.get(i)
+        let .Object { keys, values } = elem else {
+            fail JsonError.new("entity entry at index $i must be a JSON object")
+        }
+        let n = std.num.min<u64>(keys.len(), values.len())
+        let uid_opt: Option<EntityUid> = .None
+        let attrs_opt: Option<Vec<ValueEntry>> = .None
+        let parents_opt: Option<Vec<EntityUid>> = .None
+        for j in 0..n {
+            let k = keys.get(j)
+            let val = values.get(j)
+            if k == "uid" {
+                if uid_opt is .Some(_) {
+                    fail JsonError.new("duplicate `uid` field in entity at index $i")
+                }
+                uid_opt = .Some(jsn_parse_entity_uid(val)?)
+            } else if k == "attrs" {
+                if attrs_opt is .Some(_) {
+                    fail JsonError.new("duplicate `attrs` field in entity at index $i")
+                }
+                attrs_opt = .Some(jsn_parse_record_entries(val, "entity `attrs`")?)
+            } else if k == "parents" {
+                if parents_opt is .Some(_) {
+                    fail JsonError.new("duplicate `parents` field in entity at index $i")
+                }
+                let .List { items: pitems } = val else {
+                    fail JsonError.new("entity `parents` field at index $i must be a JSON array")
+                }
+                let ps: Vec<EntityUid> = Vec.with_capacity<EntityUid>(pitems.len())
+                for pi in 0..pitems.len() {
+                    ps.push(jsn_parse_entity_uid(pitems.get(pi))?)
+                }
+                parents_opt = .Some(move ps)
+            } else {
+                fail JsonError.new("unexpected field `$k` in entity at index $i")
+            }
+        }
+        let .Some(uid) = uid_opt else {
+            fail JsonError.new("missing required `uid` field in entity at index $i")
+        }
+        if store.get_view(uid) is .Some(_) {
+            fail JsonError.new("duplicate entity UID `${uid.entity_type.basename}::\"${uid.id}\"` in entities JSON")
+        }
+        let attrs: Vec<ValueEntry> = match attrs_opt {
+            .Some(a) => move a
+            .None => []
+        }
+        let parents: Vec<EntityUid> = match parents_opt {
+            .Some(p) => move p
+            .None => []
+        }
+        store.insert(Entity {
+            uid: move uid,
+            attrs: move attrs,
+            parents: move parents,
+        })
+    }
+    store
+}
+
+/// Parse a Cedar authorization request JSON object:
+/// `{"principal": ..., "action": ..., "resource": ..., "context": {...}}`.
+/// `context` defaults to an empty record if omitted.
+pub fn parse_request_json(src: str) -> Request fails { JsonError } {
+    let root = jsn_parse_json_root(src)?
+    let .Object { keys, values } = root else {
+        fail JsonError.new("request JSON root must be a JSON object")
+    }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    let principal_opt: Option<EntityUid> = .None
+    let action_opt: Option<EntityUid> = .None
+    let resource_opt: Option<EntityUid> = .None
+    let context_opt: Option<Vec<ValueEntry>> = .None
+
+    for i in 0..n {
+        let k = keys.get(i)
+        let val = values.get(i)
+        if k == "principal" {
+            if principal_opt is .Some(_) {
+                fail JsonError.new("duplicate `principal` field in request JSON")
+            }
+            principal_opt = .Some(jsn_parse_entity_uid(val)?)
+        } else if k == "action" {
+            if action_opt is .Some(_) {
+                fail JsonError.new("duplicate `action` field in request JSON")
+            }
+            action_opt = .Some(jsn_parse_entity_uid(val)?)
+        } else if k == "resource" {
+            if resource_opt is .Some(_) {
+                fail JsonError.new("duplicate `resource` field in request JSON")
+            }
+            resource_opt = .Some(jsn_parse_entity_uid(val)?)
+        } else if k == "context" {
+            if context_opt is .Some(_) {
+                fail JsonError.new("duplicate `context` field in request JSON")
+            }
+            context_opt = .Some(jsn_parse_record_entries(val, "request `context`")?)
+        } else {
+            fail JsonError.new("unexpected field `$k` in request JSON")
+        }
+    }
+
+    let .Some(principal) = principal_opt else {
+        fail JsonError.new("missing required `principal` field in request JSON")
+    }
+    let .Some(action) = action_opt else {
+        fail JsonError.new("missing required `action` field in request JSON")
+    }
+    let .Some(resource) = resource_opt else {
+        fail JsonError.new("missing required `resource` field in request JSON")
+    }
+    let context: Vec<ValueEntry> = match context_opt {
+        .Some(c) => move c
+        .None => []
+    }
+    Request {
+        principal: move principal,
+        action: move action,
+        resource: move resource,
+        context: move context,
+    }
+}
+
+priv fn jsn_error_kind_str(kind: EvalErrorKind) -> str {
+    match kind {
+        .TypeError => "TypeError"
+        .IntegerOverflow => "IntegerOverflow"
+        .AttrNotFound => "AttrNotFound"
+        .EntityNotFound => "EntityNotFound"
+        .UnboundSlot => "UnboundSlot"
+        .UnknownExtension => "UnknownExtension"
+        .ExtensionError => "ExtensionError"
+        .ArityMismatch => "ArityMismatch"
+    }
+}
+
+priv fn jsn_effect_str(effect: Effect) -> str {
+    match effect {
+        .Permit => "permit"
+        .Forbid => "forbid"
+    }
+}
+
+priv fn jsn_outcome_json_str(outcome: PolicyOutcome) -> str {
+    match outcome {
+        .Satisfied => "Satisfied"
+        .NotApplicable => "NotApplicable"
+        .Errored => "Errored"
+    }
+}
+
+priv fn jsn_find_annotation(policy: Policy, key: str) -> Option<str> {
+    for ann in policy.annotations {
+        if ann.key == key {
+            if ann.value is .Some(v) {
+                return .Some(v.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn jsn_policy_id_at(policies: PolicySet, index: u64, fallback_id: Option<str>) -> Option<str> {
+    if fallback_id is .Some(id) {
+        return .Some(id.clone())
+    }
+    if index < policies.policies.len() {
+        return jsn_find_annotation(policies.policies[index], "id")
+    }
+    .None
+}
+
+priv fn jsn_push_policy_label(mut out: std.bytes.Bytes, policies: PolicySet, index: u64, trace_id: Option<str>) {
+    out.push_str("policy#")
+    out.push_u64(index)
+    if jsn_policy_id_at(policies, index, trace_id) is .Some(id) {
+        out.push_str(" (@id=\"")
+        out.push_str(id)
+        out.push_str("\")")
+    }
+}
+
+/// Format an `AuthResponse` and its `PolicySet` as a clean, multi-line human-readable explanation.
+pub fn format_response_explain(policies: PolicySet, resp: AuthResponse) -> str {
+    let out = std.bytes.Bytes.new()
+
+    match resp.decision {
+        .Allow => out.push_str("Decision: ALLOW\n")
+        .Deny => out.push_str("Decision: DENY\n")
+    }
+
+    out.push_str("Determining policies: ")
+    if resp.determining_policies.is_empty() {
+        out.push_str("none\n")
+    } else {
+        for i in 0..resp.determining_policies.len() {
+            if i > 0 {
+                out.push_str(", ")
+            }
+            let idx = resp.determining_policies[i]
+            let trace_id: Option<str> = if idx < resp.traces.len() && resp.traces[idx].index == idx {
+                resp.traces[idx].id.clone()
+            } else {
+                .None
+            }
+            jsn_push_policy_label(mut out, policies, idx, trace_id)
+        }
+        out.push_byte('\n')
+    }
+
+    // Surface `@advice` annotations from determining policies when present.
+    for idx in resp.determining_policies {
+        if idx < policies.policies.len() {
+            if jsn_find_annotation(policies.policies[idx], "advice") is .Some(advice) {
+                out.push_str("Advice (")
+                jsn_push_policy_label(mut out, policies, idx, .None)
+                out.push_str("): ")
+                out.push_str(advice)
+                out.push_byte('\n')
+            }
+        }
+    }
+
+    if !resp.errors.is_empty() {
+        out.push_str("Errors (")
+        out.push_u64(resp.errors.len())
+        out.push_str("):\n")
+        for err in resp.errors {
+            out.push_str("  - ")
+            out.push_str(jsn_error_kind_str(err.kind))
+            out.push_str(": ")
+            out.push_str(err.message)
+            out.push_byte('\n')
+        }
+    }
+
+    out.push_str("Trace:\n")
+    if resp.traces.is_empty() {
+        out.push_str("  (no policies)\n")
+    } else {
+        for trace in resp.traces {
+            out.push_str("  ")
+            match trace.outcome {
+                .Satisfied => out.push_str("[SATISFIED] ")
+                .NotApplicable => out.push_str("[NOT APPLICABLE] ")
+                .Errored => out.push_str("[ERROR] ")
+            }
+            jsn_push_policy_label(mut out, policies, trace.index, trace.id)
+            out.push_byte(' ')
+            out.push_str(jsn_effect_str(trace.effect))
+            match trace.outcome {
+                .Satisfied => {}
+                .NotApplicable => {
+                    if trace.scope_matched {
+                        out.push_str(" (condition not satisfied)")
+                    } else {
+                        out.push_str(" (scope not matched)")
+                    }
+                }
+                .Errored => {
+                    if trace.error is .Some(err) {
+                        out.push_str(" - ")
+                        out.push_str(jsn_error_kind_str(err.kind))
+                        out.push_str(": ")
+                        out.push_str(err.message)
+                    } else {
+                        out.push_str(" (evaluation error)")
+                    }
+                }
+            }
+            out.push_byte('\n')
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+priv fn jsn_write_eval_error(mut w: std.json.Writer, err: EvalError) {
+    w.begin_object()
+    w.field_str("kind", jsn_error_kind_str(err.kind))
+    w.field_str("message", err.message)
+    w.end_object()
+}
+
+/// Format an `AuthResponse` as a valid JSON string containing `decision`,
+/// `determining_policies`, `errors`, and `traces`.
+pub fn format_response_json(resp: AuthResponse) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+
+    let dec_str = match resp.decision {
+        .Allow => "Allow"
+        .Deny => "Deny"
+    }
+    w.field_str("decision", dec_str)
+
+    w.key("determining_policies")
+    w.begin_array()
+    for idx in resp.determining_policies {
+        w.u64(idx)
+    }
+    w.end_array()
+
+    w.key("errors")
+    w.begin_array()
+    for err in resp.errors {
+        jsn_write_eval_error(mut w, err)
+    }
+    w.end_array()
+
+    w.key("traces")
+    w.begin_array()
+    for trace in resp.traces {
+        w.begin_object()
+        w.field_u64("index", trace.index)
+        match trace.id {
+            .Some(id) => w.field_str("id", id)
+            .None => w.field_null("id")
+        }
+        w.field_str("effect", jsn_effect_str(trace.effect))
+        w.field_bool("scope_matched", trace.scope_matched)
+        w.field_str("outcome", jsn_outcome_json_str(trace.outcome))
+        match trace.error {
+            .Some(err) => {
+                w.key("error")
+                jsn_write_eval_error(mut w, err)
+            }
+            .None => w.field_null("error")
+        }
+        w.end_object()
+    }
+    w.end_array()
+
+    w.end_object()
+    w.finish()
+}

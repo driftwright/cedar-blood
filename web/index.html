@@ -1,0 +1,1402 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cedar-blood — WebAssembly Playground</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --bg-elev: #111622;
+    --bg-panel: #141a28;
+    --bg-input: #0e131e;
+    --border: #232c40;
+    --border-focus: #4f7cff;
+    --text: #e6ecf5;
+    --text-muted: #8b97b0;
+    --text-dim: #5d6880;
+    --accent: #6c8cff;
+    --accent-hover: #84a0ff;
+    --accent-soft: rgba(108, 140, 255, 0.14);
+    --blood: #e05263;
+    --blood-soft: rgba(224, 82, 99, 0.15);
+    --ok: #3dd68c;
+    --ok-soft: rgba(61, 214, 140, 0.13);
+    --warn: #f5b942;
+    --warn-soft: rgba(245, 185, 66, 0.14);
+    --err: #ff6b7a;
+    --err-soft: rgba(255, 107, 122, 0.14);
+    --radius: 10px;
+    --mono: ui-monospace, "JetBrains Mono", "Cascadia Code", "Fira Code", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    display: flex;
+    flex-direction: column;
+    min-height: 100vh;
+  }
+
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    padding: 12px 20px;
+    background: linear-gradient(180deg, #121826 0%, #0d111a 100%);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+  }
+
+  .logo {
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    background: linear-gradient(135deg, #e05263 0%, #7b5cff 100%);
+    display: grid;
+    place-items: center;
+    font-weight: 800;
+    font-size: 16px;
+    color: #fff;
+    box-shadow: 0 4px 14px rgba(224, 82, 99, 0.3);
+    letter-spacing: -0.04em;
+  }
+
+  .brand-title {
+    display: flex;
+    flex-direction: column;
+    line-height: 1.15;
+  }
+
+  .brand-title h1 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .tag {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: var(--blood-soft);
+    color: #ff8e9c;
+    border: 1px solid rgba(224, 82, 99, 0.3);
+  }
+
+  .brand-sub {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
+
+  .header-controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .preset-wrap {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .preset-wrap label {
+    font-size: 12px;
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+
+  select {
+    background: var(--bg-panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 12.5px;
+    font-family: var(--sans);
+    cursor: pointer;
+    outline: none;
+    transition: border-color 0.15s ease;
+  }
+
+  select:hover, select:focus {
+    border-color: var(--border-focus);
+  }
+
+  .status-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-family: var(--mono);
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .badge strong {
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-dim);
+  }
+
+  .badge.ok {
+    border-color: rgba(61, 214, 140, 0.35);
+    background: var(--ok-soft);
+    color: var(--ok);
+  }
+  .badge.ok .dot { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+
+  .badge.warn {
+    border-color: rgba(245, 185, 66, 0.35);
+    background: var(--warn-soft);
+    color: var(--warn);
+  }
+  .badge.warn .dot { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+
+  .badge.err {
+    border-color: rgba(255, 107, 122, 0.35);
+    background: var(--err-soft);
+    color: var(--err);
+  }
+  .badge.err .dot { background: var(--err); box-shadow: 0 0 8px var(--err); }
+
+  .banner {
+    display: none;
+    margin: 12px 20px 0;
+    padding: 12px 16px;
+    border-radius: var(--radius);
+    border: 1px solid rgba(245, 185, 66, 0.4);
+    background: rgba(245, 185, 66, 0.09);
+    color: #f9d98b;
+    font-size: 13px;
+    line-height: 1.5;
+  }
+
+  .banner.visible { display: block; }
+  .banner.error {
+    border-color: rgba(255, 107, 122, 0.45);
+    background: rgba(255, 107, 122, 0.1);
+    color: #ffb0b8;
+  }
+
+  .banner code {
+    font-family: var(--mono);
+    background: rgba(0, 0, 0, 0.35);
+    padding: 2px 6px;
+    border-radius: 5px;
+    font-size: 12px;
+    color: #fff;
+  }
+
+  main {
+    flex: 1;
+    display: grid;
+    grid-template-rows: minmax(280px, 1.15fr) minmax(220px, 0.85fr);
+    gap: 14px;
+    padding: 14px 20px 18px;
+    min-height: 0;
+  }
+
+  .editors {
+    display: grid;
+    grid-template-columns: 1.25fr 1fr;
+    gap: 14px;
+    min-height: 0;
+  }
+
+  .pane {
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+    min-height: 0;
+  }
+
+  .pane-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 13px;
+    background: var(--bg-elev);
+    border-bottom: 1px solid var(--border);
+    min-height: 41px;
+  }
+
+  .pane-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .pill {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    background: rgba(255, 255, 255, 0.05);
+    padding: 2px 7px;
+    border-radius: 5px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+  }
+
+  .pane-actions {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .editor-wrap {
+    flex: 1;
+    display: flex;
+    background: var(--bg-input);
+    min-height: 0;
+    position: relative;
+  }
+
+  .gutter {
+    width: 44px;
+    padding: 12px 8px 12px 4px;
+    background: #0b0f18;
+    border-right: 1px solid #1a2133;
+    color: var(--text-dim);
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.55;
+    text-align: right;
+    user-select: none;
+    overflow: hidden;
+    white-space: pre;
+    flex-shrink: 0;
+  }
+
+  textarea.code {
+    flex: 1;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 12px 14px;
+    background: transparent;
+    color: var(--text);
+    border: 0;
+    outline: none;
+    resize: none;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.55;
+    tab-size: 4;
+    white-space: pre;
+    overflow: auto;
+  }
+
+  textarea.code::placeholder {
+    color: var(--text-dim);
+  }
+
+  .tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .tab-btn {
+    background: transparent;
+    color: var(--text-muted);
+    border: 1px solid transparent;
+    border-radius: 7px;
+    padding: 5px 11px;
+    font-size: 12.5px;
+    font-weight: 600;
+    font-family: var(--sans);
+    cursor: pointer;
+    transition: all 0.14s ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .tab-btn:hover {
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.04);
+  }
+
+  .tab-btn.active {
+    color: #fff;
+    background: var(--accent-soft);
+    border-color: rgba(108, 140, 255, 0.4);
+  }
+
+  .tab-count {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text);
+  }
+  .tab-count.err { background: var(--err-soft); color: var(--err); }
+  .tab-count.warn { background: var(--warn-soft); color: var(--warn); }
+  .tab-count.ok { background: var(--ok-soft); color: var(--ok); }
+
+  button.btn {
+    background: #1b2336;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 5px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    font-family: var(--sans);
+    cursor: pointer;
+    transition: all 0.14s ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  button.btn:hover:not(:disabled) {
+    border-color: var(--accent);
+    background: #222c44;
+  }
+
+  button.btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  button.btn-primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+
+  button.btn-primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+
+  button.btn-ghost {
+    background: transparent;
+    border-color: transparent;
+    color: var(--text-muted);
+    padding: 4px 8px;
+  }
+
+  button.btn-ghost:hover:not(:disabled) {
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.06);
+    border-color: transparent;
+  }
+
+  .output-body {
+    flex: 1;
+    overflow: auto;
+    background: var(--bg-input);
+    padding: 14px 16px;
+    min-height: 0;
+  }
+
+  .findings-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+
+  .finding-card {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg-elev);
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+
+  .finding-card.error {
+    border-color: rgba(255, 107, 122, 0.35);
+    background: rgba(255, 107, 122, 0.07);
+  }
+
+  .finding-card.warning {
+    border-color: rgba(245, 185, 66, 0.35);
+    background: rgba(245, 185, 66, 0.07);
+  }
+
+  .finding-card.summary-ok {
+    border-color: rgba(61, 214, 140, 0.35);
+    background: rgba(61, 214, 140, 0.08);
+    color: var(--ok);
+    font-family: var(--mono);
+  }
+
+  .finding-card.summary-err {
+    border-color: rgba(255, 107, 122, 0.4);
+    background: rgba(255, 107, 122, 0.1);
+    color: var(--err);
+    font-family: var(--mono);
+  }
+
+  .sev-pill {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    padding: 2px 7px;
+    border-radius: 5px;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+
+  .sev-pill.error { background: var(--err-soft); color: var(--err); }
+  .sev-pill.warning { background: var(--warn-soft); color: var(--warn); }
+
+  .finding-meta {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-muted);
+    margin-bottom: 2px;
+  }
+
+  .finding-meta strong {
+    color: var(--text);
+  }
+
+  pre.out-code {
+    margin: 0;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--text);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  pre.out-code.err-text {
+    color: var(--err);
+  }
+
+  .check-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .check-toggle input {
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 20px;
+    font-size: 11.5px;
+    color: var(--text-dim);
+    border-top: 1px solid #171d2c;
+    background: #090c12;
+  }
+
+  footer code {
+    font-family: var(--mono);
+    color: var(--text-muted);
+  }
+
+  @media (max-width: 900px) {
+    .editors {
+      grid-template-columns: 1fr;
+    }
+    main {
+      grid-template-rows: auto minmax(260px, 1fr);
+    }
+    .pane {
+      min-height: 220px;
+    }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo">CB</div>
+    <div class="brand-title">
+      <h1>cedar-blood <span class="tag">Pure Blood · WASM</span></h1>
+      <div class="brand-sub">Zero-dependency Cedar 4.x parser, formatter, linter &amp; schema validator compiled from Blood to WebAssembly</div>
+    </div>
+  </div>
+
+  <div class="header-controls">
+    <div class="preset-wrap">
+      <label for="presetSelect">Preset</label>
+      <select id="presetSelect">
+        <option value="photoflash">PhotoFlash (Full Policy + Schema)</option>
+        <option value="rbac">RBAC + IP CIDR &amp; Decimal</option>
+        <option value="templates">Template Slots (?principal / ?resource)</option>
+        <option value="errors">Intentional Lint &amp; Schema Errors</option>
+      </select>
+    </div>
+
+    <div class="status-bar">
+      <span id="statusBadge" class="badge"><span class="dot"></span><span id="statusText">Loading WASM…</span></span>
+      <span class="badge" title="Last WASM call execution time">exec: <strong id="execTime">—</strong></span>
+      <span class="badge" title="Loaded cedar.wasm binary size">wasm: <strong id="wasmSize">—</strong></span>
+    </div>
+  </div>
+</header>
+
+<div id="envBanner" class="banner"></div>
+
+<main>
+  <section class="editors">
+    <div class="pane">
+      <div class="pane-header">
+        <div class="pane-title">
+          Policies <span class="pill">.cedar</span>
+        </div>
+        <div class="pane-actions">
+          <button id="btnCheck" class="btn btn-primary" disabled title="Validate &amp; lint policies (Ctrl+Enter)">Check &amp; Lint</button>
+          <button id="btnFmt" class="btn" disabled title="Format policies into canonical Cedar">Format</button>
+          <button id="btnAst" class="btn" disabled title="Inspect parsed PolicySet AST">AST</button>
+        </div>
+      </div>
+      <div class="editor-wrap">
+        <div id="polGutter" class="gutter">1</div>
+        <textarea id="polEditor" class="code" spellcheck="false" placeholder="// Enter Cedar policies here..."></textarea>
+      </div>
+    </div>
+
+    <div class="pane">
+      <div class="pane-header">
+        <div class="pane-title">
+          Schema <span class="pill">.cedarschema</span>
+        </div>
+        <div class="pane-actions">
+          <label class="check-toggle" title="Validate policies against schema when non-empty">
+            <input id="useSchema" type="checkbox" checked> Validate schema
+          </label>
+          <button id="btnClearSchema" class="btn btn-ghost" title="Clear schema editor">Clear</button>
+        </div>
+      </div>
+      <div class="editor-wrap">
+        <div id="schemaGutter" class="gutter">1</div>
+        <textarea id="schemaEditor" class="code" spellcheck="false" placeholder="// Optional Cedar 4.x schema (leave empty for lint-only mode)..."></textarea>
+      </div>
+    </div>
+  </section>
+
+  <section class="pane">
+    <div class="pane-header">
+      <div class="tabs" role="tablist">
+        <button class="tab-btn active" data-tab="check" role="tab">
+          Check &amp; Lint <span id="checkCount" class="tab-count">—</span>
+        </button>
+        <button class="tab-btn" data-tab="fmt" role="tab">Format</button>
+        <button class="tab-btn" data-tab="ast" role="tab">AST</button>
+      </div>
+      <div class="pane-actions">
+        <label class="check-toggle" title="Automatically re-run active tab as you edit">
+          <input id="liveMode" type="checkbox" checked> Live
+        </label>
+        <label id="prettyAstWrap" class="check-toggle" style="display:none;" title="Indent std.text.show output for readability">
+          <input id="prettyAst" type="checkbox" checked> Pretty indent
+        </label>
+        <button id="btnApplyFmt" class="btn btn-primary" style="display:none;" disabled>Apply Format</button>
+        <button id="btnCopyOut" class="btn" disabled>Copy Output</button>
+      </div>
+    </div>
+    <div id="outputBody" class="output-body">
+      <pre class="out-code" style="color: var(--text-muted);">Loading cedar.wasm…</pre>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span>Exports: <code>cedar_check</code> · <code>cedar_fmt</code> · <code>cedar_ast</code> · <code>blood_alloc</code> · <code>blood_free</code></span>
+  <span>Shortcut: <code>Ctrl+Enter</code> to re-run</span>
+</footer>
+
+<script>
+(() => {
+  const PRESETS = {
+    photoflash: {
+      policies: `// PhotoFlash authorization policy set (Cedar 4.x).
+// Demonstrates annotations, permit/forbid, \`is ... in\` scopes, \`when\`/\`unless\`,
+// \`has\` (including extended attribute paths), \`like\`, \`ip(...)\`, and \`decimal(...)\`.
+
+// 1. Photo owners have full view/edit/delete access to their own photos.
+@id("owner-full-access")
+permit (
+    principal is PhotoFlash::User,
+    action in [
+        PhotoFlash::Action::"viewPhoto",
+        PhotoFlash::Action::"editPhoto",
+        PhotoFlash::Action::"deletePhoto",
+    ],
+    resource is PhotoFlash::Photo
+)
+when { resource.owner == principal };
+
+// 2. Photographers may view high-quality JPEG/PNG images in the public showcase album.
+@id("public-showcase-view")
+@audit
+permit (
+    principal is PhotoFlash::User in PhotoFlash::UserGroup::"photographers",
+    action == PhotoFlash::Action::"viewPhoto",
+    resource is PhotoFlash::Photo in PhotoFlash::Album::"public_showcase"
+)
+when {
+    (resource.filename like "*.jpg" || resource.filename like "*.png") &&
+    context has quality_score &&
+    context.quality_score.greaterThanOrEqual(decimal("0.80"))
+};
+
+// 3. Users explicitly listed in a photo's optional \`sharedWith\` set may view it.
+@id("shared-photo-view")
+permit (
+    principal is PhotoFlash::User,
+    action == PhotoFlash::Action::"viewPhoto",
+    resource is PhotoFlash::Photo
+)
+when {
+    resource has sharedWith &&
+    resource.sharedWith.contains(principal)
+};
+
+// 4. Uploads from the corporate 10.0.0.0/8 network allow JPEG/PNG up to 10MB,
+//    or RAW up to 100MB for AVTeam members.
+@id("corporate-upload")
+permit (
+    principal is PhotoFlash::User,
+    action == PhotoFlash::Action::"uploadPhoto",
+    resource is PhotoFlash::Album
+)
+when {
+    context has network &&
+    context.network.source_ip.isInRange(ip("10.0.0.0/8"))
+}
+when {
+    (["JPEG", "PNG"].contains(context.filetype) && context.filesize_mb <= 10) ||
+    (context.filetype == "RAW" &&
+     context.filesize_mb <= 100 &&
+     principal in PhotoFlash::UserGroup::"AVTeam")
+};
+
+// 5. Private photos cannot be accessed except by the photo owner or account admins.
+@id("private-photo-forbid")
+@advice("Only the photo owner or account admins may access private photos.")
+forbid (
+    principal,
+    action,
+    resource is PhotoFlash::Photo
+)
+when { resource.private }
+unless {
+    resource.owner == principal ||
+    (resource has account.admins && resource.account.admins.contains(principal))
+};
+
+// 6. Deny unauthenticated requests, suspended users, or loopback/multicast source IPs.
+@id("require-auth-and-valid-source")
+forbid (
+    principal is PhotoFlash::User,
+    action,
+    resource
+)
+unless {
+    context.network.authenticated &&
+    !principal.suspended &&
+    !(context.network.source_ip.isLoopback()) &&
+    !(context.network.source_ip.isMulticast())
+};`,
+      schema: `// PhotoFlash Cedar 4.x human-readable schema matching \`photoflash.cedar\`.
+
+namespace PhotoFlash {
+    type RequestNetwork = {
+        source_ip: ipaddr,
+        authenticated: Bool,
+    };
+
+    entity Account = {
+        owner: User,
+        admins: Set<User>,
+        suspended: Bool,
+    };
+
+    entity UserGroup;
+
+    entity User in [UserGroup] = {
+        department: String,
+        jobLevel: Long,
+        suspended: Bool,
+    };
+
+    entity Album in [Account, Album] = {
+        account: Account,
+        owner: User,
+        private: Bool,
+    };
+
+    entity Photo in [Account, Album] = {
+        account: Account,
+        owner: User,
+        filename: String,
+        private: Bool,
+        labels: Set<String>,
+        sharedWith?: Set<User>,
+    };
+
+    action viewPhoto appliesTo {
+        principal: [User],
+        resource: [Photo],
+        context: {
+            network: RequestNetwork,
+            quality_score?: decimal,
+        }
+    };
+
+    action editPhoto, deletePhoto appliesTo {
+        principal: [User],
+        resource: [Photo],
+        context: {
+            network: RequestNetwork,
+        }
+    };
+
+    action listPhotos appliesTo {
+        principal: [User],
+        resource: [Album],
+        context: {
+            network: RequestNetwork,
+        }
+    };
+
+    action uploadPhoto appliesTo {
+        principal: [User],
+        resource: [Album],
+        context: {
+            network: RequestNetwork,
+            filetype: String,
+            filesize_mb: Long,
+        }
+    };
+}`
+    },
+
+    rbac: {
+      policies: `// Finance RBAC with corporate CIDR range and exact decimal thresholds.
+@id("finance-approve-standard")
+permit (
+    principal in Finance::Role::"approver",
+    action == Finance::Action::"approveInvoice",
+    resource is Finance::Invoice
+)
+when {
+    context.client_ip.isInRange(ip("10.20.0.0/16")) &&
+    resource.amount.lessThanOrEqual(decimal("25000.00"))
+};
+
+@id("finance-approve-executive")
+permit (
+    principal in Finance::Role::"cfo",
+    action in [Finance::Action::"approveInvoice", Finance::Action::"wireTransfer"],
+    resource is Finance::Invoice
+)
+when {
+    context.mfa_verified &&
+    !context.client_ip.isLoopback()
+};
+
+@id("block-self-approval")
+forbid (
+    principal is Finance::Employee,
+    action == Finance::Action::"approveInvoice",
+    resource is Finance::Invoice
+)
+when { resource.submitted_by == principal };`,
+      schema: `namespace Finance {
+    entity Role;
+
+    entity Employee in [Role] = {
+        cost_center: String,
+        active: Bool,
+    };
+
+    entity Invoice = {
+        submitted_by: Employee,
+        amount: decimal,
+        currency: String,
+    };
+
+    action approveInvoice, wireTransfer appliesTo {
+        principal: [Employee],
+        resource: [Invoice],
+        context: {
+            client_ip: ipaddr,
+            mfa_verified: Bool,
+        }
+    };
+}`
+    },
+
+    templates: {
+      policies: `// Policy templates with ?principal and ?resource slots.
+// The linter flags unbound template slots as warnings so you never
+// accidentally deploy an uninstantiated template.
+
+@id("project-member-read-template")
+permit (
+    principal == ?principal,
+    action == Docs::Action::"read",
+    resource in ?resource
+);
+
+@id("folder-editor-template")
+permit (
+    principal in ?principal,
+    action in [Docs::Action::"read", Docs::Action::"edit"],
+    resource is Docs::Document in ?resource
+)
+unless { resource.archived };`,
+      schema: `namespace Docs {
+    entity Team;
+    entity Folder;
+
+    entity User in [Team];
+
+    entity Document in [Folder] = {
+        archived: Bool,
+        title: String,
+    };
+
+    action read, edit appliesTo {
+        principal: [User],
+        resource: [Document],
+    };
+}`
+    },
+
+    errors: {
+      policies: `// Intentional lint & schema errors demo — try fixing each finding!
+
+// 1. Unknown action + incompatible resource type
+@id("bad-policy")
+permit (
+    principal is App::User,
+    action == App::Action::"deleteEverything",
+    resource is App::Folder
+);
+
+// 2. Duplicate @id, incompatible resource (User instead of Document), and always-false when
+@id("bad-policy")
+permit (
+    principal is App::User,
+    action == App::Action::"readDoc",
+    resource is App::User
+)
+when { false };
+
+// 3. Unknown entity type and empty action set
+@id("unreachable-policy")
+forbid (
+    principal is App::Ghost,
+    action in [],
+    resource is App::Document
+)
+unless { !false };`,
+      schema: `namespace App {
+    entity User;
+    entity Folder;
+    entity Document in [Folder];
+
+    action readDoc appliesTo {
+        principal: [User],
+        resource: [Document],
+    };
+}`
+    }
+  };
+
+  const els = {
+    preset: document.getElementById("presetSelect"),
+    statusBadge: document.getElementById("statusBadge"),
+    statusText: document.getElementById("statusText"),
+    execTime: document.getElementById("execTime"),
+    wasmSize: document.getElementById("wasmSize"),
+    banner: document.getElementById("envBanner"),
+    polEditor: document.getElementById("polEditor"),
+    schemaEditor: document.getElementById("schemaEditor"),
+    polGutter: document.getElementById("polGutter"),
+    schemaGutter: document.getElementById("schemaGutter"),
+    useSchema: document.getElementById("useSchema"),
+    btnClearSchema: document.getElementById("btnClearSchema"),
+    btnCheck: document.getElementById("btnCheck"),
+    btnFmt: document.getElementById("btnFmt"),
+    btnAst: document.getElementById("btnAst"),
+    btnApplyFmt: document.getElementById("btnApplyFmt"),
+    btnCopyOut: document.getElementById("btnCopyOut"),
+    liveMode: document.getElementById("liveMode"),
+    prettyAstWrap: document.getElementById("prettyAstWrap"),
+    prettyAst: document.getElementById("prettyAst"),
+    checkCount: document.getElementById("checkCount"),
+    outputBody: document.getElementById("outputBody"),
+    tabBtns: Array.from(document.querySelectorAll(".tab-btn")),
+  };
+
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder("utf-8");
+
+  let wasmExports = null;
+  let activeTab = "check";
+  let lastFormatted = null;
+  let lastRawOutput = "";
+  let liveTimer = null;
+
+  function formatBytes(bytes) {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function setStatus(kind, text) {
+    els.statusBadge.className = kind ? `badge ${kind}` : "badge";
+    els.statusText.textContent = text;
+  }
+
+  function showBanner(html, isError = false) {
+    els.banner.innerHTML = html;
+    els.banner.className = isError ? "banner visible error" : "banner visible";
+  }
+
+  function updateGutter(textarea, gutter) {
+    const lines = textarea.value.split("\n").length;
+    let out = "";
+    for (let i = 1; i <= lines; i++) {
+      out += i + "\n";
+    }
+    gutter.textContent = out;
+    gutter.scrollTop = textarea.scrollTop;
+  }
+
+  function syncScroll(textarea, gutter) {
+    gutter.scrollTop = textarea.scrollTop;
+  }
+
+  function escapeHtml(s) {
+    return s
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function prettyIndentAst(raw) {
+    let out = "";
+    let indent = 0;
+    let inStr = false;
+    let esc = false;
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+      if (inStr) {
+        out += ch;
+        if (esc) {
+          esc = false;
+        } else if (ch === "\\") {
+          esc = true;
+        } else if (ch === '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inStr = true;
+        out += ch;
+      } else if (ch === "{" || ch === "[" || ch === "(") {
+        const next = raw[i + 1];
+        if ((ch === "{" && next === "}") || (ch === "[" && next === "]") || (ch === "(" && next === ")")) {
+          out += ch + next;
+          i++;
+        } else {
+          indent++;
+          out += ch + "\n" + "  ".repeat(indent);
+          while (raw[i + 1] === " ") i++;
+        }
+      } else if (ch === "}" || ch === "]" || ch === ")") {
+        indent = Math.max(0, indent - 1);
+        out += "\n" + "  ".repeat(indent) + ch;
+      } else if (ch === ",") {
+        out += ",\n" + "  ".repeat(indent);
+        while (raw[i + 1] === " ") i++;
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  }
+
+  // Call a WASM export taking 1 or 2 byte-slice inputs and 1 mutable output buffer.
+  // Automatically retries with a larger buffer if the export returns -1 (buffer too small).
+  function callWasm(fnName, inputs) {
+    const e = wasmExports;
+    const encoded = inputs.map((s) => encoder.encode(s));
+    const ptrs = [];
+    let outCap = 128 * 1024;
+    const maxCap = 8 * 1024 * 1024;
+
+    const t0 = performance.now();
+    try {
+      for (const bytes of encoded) {
+        if (bytes.length === 0) {
+          ptrs.push({ ptr: 0, len: 0 });
+        } else {
+          const ptr = e.blood_alloc(bytes.length, 16) >>> 0;
+          if (ptr === 0) throw new Error("blood_alloc failed for input buffer");
+          new Uint8Array(e.memory.buffer, ptr, bytes.length).set(bytes);
+          ptrs.push({ ptr, len: bytes.length });
+        }
+      }
+
+      while (outCap <= maxCap) {
+        const outPtr = e.blood_alloc(outCap, 16) >>> 0;
+        if (outPtr === 0) throw new Error("blood_alloc failed for output buffer");
+        try {
+          const args = [];
+          for (const p of ptrs) {
+            args.push(p.ptr, p.len);
+          }
+          args.push(outPtr, outCap);
+          const rc = e[fnName](...args) | 0;
+          if (rc === -1) {
+            outCap *= 2;
+            continue;
+          }
+          const ok = rc >= 0;
+          const len = ok ? rc : -rc;
+          const view = new Uint8Array(e.memory.buffer, outPtr, len);
+          const text = decoder.decode(view);
+          const ms = performance.now() - t0;
+          return { ok, text, ms };
+        } finally {
+          e.blood_free(outPtr, outCap);
+        }
+      }
+      throw new Error("Output exceeded 8 MiB buffer limit");
+    } finally {
+      for (const p of ptrs) {
+        if (p.ptr !== 0) e.blood_free(p.ptr, p.len);
+      }
+    }
+  }
+
+  function renderCheck(res) {
+    lastFormatted = null;
+    lastRawOutput = res.text;
+    els.btnApplyFmt.style.display = "none";
+    els.prettyAstWrap.style.display = "none";
+
+    const lines = res.text.trimEnd().split("\n").filter((l) => l.length > 0);
+    const findingRe = /^(error|warning)\[([^\]]+)\] at (\d+:\d+) \(policy #(\d+)\): (.*)$/;
+
+    let errCount = 0;
+    let warnCount = 0;
+    const cards = [];
+
+    for (const line of lines) {
+      if (line === "---") continue;
+      const m = line.match(findingRe);
+      if (m) {
+        const [, sev, code, loc, polIdx, msg] = m;
+        if (sev === "error") errCount++;
+        else warnCount++;
+        cards.push(
+          `<div class="finding-card ${sev}">` +
+            `<span class="sev-pill ${sev}">${sev}</span>` +
+            `<div>` +
+              `<div class="finding-meta"><strong>${escapeHtml(code)}</strong> · line ${escapeHtml(loc)} · policy #${escapeHtml(polIdx)}</div>` +
+              `<div>${escapeHtml(msg)}</div>` +
+            `</div>` +
+          `</div>`
+        );
+      } else if (line.startsWith("ok:")) {
+        cards.push(`<div class="finding-card summary-ok">${escapeHtml(line)}</div>`);
+      } else if (line.startsWith("failed:")) {
+        cards.push(`<div class="finding-card summary-err">${escapeHtml(line)}</div>`);
+      } else {
+        // Parse error (policy or schema)
+        errCount++;
+        cards.push(
+          `<div class="finding-card error">` +
+            `<span class="sev-pill error">parse</span>` +
+            `<div><pre class="out-code err-text">${escapeHtml(line)}</pre></div>` +
+          `</div>`
+        );
+      }
+    }
+
+    els.outputBody.innerHTML = `<div class="findings-list">${cards.join("")}</div>`;
+
+    if (!res.ok || errCount > 0) {
+      setStatus("err", `${errCount} error${errCount === 1 ? "" : "s"}`);
+      els.checkCount.className = "tab-count err";
+      els.checkCount.textContent = `${errCount}E` + (warnCount ? ` ${warnCount}W` : "");
+    } else if (warnCount > 0) {
+      setStatus("warn", `${warnCount} warning${warnCount === 1 ? "" : "s"}`);
+      els.checkCount.className = "tab-count warn";
+      els.checkCount.textContent = `${warnCount}W`;
+    } else {
+      setStatus("ok", "Valid");
+      els.checkCount.className = "tab-count ok";
+      els.checkCount.textContent = "OK";
+    }
+  }
+
+  function renderFmt(res) {
+    lastRawOutput = res.text;
+    els.prettyAstWrap.style.display = "none";
+    els.btnApplyFmt.style.display = "inline-flex";
+
+    if (res.ok) {
+      lastFormatted = res.text;
+      els.btnApplyFmt.disabled = false;
+      setStatus("ok", "Formatted");
+      els.outputBody.innerHTML = `<pre class="out-code">${escapeHtml(res.text || "// (empty policy set)")}</pre>`;
+    } else {
+      lastFormatted = null;
+      els.btnApplyFmt.disabled = true;
+      setStatus("err", "Parse error");
+      els.outputBody.innerHTML = `<pre class="out-code err-text">${escapeHtml(res.text)}</pre>`;
+    }
+  }
+
+  function renderAst(res) {
+    lastFormatted = null;
+    els.btnApplyFmt.style.display = "none";
+    els.prettyAstWrap.style.display = "inline-flex";
+
+    if (res.ok) {
+      const display = els.prettyAst.checked ? prettyIndentAst(res.text) : res.text;
+      lastRawOutput = display;
+      setStatus("ok", "Parsed AST");
+      els.outputBody.innerHTML = `<pre class="out-code">${escapeHtml(display)}</pre>`;
+    } else {
+      lastRawOutput = res.text;
+      setStatus("err", "Parse error");
+      els.outputBody.innerHTML = `<pre class="out-code err-text">${escapeHtml(res.text)}</pre>`;
+    }
+  }
+
+  function runActiveTab() {
+    if (!wasmExports) return;
+    const pol = els.polEditor.value;
+    const schema = els.useSchema.checked ? els.schemaEditor.value : "";
+
+    try {
+      let res;
+      if (activeTab === "check") {
+        res = callWasm("cedar_check", [pol, schema]);
+        renderCheck(res);
+      } else if (activeTab === "fmt") {
+        res = callWasm("cedar_fmt", [pol]);
+        renderFmt(res);
+      } else {
+        res = callWasm("cedar_ast", [pol]);
+        renderAst(res);
+      }
+      els.execTime.textContent = `${res.ms.toFixed(2)} ms`;
+      els.btnCopyOut.disabled = false;
+    } catch (err) {
+      setStatus("err", "Runtime error");
+      els.outputBody.innerHTML = `<pre class="out-code err-text">${escapeHtml(String(err))}</pre>`;
+    }
+  }
+
+  function switchTab(tab) {
+    activeTab = tab;
+    for (const btn of els.tabBtns) {
+      btn.classList.toggle("active", btn.dataset.tab === tab);
+    }
+    runActiveTab();
+  }
+
+  function loadPreset(key) {
+    const p = PRESETS[key] || PRESETS.photoflash;
+    els.polEditor.value = p.policies;
+    els.schemaEditor.value = p.schema;
+    els.useSchema.checked = true;
+    updateGutter(els.polEditor, els.polGutter);
+    updateGutter(els.schemaEditor, els.schemaGutter);
+    runActiveTab();
+  }
+
+  function scheduleLiveRun() {
+    if (!els.liveMode.checked || !wasmExports) return;
+    clearTimeout(liveTimer);
+    liveTimer = setTimeout(runActiveTab, 120);
+  }
+
+  // Event wiring
+  els.preset.addEventListener("change", () => loadPreset(els.preset.value));
+  els.btnCheck.addEventListener("click", () => switchTab("check"));
+  els.btnFmt.addEventListener("click", () => switchTab("fmt"));
+  els.btnAst.addEventListener("click", () => switchTab("ast"));
+  els.useSchema.addEventListener("change", () => {
+    if (activeTab === "check") runActiveTab();
+  });
+  els.prettyAst.addEventListener("change", () => {
+    if (activeTab === "ast") runActiveTab();
+  });
+  els.btnClearSchema.addEventListener("click", () => {
+    els.schemaEditor.value = "";
+    updateGutter(els.schemaEditor, els.schemaGutter);
+    if (activeTab === "check") runActiveTab();
+  });
+  els.btnApplyFmt.addEventListener("click", () => {
+    if (lastFormatted === null) return;
+    els.polEditor.value = lastFormatted;
+    updateGutter(els.polEditor, els.polGutter);
+    runActiveTab();
+  });
+  els.btnCopyOut.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(lastRawOutput);
+      const orig = els.btnCopyOut.textContent;
+      els.btnCopyOut.textContent = "Copied!";
+      setTimeout(() => { els.btnCopyOut.textContent = orig; }, 1100);
+    } catch (_) {}
+  });
+
+  for (const btn of els.tabBtns) {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  }
+
+  els.polEditor.addEventListener("input", () => {
+    updateGutter(els.polEditor, els.polGutter);
+    scheduleLiveRun();
+  });
+  els.polEditor.addEventListener("scroll", () => syncScroll(els.polEditor, els.polGutter));
+
+  els.schemaEditor.addEventListener("input", () => {
+    updateGutter(els.schemaEditor, els.schemaGutter);
+    scheduleLiveRun();
+  });
+  els.schemaEditor.addEventListener("scroll", () => syncScroll(els.schemaEditor, els.schemaGutter));
+
+  document.addEventListener("keydown", (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+      ev.preventDefault();
+      runActiveTab();
+    }
+  });
+
+  // Load initial preset text immediately so editors aren't blank while WASM fetches
+  els.polEditor.value = PRESETS.photoflash.policies;
+  els.schemaEditor.value = PRESETS.photoflash.schema;
+  updateGutter(els.polEditor, els.polGutter);
+  updateGutter(els.schemaEditor, els.schemaGutter);
+
+  async function initWasm() {
+    if (location.protocol === "file:") {
+      showBanner(
+        `<strong>Opened via <code>file://</code></strong> — browsers block <code>fetch("./cedar.wasm")</code> from local file URLs. ` +
+        `Serve the <code>web/</code> directory over HTTP instead, for example:<br>` +
+        `<code>cd web &amp;&amp; python -m http.server 8080</code> then open <code>http://localhost:8080</code>.`
+      );
+    }
+
+    try {
+      const resp = await fetch("./cedar.wasm");
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status} while fetching ./cedar.wasm`);
+      }
+      const buf = await resp.arrayBuffer();
+      els.wasmSize.textContent = formatBytes(buf.byteLength);
+
+      const mod = await WebAssembly.compile(buf);
+      const imports = {};
+      for (const imp of WebAssembly.Module.imports(mod)) {
+        if (!imports[imp.module]) imports[imp.module] = {};
+        if (imp.kind === "function") {
+          imports[imp.module][imp.name] = () => 0;
+        }
+      }
+
+      const inst = await WebAssembly.instantiate(mod, imports);
+      wasmExports = inst.exports;
+      if (typeof wasmExports.__wasm_call_ctors === "function") {
+        wasmExports.__wasm_call_ctors();
+      }
+
+      els.btnCheck.disabled = false;
+      els.btnFmt.disabled = false;
+      els.btnAst.disabled = false;
+      setStatus("ok", "WASM Ready");
+      runActiveTab();
+    } catch (err) {
+      setStatus("err", "Load failed");
+      showBanner(
+        `<strong>Could not load <code>./cedar.wasm</code></strong>: ${escapeHtml(String(err))}<br>` +
+        `If opened directly from disk, run <code>python -m http.server 8080</code> inside <code>web/</code> and visit <code>http://localhost:8080</code>.`,
+        true
+      );
+      els.outputBody.innerHTML = `<pre class="out-code err-text">Failed to initialize ./cedar.wasm.\n${escapeHtml(String(err))}</pre>`;
+    }
+  }
+
+  initWasm();
+})();
+</script>
+</body>
+</html>

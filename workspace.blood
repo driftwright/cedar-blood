@@ -1,4 +1,4 @@
 Workspace {
-    members: ["pkg/cedar", "apps/cedar-cli"]
+    members: ["pkg/cedar", "apps/cedar-cli", "apps/cedar-wasm"]
     toolchain: "0.0.23"
 }

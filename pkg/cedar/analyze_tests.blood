@@ -1,0 +1,706 @@
+namespace cedar
+
+priv fn ant_uid(ty: str, id: str) -> EntityUid {
+    EntityUid { entity_type: Path.single(ty), id: id.clone() }
+}
+
+priv fn ant_photo_domain() -> AnalysisDomain {
+    let store = EntityStore.new()
+
+    let guests = ant_uid("Group", "guests")
+    let staff = ant_uid("Group", "staff")
+    let alice = ant_uid("User", "alice")
+    let bob = ant_uid("User", "bob")
+    let guest1 = ant_uid("User", "guest1")
+
+    let p_alice = ant_uid("Photo", "alice_vacation.jpg")
+    let p_bob = ant_uid("Photo", "bob_notes.jpg")
+
+    store.insert(Entity { uid: guests.clone(), attrs: [], parents: [] })
+    store.insert(Entity { uid: staff.clone(), attrs: [], parents: [] })
+    store.insert(Entity {
+        uid: alice.clone(),
+        attrs: [ValueEntry { key: "role", value: .Str("member") }],
+        parents: [staff.clone()],
+    })
+    store.insert(Entity {
+        uid: bob.clone(),
+        attrs: [ValueEntry { key: "role", value: .Str("member") }],
+        parents: [staff.clone()],
+    })
+    store.insert(Entity {
+        uid: guest1.clone(),
+        attrs: [ValueEntry { key: "role", value: .Str("guest") }],
+        parents: [guests.clone()],
+    })
+    store.insert(Entity {
+        uid: p_alice.clone(),
+        attrs: [
+            ValueEntry { key: "owner", value: .Entity(alice.clone()) },
+            ValueEntry { key: "public", value: .Bool(true) },
+        ],
+        parents: [],
+    })
+    store.insert(Entity {
+        uid: p_bob.clone(),
+        attrs: [
+            ValueEntry { key: "owner", value: .Entity(bob.clone()) },
+            ValueEntry { key: "public", value: .Bool(false) },
+        ],
+        parents: [],
+    })
+
+    let actions: Vec<EntityUid> = [
+        ant_uid("Action", "view"),
+        ant_uid("Action", "delete"),
+    ]
+
+    AnalysisDomain {
+        principals: [alice, bob, guest1],
+        actions: move actions,
+        resources: [p_alice, p_bob],
+        contexts: [[]],
+        store: move store,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Unit tests: AnalysisDomain.from_store & RequestFilter
+// -----------------------------------------------------------------------------
+
+test "analyze: AnalysisDomain.from_store populates principals, resources, and default context" {
+    let store = EntityStore.new()
+    let alice = ant_uid("User", "alice")
+    let p1 = ant_uid("Photo", "p1")
+    store.insert(Entity { uid: alice.clone(), attrs: [], parents: [] })
+    store.insert(Entity { uid: p1.clone(), attrs: [], parents: [] })
+
+    let actions: Vec<EntityUid> = [ant_uid("Action", "view")]
+    let domain = AnalysisDomain.from_store(store, actions, [])
+
+    assert domain.principals.len() == 2
+    assert domain.resources.len() == 2
+    assert domain.actions.len() == 1
+    assert domain.contexts.len() == 1
+    assert domain.contexts[0].is_empty()
+
+    let ps = parse_policy_set("""
+        permit (principal == User::"alice", action == Action::"view", resource == Photo::"p1");
+    """)?
+    let filter = RequestFilter {
+        principal_type: .Some(Path.single("User")),
+        principal_uid: .None,
+        action_uid: .Some(ant_uid("Action", "view")),
+        resource_type: .Some(Path.single("Photo")),
+        resource_uid: .None,
+    }
+    let v = verify_must_allow(ps, domain, filter)
+    assert v == .Proved { checked: 1 }
+}
+
+// -----------------------------------------------------------------------------
+// Unit tests: verify_never_allow
+// -----------------------------------------------------------------------------
+
+test "analyze: verify_never_allow proves guests cannot delete photos, then catches escalation" {
+    let domain = ant_photo_domain()
+    let safe_src = """
+        @id("owners-manage-own-photos")
+        permit (
+            principal is User,
+            action in [Action::"view", Action::"delete"],
+            resource is Photo
+        )
+        when { resource.owner == principal };
+
+        @id("guests-view-public")
+        permit (
+            principal in Group::"guests",
+            action == Action::"view",
+            resource is Photo
+        )
+        when { resource.public };
+
+        @id("forbid-guests-delete")
+        forbid (
+            principal in Group::"guests",
+            action == Action::"delete",
+            resource is Photo
+        );
+    """
+    let safe_set = parse_policy_set(safe_src)?
+
+    let guest_delete_filter = RequestFilter {
+        principal_type: .None,
+        principal_uid: .Some(ant_uid("User", "guest1")),
+        action_uid: .Some(ant_uid("Action", "delete")),
+        resource_type: .Some(Path.single("Photo")),
+        resource_uid: .None,
+    }
+
+    let safe_verdict = verify_never_allow(safe_set, domain, guest_delete_filter)
+    assert safe_verdict == .Proved { checked: 2 }
+
+    // Now add a subtle buggy policy that allows anyone to delete public photos
+    // and remove the explicit guest forbid (simulating an accidental refactor).
+    let buggy_src = """
+        @id("owners-manage-own-photos")
+        permit (
+            principal is User,
+            action in [Action::"view", Action::"delete"],
+            resource is Photo
+        )
+        when { resource.owner == principal };
+
+        @id("buggy-public-cleanup")
+        permit (
+            principal is User,
+            action == Action::"delete",
+            resource is Photo
+        )
+        when { resource.public };
+    """
+    let buggy_set = parse_policy_set(buggy_src)?
+
+    let buggy_verdict = verify_never_allow(buggy_set, domain, guest_delete_filter)
+    match buggy_verdict {
+        .Proved { .. } => {
+            assert false
+        }
+        .Violated { counterexample, response, checked } => {
+            assert checked == 1
+            assert counterexample.principal == ant_uid("User", "guest1")
+            assert counterexample.action == ant_uid("Action", "delete")
+            assert counterexample.resource == ant_uid("Photo", "alice_vacation.jpg")
+            assert response.decision == .Allow
+            assert response.determining_policies == [1]
+            assert response.traces[1].id == .Some("buggy-public-cleanup")
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Unit tests: verify_must_allow
+// -----------------------------------------------------------------------------
+
+test "analyze: verify_must_allow proves owners can always view their own photos" {
+    let domain = ant_photo_domain()
+    let src = """
+        @id("owner-view")
+        permit (
+            principal is User,
+            action == Action::"view",
+            resource is Photo
+        )
+        when { resource.owner == principal };
+    """
+    let ps = parse_policy_set(src)?
+
+    // Check alice viewing alice's photo
+    let alice_own_filter = RequestFilter {
+        principal_type: .None,
+        principal_uid: .Some(ant_uid("User", "alice")),
+        action_uid: .Some(ant_uid("Action", "view")),
+        resource_type: .None,
+        resource_uid: .Some(ant_uid("Photo", "alice_vacation.jpg")),
+    }
+    assert verify_must_allow(ps, domain, alice_own_filter) == .Proved { checked: 1 }
+
+    // Check bob viewing bob's photo
+    let bob_own_filter = RequestFilter {
+        principal_type: .None,
+        principal_uid: .Some(ant_uid("User", "bob")),
+        action_uid: .Some(ant_uid("Action", "view")),
+        resource_type: .None,
+        resource_uid: .Some(ant_uid("Photo", "bob_notes.jpg")),
+    }
+    assert verify_must_allow(ps, domain, bob_own_filter) == .Proved { checked: 1 }
+
+    // Now add an overly broad forbid that accidentally blocks private photos even for owners
+    let broken_src = """
+        @id("owner-view")
+        permit (
+            principal is User,
+            action == Action::"view",
+            resource is Photo
+        )
+        when { resource.owner == principal };
+
+        @id("overbroad-private-forbid")
+        forbid (
+            principal,
+            action == Action::"view",
+            resource is Photo
+        )
+        unless { resource.public };
+    """
+    let broken_ps = parse_policy_set(broken_src)?
+
+    // Alice's photo is public, so alice still passes
+    assert verify_must_allow(broken_ps, domain, alice_own_filter) == .Proved { checked: 1 }
+
+    // Bob's photo is private, so verify_must_allow catches the exact counterexample
+    let bob_verdict = verify_must_allow(broken_ps, domain, bob_own_filter)
+    match bob_verdict {
+        .Proved { .. } => {
+            assert false
+        }
+        .Violated { counterexample, response, checked } => {
+            assert checked == 1
+            assert counterexample.principal == ant_uid("User", "bob")
+            assert counterexample.action == ant_uid("Action", "view")
+            assert counterexample.resource == ant_uid("Photo", "bob_notes.jpg")
+            assert response.decision == .Deny
+            assert response.determining_policies == [1]
+            assert response.traces[1].id == .Some("overbroad-private-forbid")
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Unit tests: diff_policy_sets
+// -----------------------------------------------------------------------------
+
+test "analyze: diff_policy_sets detects equivalence, stricter changes, and regressions" {
+    let domain = ant_photo_domain()
+
+    let v1 = parse_policy_set("""
+        @id("staff-view-all")
+        permit (
+            principal in Group::"staff",
+            action == Action::"view",
+            resource is Photo
+        );
+
+        @id("owners-delete")
+        permit (
+            principal is User,
+            action == Action::"delete",
+            resource is Photo
+        )
+        when { resource.owner == principal };
+    """)?
+
+    // Equivalent refactor: split staff view into per-user permits for alice & bob
+    let v1_refactored = parse_policy_set("""
+        @id("alice-view")
+        permit (
+            principal == User::"alice",
+            action == Action::"view",
+            resource is Photo
+        );
+
+        @id("bob-view")
+        permit (
+            principal == User::"bob",
+            action == Action::"view",
+            resource is Photo
+        );
+
+        @id("owners-delete-unless")
+        permit (
+            principal is User,
+            action == Action::"delete",
+            resource is Photo
+        )
+        unless { resource.owner != principal };
+    """)?
+
+    let eq_report = diff_policy_sets(v1, v1_refactored, domain)
+    assert eq_report.total_checked == 12
+    assert eq_report.unchanged_allow == 6
+    assert eq_report.unchanged_deny == 6
+    assert eq_report.is_equivalent()
+    assert eq_report.is_no_more_permissive()
+    assert !eq_report.is_strictly_more_restrictive()
+
+    // Strictly more restrictive: forbid deleting public photos
+    let v2_stricter = parse_policy_set("""
+        @id("staff-view-all")
+        permit (
+            principal in Group::"staff",
+            action == Action::"view",
+            resource is Photo
+        );
+
+        @id("owners-delete")
+        permit (
+            principal is User,
+            action == Action::"delete",
+            resource is Photo
+        )
+        when { resource.owner == principal };
+
+        @id("protect-public")
+        forbid (
+            principal,
+            action == Action::"delete",
+            resource is Photo
+        )
+        when { resource.public };
+    """)?
+
+    let strict_report = diff_policy_sets(v1, v2_stricter, domain)
+    assert strict_report.total_checked == 12
+    assert !strict_report.is_equivalent()
+    assert strict_report.is_no_more_permissive()
+    assert strict_report.is_strictly_more_restrictive()
+    assert strict_report.newly_allowed.is_empty()
+    assert strict_report.newly_denied.len() == 1
+    assert strict_report.newly_denied[0].request.principal == ant_uid("User", "alice")
+    assert strict_report.newly_denied[0].request.action == ant_uid("Action", "delete")
+    assert strict_report.newly_denied[0].request.resource == ant_uid("Photo", "alice_vacation.jpg")
+    assert strict_report.newly_denied[0].old_response.decision == .Allow
+    assert strict_report.newly_denied[0].new_response.decision == .Deny
+    assert strict_report.newly_denied[0].new_response.determining_policies == [2]
+
+    // Regression (privilege escalation): allow guests to view public photos
+    let v3_regression = parse_policy_set("""
+        @id("staff-view-all")
+        permit (
+            principal in Group::"staff",
+            action == Action::"view",
+            resource is Photo
+        );
+
+        @id("owners-delete")
+        permit (
+            principal is User,
+            action == Action::"delete",
+            resource is Photo
+        )
+        when { resource.owner == principal };
+
+        @id("guest-public-view")
+        permit (
+            principal in Group::"guests",
+            action == Action::"view",
+            resource is Photo
+        )
+        when { resource.public };
+    """)?
+
+    let reg_report = diff_policy_sets(v1, v3_regression, domain)
+    assert !reg_report.is_equivalent()
+    assert !reg_report.is_no_more_permissive()
+    assert !reg_report.is_strictly_more_restrictive()
+    assert reg_report.newly_denied.is_empty()
+    assert reg_report.newly_allowed.len() == 1
+    assert reg_report.newly_allowed[0].request.principal == ant_uid("User", "guest1")
+    assert reg_report.newly_allowed[0].request.action == ant_uid("Action", "view")
+    assert reg_report.newly_allowed[0].request.resource == ant_uid("Photo", "alice_vacation.jpg")
+    assert reg_report.newly_allowed[0].old_response.decision == .Deny
+    assert reg_report.newly_allowed[0].new_response.decision == .Allow
+    assert reg_report.newly_allowed[0].new_response.determining_policies == [2]
+}
+
+// -----------------------------------------------------------------------------
+// Unit tests: find_shadowed_permits
+// -----------------------------------------------------------------------------
+
+test "analyze: find_shadowed_permits catches permits overridden by forbid or unmatchable" {
+    let domain = ant_photo_domain()
+    let src = """
+        @id("active-staff-view")
+        permit (
+            principal in Group::"staff",
+            action == Action::"view",
+            resource is Photo
+        );
+
+        @id("shadowed-guest-delete")
+        permit (
+            principal in Group::"guests",
+            action == Action::"delete",
+            resource is Photo
+        );
+
+        @id("broad-forbid-guests")
+        forbid (
+            principal in Group::"guests",
+            action,
+            resource
+        );
+
+        @id("unreachable-permit")
+        permit (
+            principal is Admin,
+            action,
+            resource
+        );
+
+        @id("co-active-alice-view")
+        permit (
+            principal == User::"alice",
+            action == Action::"view",
+            resource is Photo
+        );
+    """
+    let ps = parse_policy_set(src)?
+    let shadowed = find_shadowed_permits(ps, domain)
+
+    // Policy 0 (active-staff-view) and Policy 4 (co-active-alice-view) both contribute to Allow.
+    // Policy 2 is a Forbid (never reported).
+    // Policy 1 is completely shadowed by Policy 2; Policy 3 never matches in domain.
+    assert shadowed == [1, 3]
+}
+
+// -----------------------------------------------------------------------------
+// Unit tests: format_diff_report
+// -----------------------------------------------------------------------------
+
+test "analyze: format_diff_report produces readable summaries for all outcomes" {
+    let domain = ant_photo_domain()
+
+    let base = parse_policy_set("""
+        @id("alice-view")
+        permit (
+            principal == User::"alice",
+            action == Action::"view",
+            resource is Photo
+        );
+    """)?
+
+    let eq_report = diff_policy_sets(base, base, domain)
+    let eq_txt = format_diff_report(eq_report)
+    assert eq_txt.contains("EQUIVALENT")
+    assert eq_txt.contains("Total checked: 12")
+    assert eq_txt.contains("Unchanged allow: 2")
+    assert eq_txt.contains("Unchanged deny: 10")
+    assert eq_txt.contains("Newly allowed (regressions): 0")
+    assert eq_txt.contains("Newly denied (revocations): 0")
+
+    let mixed = parse_policy_set("""
+        @id("bob-delete")
+        permit (
+            principal == User::"bob",
+            action == Action::"delete",
+            resource == Photo::"bob_notes.jpg"
+        );
+    """)?
+
+    let mixed_report = diff_policy_sets(base, mixed, domain)
+    let mixed_txt = format_diff_report(mixed_report)
+    assert mixed_txt.contains("MIXED CHANGES / REGRESSION")
+    assert mixed_txt.contains("Regressions (Deny -> Allow):")
+    assert mixed_txt.contains("Revocations (Allow -> Deny):")
+    assert mixed_txt.contains("User::\"bob\"")
+    assert mixed_txt.contains("Action::\"delete\"")
+    assert mixed_txt.contains("Photo::\"bob_notes.jpg\"")
+    assert mixed_txt.contains("@id(\"bob-delete\")")
+    assert mixed_txt.contains("@id(\"alice-view\")")
+}
+
+// -----------------------------------------------------------------------------
+// Shrinking std.Tape property tests
+// -----------------------------------------------------------------------------
+
+priv fn ant_prop_domain(mut t: std.Tape) -> AnalysisDomain {
+    let store = EntityStore.new()
+
+    let g_admins = ant_uid("Group", "admins")
+    let g_users = ant_uid("Group", "users")
+    let u0 = ant_uid("User", "u0")
+    let u1 = ant_uid("User", "u1")
+    let r0 = ant_uid("Doc", "d0")
+    let r1 = ant_uid("Doc", "d1")
+
+    let u0_parents: Vec<EntityUid> = if t.bool() { [g_admins.clone()] } else { [g_users.clone()] }
+    let u1_parents: Vec<EntityUid> = if t.bool() { [g_users.clone()] } else { [g_admins.clone()] }
+    let r0_owner = if t.bool() { u0.clone() } else { u1.clone() }
+    let r1_owner = if t.bool() { u1.clone() } else { u0.clone() }
+
+    store.insert(Entity { uid: g_admins.clone(), attrs: [], parents: [] })
+    store.insert(Entity { uid: g_users.clone(), attrs: [], parents: [] })
+    store.insert(Entity {
+        uid: u0.clone(),
+        attrs: [ValueEntry { key: "active", value: .Bool(t.bool()) }],
+        parents: move u0_parents,
+    })
+    store.insert(Entity {
+        uid: u1.clone(),
+        attrs: [ValueEntry { key: "active", value: .Bool(t.bool()) }],
+        parents: move u1_parents,
+    })
+    store.insert(Entity {
+        uid: r0.clone(),
+        attrs: [
+            ValueEntry { key: "owner", value: .Entity(move r0_owner) },
+            ValueEntry { key: "public", value: .Bool(t.bool()) },
+        ],
+        parents: [],
+    })
+    store.insert(Entity {
+        uid: r1.clone(),
+        attrs: [
+            ValueEntry { key: "owner", value: .Entity(move r1_owner) },
+            ValueEntry { key: "public", value: .Bool(t.bool()) },
+        ],
+        parents: [],
+    })
+
+    let a_read = ant_uid("Action", "read")
+    let a_write = ant_uid("Action", "write")
+
+    let contexts: Vec<Vec<ValueEntry>> = [
+        [ValueEntry { key: "mfa", value: .Bool(false) }],
+        [ValueEntry { key: "mfa", value: .Bool(true) }],
+    ]
+
+    AnalysisDomain {
+        principals: [u0, u1],
+        actions: [a_read, a_write],
+        resources: [r0, r1],
+        contexts: move contexts,
+        store: move store,
+    }
+}
+
+priv fn ant_prop_principal_constraint(mut t: std.Tape) -> PrincipalConstraint {
+    match t.pick(6) {
+        0 => .Any
+        1 => .Eq(.Entity(ant_uid("User", "u0")))
+        2 => .Eq(.Entity(ant_uid("User", "u1")))
+        3 => .In(.Entity(ant_uid("Group", "admins")))
+        4 => .In(.Entity(ant_uid("Group", "users")))
+        _ => .IsIn { entity_type: Path.single("User"), target: .Entity(ant_uid("Group", "admins")) }
+    }
+}
+
+priv fn ant_prop_action_constraint(mut t: std.Tape) -> ActionConstraint {
+    match t.pick(4) {
+        0 => .Any
+        1 => .Eq(ant_uid("Action", "read"))
+        2 => .Eq(ant_uid("Action", "write"))
+        _ => .InSet([ant_uid("Action", "read"), ant_uid("Action", "write")])
+    }
+}
+
+priv fn ant_prop_resource_constraint(mut t: std.Tape) -> ResourceConstraint {
+    match t.pick(4) {
+        0 => .Any
+        1 => .Eq(.Entity(ant_uid("Doc", "d0")))
+        2 => .Eq(.Entity(ant_uid("Doc", "d1")))
+        _ => .Is(Path.single("Doc"))
+    }
+}
+
+priv fn ant_prop_cond_expr(mut t: std.Tape) -> Expr {
+    match t.pick(6) {
+        0 => .BoolLit(t.bool())
+        1 => .GetAttr { target: Box.new(.Var(.Principal)), attr: "active" }
+        2 => .GetAttr { target: Box.new(.Var(.Resource)), attr: "public" }
+        3 => .GetAttr { target: Box.new(.Var(.Context)), attr: "mfa" }
+        4 => .Binary {
+            op: .Eq,
+            lhs: Box.new(.GetAttr { target: Box.new(.Var(.Resource)), attr: "owner" }),
+            rhs: Box.new(.Var(.Principal)),
+        }
+        _ => .Binary {
+            op: .In,
+            lhs: Box.new(.Var(.Principal)),
+            rhs: Box.new(.EntityUid(ant_uid("Group", "admins"))),
+        }
+    }
+}
+
+priv fn ant_prop_policy_with_effect(mut t: std.Tape, effect: Effect) -> Policy {
+    let principal = ant_prop_principal_constraint(mut t)
+    let action = ant_prop_action_constraint(mut t)
+    let resource = ant_prop_resource_constraint(mut t)
+    let cond_count = t.pick(3)
+    let conditions: Vec<Condition> = []
+    for _ in 0..cond_count {
+        let kind = if t.bool() { ConditionKind.When } else { ConditionKind.Unless }
+        let body = ant_prop_cond_expr(mut t)
+        conditions.push(Condition { kind, body: move body, span: Span.new(0, 0) })
+    }
+    Policy {
+        annotations: [],
+        effect,
+        principal: move principal,
+        action: move action,
+        resource: move resource,
+        conditions: move conditions,
+        span: Span.new(0, 0),
+    }
+}
+
+priv fn ant_prop_policy(mut t: std.Tape) -> Policy {
+    let eff = if t.bool() { Effect.Permit } else { Effect.Forbid }
+    ant_prop_policy_with_effect(mut t, eff)
+}
+
+priv fn ant_prop_policy_set(mut t: std.Tape) -> PolicySet {
+    let n = t.pick(5)
+    let policies: Vec<Policy> = []
+    for _ in 0..n {
+        policies.push(ant_prop_policy(mut t))
+    }
+    PolicySet { policies: move policies }
+}
+
+test "prop monotonicity law 1: adding any forbid never produces newly_allowed" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let domain = ant_prop_domain(mut t)
+    let base = ant_prop_policy_set(mut t)
+    let extra_forbid = ant_prop_policy_with_effect(mut t, .Forbid)
+
+    let extended_policies = base.policies.clone()
+    extended_policies.push(move extra_forbid)
+    let extended = PolicySet { policies: move extended_policies }
+
+    let report = diff_policy_sets(base, extended, domain)
+    assert report.is_no_more_permissive()
+    assert report.newly_allowed.is_empty()
+}
+
+test "prop monotonicity law 2: adding any permit never produces newly_denied" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let domain = ant_prop_domain(mut t)
+    let base = ant_prop_policy_set(mut t)
+    let extra_permit = ant_prop_policy_with_effect(mut t, .Permit)
+
+    let extended_policies = base.policies.clone()
+    extended_policies.push(move extra_permit)
+    let extended = PolicySet { policies: move extended_policies }
+
+    let report = diff_policy_sets(base, extended, domain)
+    assert report.newly_denied.is_empty()
+}
+
+test "prop diff equivalence symmetry and consistency" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let domain = ant_prop_domain(mut t)
+    let set_a = ant_prop_policy_set(mut t)
+    let set_b = ant_prop_policy_set(mut t)
+
+    let ab = diff_policy_sets(set_a, set_b, domain)
+    let ba = diff_policy_sets(set_b, set_a, domain)
+
+    assert ab.total_checked == ba.total_checked
+    assert ab.unchanged_allow == ba.unchanged_allow
+    assert ab.unchanged_deny == ba.unchanged_deny
+    assert ab.newly_allowed.len() == ba.newly_denied.len()
+    assert ab.newly_denied.len() == ba.newly_allowed.len()
+    assert ab.is_equivalent() == ba.is_equivalent()
+
+    // Reflexivity
+    let aa = diff_policy_sets(set_a, set_a, domain)
+    assert aa.is_equivalent()
+
+    // Consistency between verify_never_allow and diff against empty policy set
+    let empty_set = PolicySet { policies: [] }
+    let from_empty = diff_policy_sets(empty_set, set_a, domain)
+    let verdict = verify_never_allow(set_a, domain, RequestFilter.any())
+    match verdict {
+        .Proved { checked } => {
+            assert checked == from_empty.total_checked
+            assert from_empty.newly_allowed.is_empty()
+        }
+        .Violated { counterexample, .. } => {
+            assert !from_empty.newly_allowed.is_empty()
+            assert from_empty.newly_allowed[0].request == counterexample
+        }
+    }
+}

@@ -1,0 +1,1050 @@
+namespace cedar
+
+/// A Cedar authorization request where any subset of `principal`, `action`,
+/// `resource`, or `context` may be unknown (`.None`) during partial evaluation.
+@derive(Eq, Show)
+pub struct PartialRequest {
+    pub principal: Option<EntityUid>
+    pub action: Option<EntityUid>
+    pub resource: Option<EntityUid>
+    pub context: Option<Vec<ValueEntry>>
+}
+
+/// Result of partially evaluating a Cedar expression: either a concrete `Value`
+/// or a simplified residual `Expr`.
+@derive(Eq, Show)
+pub enum PartialValue {
+    Known(Value)
+    Residual(Expr)
+}
+
+/// Overall decision produced by partial authorization.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PartialDecision {
+    Allow
+    Deny
+    Residual
+}
+
+/// Outcome of partially evaluating a single policy.
+@derive(Eq, Show)
+pub enum PartialPolicyOutcome {
+    Satisfied
+    NotApplicable
+    Residual(Policy)
+    Errored(EvalError)
+}
+
+/// Result of partially authorizing a `PartialRequest` against a `PolicySet`.
+@derive(Eq, Show)
+pub struct PartialResponse {
+    pub decision: PartialDecision
+    pub satisfied_permits: Vec<u64>
+    pub satisfied_forbids: Vec<u64>
+    pub residual_policies: Vec<Policy>
+    pub errors: Vec<EvalError>
+}
+
+/// Convert a concrete Cedar `Value` back into an equivalent Cedar `Expr` AST node.
+pub fn value_to_expr(v: Value) -> Option<Expr> {
+    match v {
+        .Bool(b) => .Some(.BoolLit(b))
+        .Long(n) => .Some(.IntLit(n))
+        .Str(s) => .Some(.StrLit(s.clone()))
+        .Entity(uid) => .Some(.EntityUid(uid.clone()))
+        .Ip(ip) => {
+            if (!ip.is_v6 && ip.prefix > 32) || (ip.is_v6 && ip.prefix > 128) {
+                return .None
+            }
+            .Some(.Call {
+                func: Path.single("ip"),
+                args: [.StrLit(ip.to_canonical())],
+            })
+        }
+        .Dec(d) => .Some(.Call {
+            func: Path.single("decimal"),
+            args: [.StrLit(d.to_canonical())],
+        })
+        .Set(items) => {
+            let exprs: Vec<Expr> = []
+            for item in items {
+                let .Some(e) = value_to_expr(item) else { return .None }
+                exprs.push(move e)
+            }
+            .Some(.Set(move exprs))
+        }
+        .Record(entries) => {
+            let out: Vec<RecordEntry> = []
+            for entry in entries {
+                let .Some(e) = value_to_expr(entry.value) else { return .None }
+                out.push(RecordEntry { key: entry.key.clone(), value: move e })
+            }
+            .Some(.Record(move out))
+        }
+    }
+}
+
+priv fn pe_clone_expr(e: Expr) -> Expr {
+    e.clone()
+}
+
+priv fn pe_pv_to_expr(pv: PartialValue, fallback: Expr) -> Expr {
+    match pv {
+        .Residual(e) => e.clone()
+        .Known(v) => match value_to_expr(v) {
+            .Some(e) => e
+            .None => fallback.clone()
+        }
+    }
+}
+
+priv fn pe_checked_add(a: i64, b: i64) -> i64 fails { EvalError } {
+    if b > 0 && a > std.i64.MAX - b {
+        fail EvalError.new(.IntegerOverflow, "integer overflow in addition")
+    }
+    if b < 0 && a < std.i64.MIN - b {
+        fail EvalError.new(.IntegerOverflow, "integer overflow in addition")
+    }
+    a + b
+}
+
+priv fn pe_checked_sub(a: i64, b: i64) -> i64 fails { EvalError } {
+    if b < 0 && a > std.i64.MAX + b {
+        fail EvalError.new(.IntegerOverflow, "integer overflow in subtraction")
+    }
+    if b > 0 && a < std.i64.MIN + b {
+        fail EvalError.new(.IntegerOverflow, "integer overflow in subtraction")
+    }
+    a - b
+}
+
+priv fn pe_checked_neg(a: i64) -> i64 fails { EvalError } {
+    if a == std.i64.MIN {
+        fail EvalError.new(.IntegerOverflow, "integer overflow in negation of i64.MIN")
+    }
+    -a
+}
+
+priv fn pe_checked_mul(a: i64, b: i64) -> i64 fails { EvalError } {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if (a == -1 && b == std.i64.MIN) || (b == -1 && a == std.i64.MIN) {
+        fail EvalError.new(.IntegerOverflow, "integer overflow in multiplication")
+    }
+    if a > 0 {
+        if b > 0 {
+            if a > std.i64.MAX / b {
+                fail EvalError.new(.IntegerOverflow, "integer overflow in multiplication")
+            }
+        } else {
+            if b < std.i64.MIN / a {
+                fail EvalError.new(.IntegerOverflow, "integer overflow in multiplication")
+            }
+        }
+    } else {
+        if b > 0 {
+            if a < std.i64.MIN / b {
+                fail EvalError.new(.IntegerOverflow, "integer overflow in multiplication")
+            }
+        } else {
+            if a < std.i64.MAX / b {
+                fail EvalError.new(.IntegerOverflow, "integer overflow in multiplication")
+            }
+        }
+    }
+    a * b
+}
+
+priv fn pe_set_contains(items: Vec<Value>, needle: Value) -> bool {
+    for item in items {
+        if value_eq(item, needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pe_eval_in_rhs(l_uid: EntityUid, rv: Value, store: EntityStore) -> bool fails { EvalError } {
+    match rv {
+        .Entity(r_uid) => store.is_in(l_uid, r_uid)
+        .Set(elems) => {
+            let found = false
+            for elem in elems {
+                match elem {
+                    .Entity(r_uid) => {
+                        if !found && store.is_in(l_uid, r_uid) {
+                            found = true
+                        }
+                    }
+                    _ => fail EvalError.new(.TypeError, "right-hand side set of `in` must contain only entities")
+                }
+            }
+            found
+        }
+        _ => fail EvalError.new(.TypeError, "right-hand side of `in` must be an entity or set of entities")
+    }
+}
+
+priv fn pe_eval_known_binary(op: BinaryOp, lv: Value, rv: Value, store: EntityStore) -> Value fails { EvalError } {
+    match op {
+        .Eq => .Bool(value_eq(lv, rv))
+        .Neq => .Bool(!value_eq(lv, rv))
+        .Lt => {
+            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `<` must be Long") }
+            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `<` must be Long") }
+            .Bool(a < b)
+        }
+        .Lte => {
+            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `<=` must be Long") }
+            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `<=` must be Long") }
+            .Bool(a <= b)
+        }
+        .Gt => {
+            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `>` must be Long") }
+            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `>` must be Long") }
+            .Bool(a > b)
+        }
+        .Gte => {
+            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `>=` must be Long") }
+            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `>=` must be Long") }
+            .Bool(a >= b)
+        }
+        .Add => {
+            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `+` must be Long") }
+            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `+` must be Long") }
+            .Long(pe_checked_add(a, b)?)
+        }
+        .Sub => {
+            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `-` must be Long") }
+            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `-` must be Long") }
+            .Long(pe_checked_sub(a, b)?)
+        }
+        .Mul => {
+            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `*` must be Long") }
+            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `*` must be Long") }
+            .Long(pe_checked_mul(a, b)?)
+        }
+        .In => {
+            let .Entity(l_uid) = lv else {
+                fail EvalError.new(.TypeError, "left operand of `in` must be Entity")
+            }
+            .Bool(pe_eval_in_rhs(l_uid, rv, store)?)
+        }
+        .And | .Or => fail EvalError.new(.TypeError, "unexpected boolean operator in strict evaluator")
+    }
+}
+
+priv fn pe_eval_binary(op: BinaryOp, lhs: Expr, rhs: Expr, store: EntityStore, req: PartialRequest) -> PartialValue fails { EvalError } {
+    match op {
+        .And => {
+            let lv = partial_eval_expr(lhs, store, req)?
+            match lv {
+                .Known(v) => {
+                    let .Bool(lb) = v else {
+                        fail EvalError.new(.TypeError, "left operand of `&&` must be Bool")
+                    }
+                    if !lb {
+                        return .Known(.Bool(false))
+                    }
+                    let rv = partial_eval_expr(rhs, store, req)?
+                    match rv {
+                        .Known(v2) => {
+                            let .Bool(rb) = v2 else {
+                                fail EvalError.new(.TypeError, "right operand of `&&` must be Bool")
+                            }
+                            .Known(.Bool(rb))
+                        }
+                        .Residual(re) => .Residual(move re)
+                    }
+                }
+                .Residual(le) => {
+                    let r_res = try partial_eval_expr(rhs, store, req)
+                    match r_res {
+                        .Err(_) => .Residual(.Binary {
+                            op: .And,
+                            lhs: Box.new(move le),
+                            rhs: Box.new(rhs.clone()),
+                        })
+                        .Ok(rv) => match rv {
+                            .Known(.Bool(true)) => .Residual(move le)
+                            .Known(_) => .Residual(.Binary {
+                                op: .And,
+                                lhs: Box.new(move le),
+                                rhs: Box.new(pe_pv_to_expr(rv, rhs)),
+                            })
+                            .Residual(re) => .Residual(.Binary {
+                                op: .And,
+                                lhs: Box.new(move le),
+                                rhs: Box.new(pe_clone_expr(re)),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        .Or => {
+            let lv = partial_eval_expr(lhs, store, req)?
+            match lv {
+                .Known(v) => {
+                    let .Bool(lb) = v else {
+                        fail EvalError.new(.TypeError, "left operand of `||` must be Bool")
+                    }
+                    if lb {
+                        return .Known(.Bool(true))
+                    }
+                    let rv = partial_eval_expr(rhs, store, req)?
+                    match rv {
+                        .Known(v2) => {
+                            let .Bool(rb) = v2 else {
+                                fail EvalError.new(.TypeError, "right operand of `||` must be Bool")
+                            }
+                            .Known(.Bool(rb))
+                        }
+                        .Residual(re) => .Residual(move re)
+                    }
+                }
+                .Residual(le) => {
+                    let r_res = try partial_eval_expr(rhs, store, req)
+                    match r_res {
+                        .Err(_) => .Residual(.Binary {
+                            op: .Or,
+                            lhs: Box.new(move le),
+                            rhs: Box.new(rhs.clone()),
+                        })
+                        .Ok(rv) => match rv {
+                            .Known(.Bool(false)) => .Residual(move le)
+                            .Known(_) => .Residual(.Binary {
+                                op: .Or,
+                                lhs: Box.new(move le),
+                                rhs: Box.new(pe_pv_to_expr(rv, rhs)),
+                            })
+                            .Residual(re) => .Residual(.Binary {
+                                op: .Or,
+                                lhs: Box.new(move le),
+                                rhs: Box.new(pe_clone_expr(re)),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            let lv = partial_eval_expr(lhs, store, req)?
+            let rv = partial_eval_expr(rhs, store, req)?
+            match lv {
+                .Known(lval) => match rv {
+                    .Known(rval) => .Known(pe_eval_known_binary(op, lval, rval, store)?)
+                    .Residual(re) => .Residual(.Binary {
+                        op,
+                        lhs: Box.new(pe_pv_to_expr(.Known(move lval), lhs)),
+                        rhs: Box.new(move re),
+                    })
+                }
+                .Residual(le) => .Residual(.Binary {
+                    op,
+                    lhs: Box.new(move le),
+                    rhs: Box.new(pe_pv_to_expr(rv, rhs)),
+                })
+            }
+        }
+    }
+}
+
+priv fn pe_eval_has_known(start: Value, attrs: Vec<str>, store: EntityStore) -> Value fails { EvalError } {
+    let cur = start.clone()
+    for i in 0..attrs.len() {
+        let attr = attrs[i]
+        let next_opt: Option<Value> = match cur {
+            .Record(entries) => value_record_get(entries, attr)
+            .Entity(uid) => {
+                let .Some(ent) = store.get_view(uid) else {
+                    return .Bool(false)
+                }
+                value_record_get(ent.attrs, attr)
+            }
+            _ => {
+                if i == 0 {
+                    fail EvalError.new(.TypeError, "target of `has` must be Entity or Record")
+                }
+                return .Bool(false)
+            }
+        }
+        let .Some(next_val) = next_opt else {
+            return .Bool(false)
+        }
+        if i + 1 == attrs.len() {
+            return .Bool(true)
+        }
+        cur = move next_val
+    }
+    .Bool(true)
+}
+
+priv fn pe_method_arity(method: str) -> Option<u64> {
+    if method == "isEmpty" || method == "isIpv4" || method == "isIpv6"
+        || method == "isLoopback" || method == "isMulticast" {
+        return .Some(0)
+    }
+    if method == "contains" || method == "containsAll" || method == "containsAny"
+        || method == "isInRange" || method == "lessThan" || method == "lessThanOrEqual"
+        || method == "greaterThan" || method == "greaterThanOrEqual" {
+        return .Some(1)
+    }
+    .None
+}
+
+priv fn pe_eval_known_method(recv: Value, method: str, arg_vals: Vec<Value>) -> Value fails { EvalError } {
+    if method == "contains" {
+        let .Set(items) = recv else {
+            fail EvalError.new(.TypeError, "receiver of `contains` must be Set")
+        }
+        return .Bool(pe_set_contains(items, arg_vals[0]))
+    }
+    if method == "containsAll" {
+        let .Set(items) = recv else {
+            fail EvalError.new(.TypeError, "receiver of `containsAll` must be Set")
+        }
+        let .Set(other) = arg_vals[0] else {
+            fail EvalError.new(.TypeError, "argument of `containsAll` must be Set")
+        }
+        for elem in other {
+            if !pe_set_contains(items, elem) {
+                return .Bool(false)
+            }
+        }
+        return .Bool(true)
+    }
+    if method == "containsAny" {
+        let .Set(items) = recv else {
+            fail EvalError.new(.TypeError, "receiver of `containsAny` must be Set")
+        }
+        let .Set(other) = arg_vals[0] else {
+            fail EvalError.new(.TypeError, "argument of `containsAny` must be Set")
+        }
+        for elem in other {
+            if pe_set_contains(items, elem) {
+                return .Bool(true)
+            }
+        }
+        return .Bool(false)
+    }
+    if method == "isEmpty" {
+        let .Set(items) = recv else {
+            fail EvalError.new(.TypeError, "receiver of `isEmpty` must be Set")
+        }
+        return .Bool(items.is_empty())
+    }
+    if method == "isIpv4" || method == "isIpv6" || method == "isLoopback" || method == "isMulticast" {
+        let .Ip(ip) = recv else {
+            fail EvalError.new(.TypeError, "receiver of `$method` must be ipaddr")
+        }
+        if method == "isIpv4" { return .Bool(ip.is_ipv4()) }
+        if method == "isIpv6" { return .Bool(ip.is_ipv6()) }
+        if method == "isLoopback" { return .Bool(ip.is_loopback()) }
+        return .Bool(ip.is_multicast())
+    }
+    if method == "isInRange" {
+        let .Ip(ip) = recv else {
+            fail EvalError.new(.TypeError, "receiver of `isInRange` must be ipaddr")
+        }
+        let .Ip(range) = arg_vals[0] else {
+            fail EvalError.new(.TypeError, "argument of `isInRange` must be ipaddr")
+        }
+        return .Bool(ip.is_in_range(range))
+    }
+    if method == "lessThan" || method == "lessThanOrEqual" || method == "greaterThan" || method == "greaterThanOrEqual" {
+        let .Dec(a) = recv else {
+            fail EvalError.new(.TypeError, "receiver of `$method` must be decimal")
+        }
+        let .Dec(b) = arg_vals[0] else {
+            fail EvalError.new(.TypeError, "argument of `$method` must be decimal")
+        }
+        if method == "lessThan" { return .Bool(a.less_than(b)) }
+        if method == "lessThanOrEqual" { return .Bool(a.less_than_or_equal(b)) }
+        if method == "greaterThan" { return .Bool(a.greater_than(b)) }
+        return .Bool(a.greater_than_or_equal(b))
+    }
+    fail EvalError.new(.UnknownExtension, "unknown method `$method`")
+}
+
+priv fn pe_eval_method(receiver: Expr, method: str, args: Vec<Expr>, store: EntityStore, req: PartialRequest) -> PartialValue fails { EvalError } {
+    let .Some(expected_arity) = pe_method_arity(method) else {
+        fail EvalError.new(.UnknownExtension, "unknown method `$method`")
+    }
+    if args.len() != expected_arity {
+        fail EvalError.new(.ArityMismatch, "`$method` expects $expected_arity argument(s)")
+    }
+    let rv = partial_eval_expr(receiver, store, req)?
+    let arg_pvs: Vec<PartialValue> = []
+    let all_known = rv is .Known(_)
+    for arg in args {
+        let av = partial_eval_expr(arg, store, req)?
+        if av is .Residual(_) {
+            all_known = false
+        }
+        arg_pvs.push(move av)
+    }
+    if all_known {
+        let .Known(rval) = rv else {
+            fail EvalError.new(.TypeError, "unreachable non-known receiver")
+        }
+        let avals: Vec<Value> = []
+        for pv in arg_pvs {
+            if pv is .Known(v) {
+                avals.push(v.clone())
+            }
+        }
+        return .Known(pe_eval_known_method(rval, method, avals)?)
+    }
+    let res_recv = pe_pv_to_expr(rv, receiver)
+    let res_args: Vec<Expr> = []
+    for i in 0..arg_pvs.len() {
+        res_args.push(pe_pv_to_expr(arg_pvs[i], args[i]))
+    }
+    .Residual(.MethodCall {
+        receiver: Box.new(move res_recv),
+        method: method.clone(),
+        args: move res_args,
+    })
+}
+
+/// Partially evaluate a Cedar expression against an `EntityStore` and `PartialRequest`.
+///
+/// Known subexpressions are evaluated identically to `eval_expr`; unknown request
+/// variables remain residual and are simplified using sound algebraic rewrites.
+pub fn partial_eval_expr(expr: Expr, store: EntityStore, req: PartialRequest) -> PartialValue fails { EvalError } {
+    match expr {
+        .BoolLit(b) => .Known(.Bool(b))
+        .IntLit(n) => .Known(.Long(n))
+        .StrLit(s) => .Known(.Str(s.clone()))
+        .EntityUid(uid) => .Known(.Entity(uid.clone()))
+        .Slot(_) => fail EvalError.new(.UnboundSlot, "cannot evaluate unbound template slot")
+        .Var(v) => match v {
+            .Principal => match req.principal {
+                .Some(uid) => .Known(.Entity(uid.clone()))
+                .None => .Residual(.Var(.Principal))
+            }
+            .Action => match req.action {
+                .Some(uid) => .Known(.Entity(uid.clone()))
+                .None => .Residual(.Var(.Action))
+            }
+            .Resource => match req.resource {
+                .Some(uid) => .Known(.Entity(uid.clone()))
+                .None => .Residual(.Var(.Resource))
+            }
+            .Context => match req.context {
+                .Some(entries) => .Known(.Record(entries.clone()))
+                .None => .Residual(.Var(.Context))
+            }
+        }
+        .If { cond, then_expr, else_expr } => {
+            let cv = partial_eval_expr(cond.view(), store, req)?
+            match cv {
+                .Known(v) => {
+                    let .Bool(cb) = v else {
+                        fail EvalError.new(.TypeError, "`if` condition must be Bool")
+                    }
+                    if cb {
+                        partial_eval_expr(then_expr.view(), store, req)?
+                    } else {
+                        partial_eval_expr(else_expr.view(), store, req)?
+                    }
+                }
+                .Residual(ce) => {
+                    let te = match try partial_eval_expr(then_expr.view(), store, req) {
+                        .Ok(tv) => pe_pv_to_expr(tv, then_expr.view())
+                        .Err(_) => pe_clone_expr(then_expr.view())
+                    }
+                    let ee = match try partial_eval_expr(else_expr.view(), store, req) {
+                        .Ok(ev) => pe_pv_to_expr(ev, else_expr.view())
+                        .Err(_) => pe_clone_expr(else_expr.view())
+                    }
+                    .Residual(.If {
+                        cond: Box.new(move ce),
+                        then_expr: Box.new(move te),
+                        else_expr: Box.new(move ee),
+                    })
+                }
+            }
+        }
+        .Binary { op, lhs, rhs } => pe_eval_binary(op, lhs.view(), rhs.view(), store, req)?
+        .Unary { op, expr: inner } => {
+            let iv = partial_eval_expr(inner.view(), store, req)?
+            match iv {
+                .Known(v) => match op {
+                    .Not => {
+                        let .Bool(b) = v else {
+                            fail EvalError.new(.TypeError, "operand of `!` must be Bool")
+                        }
+                        .Known(.Bool(!b))
+                    }
+                    .Neg => {
+                        let .Long(n) = v else {
+                            fail EvalError.new(.TypeError, "operand of unary `-` must be Long")
+                        }
+                        .Known(.Long(pe_checked_neg(n)?))
+                    }
+                }
+                .Residual(ie) => .Residual(.Unary { op, expr: Box.new(move ie) })
+            }
+        }
+        .Has { target, attrs } => {
+            let tv = partial_eval_expr(target.view(), store, req)?
+            match tv {
+                .Known(v) => .Known(pe_eval_has_known(v, attrs, store)?)
+                .Residual(te) => .Residual(.Has { target: Box.new(move te), attrs: attrs.clone() })
+            }
+        }
+        .Like { target, pattern } => {
+            let tv = partial_eval_expr(target.view(), store, req)?
+            match tv {
+                .Known(v) => {
+                    let .Str(s) = v else {
+                        fail EvalError.new(.TypeError, "left operand of `like` must be String")
+                    }
+                    .Known(.Bool(match_like(s, pattern)))
+                }
+                .Residual(te) => .Residual(.Like { target: Box.new(move te), pattern: pattern.clone() })
+            }
+        }
+        .Is { target, entity_type, in_entity } => {
+            let tv = partial_eval_expr(target.view(), store, req)?
+            match tv {
+                .Known(v) => {
+                    let .Entity(uid) = v else {
+                        fail EvalError.new(.TypeError, "left operand of `is` must be Entity")
+                    }
+                    if uid.entity_type != entity_type {
+                        return .Known(.Bool(false))
+                    }
+                    if in_entity is .Some(rhs_box) {
+                        let rv = partial_eval_expr(rhs_box.view(), store, req)?
+                        match rv {
+                            .Known(rval) => .Known(.Bool(pe_eval_in_rhs(uid, rval, store)?))
+                            .Residual(re) => .Residual(.Binary {
+                                op: .In,
+                                lhs: Box.new(.EntityUid(uid.clone())),
+                                rhs: Box.new(move re),
+                            })
+                        }
+                    } else {
+                        .Known(.Bool(true))
+                    }
+                }
+                .Residual(te) => {
+                    let res_in: Option<Box<Expr>> = if in_entity is .Some(rhs_box) {
+                        let re = match try partial_eval_expr(rhs_box.view(), store, req) {
+                            .Ok(rv) => pe_pv_to_expr(rv, rhs_box.view())
+                            .Err(_) => pe_clone_expr(rhs_box.view())
+                        }
+                        .Some(Box.new(move re))
+                    } else {
+                        .None
+                    }
+                    .Residual(.Is {
+                        target: Box.new(move te),
+                        entity_type: entity_type.clone(),
+                        in_entity: move res_in,
+                    })
+                }
+            }
+        }
+        .GetAttr { target, attr } => {
+            let tv = partial_eval_expr(target.view(), store, req)?
+            match tv {
+                .Known(v) => match v {
+                    .Record(entries) => {
+                        let .Some(val) = value_record_get(entries, attr) else {
+                            fail EvalError.new(.AttrNotFound, "record does not have attribute `$attr`")
+                        }
+                        .Known(move val)
+                    }
+                    .Entity(uid) => {
+                        let .Some(ent) = store.get_view(uid) else {
+                            fail EvalError.new(.EntityNotFound, "entity `${uid.entity_type.basename}::\"${uid.id}\"` not found")
+                        }
+                        let .Some(val) = value_record_get(ent.attrs, attr) else {
+                            fail EvalError.new(.AttrNotFound, "entity does not have attribute `$attr`")
+                        }
+                        .Known(move val)
+                    }
+                    _ => fail EvalError.new(.TypeError, "attribute access requires Entity or Record")
+                }
+                .Residual(te) => .Residual(.GetAttr { target: Box.new(move te), attr: attr.clone() })
+            }
+        }
+        .Set(items) => {
+            let pvs: Vec<PartialValue> = []
+            let all_known = true
+            for item in items {
+                let iv = partial_eval_expr(item, store, req)?
+                if iv is .Residual(_) {
+                    all_known = false
+                }
+                pvs.push(move iv)
+            }
+            if all_known {
+                let vals: Vec<Value> = []
+                for pv in pvs {
+                    if pv is .Known(v) {
+                        vals.push(v.clone())
+                    }
+                }
+                return .Known(value_set_from(vals))
+            }
+            let out: Vec<Expr> = []
+            for i in 0..pvs.len() {
+                out.push(pe_pv_to_expr(pvs[i], items[i]))
+            }
+            .Residual(.Set(move out))
+        }
+        .Record(entries) => {
+            let pvs: Vec<PartialValue> = []
+            let all_known = true
+            for entry in entries {
+                let ev = partial_eval_expr(entry.value, store, req)?
+                if ev is .Residual(_) {
+                    all_known = false
+                }
+                pvs.push(move ev)
+            }
+            if all_known {
+                let out: Vec<ValueEntry> = []
+                for i in 0..entries.len() {
+                    if pvs[i] is .Known(val) {
+                        let replaced = for existing in mut out {
+                            if existing.key == entries[i].key {
+                                existing.value = val.clone()
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !replaced {
+                            out.push(ValueEntry { key: entries[i].key.clone(), value: val.clone() })
+                        }
+                    }
+                }
+                return .Known(.Record(move out))
+            }
+            let out_exprs: Vec<RecordEntry> = []
+            for i in 0..entries.len() {
+                let e = pe_pv_to_expr(pvs[i], entries[i].value)
+                out_exprs.push(RecordEntry { key: entries[i].key.clone(), value: move e })
+            }
+            .Residual(.Record(move out_exprs))
+        }
+        .MethodCall { receiver, method, args } => pe_eval_method(receiver.view(), method, args, store, req)?
+        .Call { func, args } => {
+            if func.namespaces.is_empty() && func.basename == "ip" {
+                if args.len() != 1 {
+                    fail EvalError.new(.ArityMismatch, "`ip` expects 1 argument")
+                }
+                let av = partial_eval_expr(args[0], store, req)?
+                match av {
+                    .Known(v) => {
+                        let .Str(s) = v else {
+                            fail EvalError.new(.TypeError, "argument to `ip` must be String")
+                        }
+                        let ip = IpAddr.parse(s) catch {
+                            ExtError { message } => fail EvalError.new(.ExtensionError, message)
+                        }
+                        return .Known(.Ip(ip))
+                    }
+                    .Residual(ae) => return .Residual(.Call { func: func.clone(), args: [move ae] })
+                }
+            }
+            if func.namespaces.is_empty() && func.basename == "decimal" {
+                if args.len() != 1 {
+                    fail EvalError.new(.ArityMismatch, "`decimal` expects 1 argument")
+                }
+                let av = partial_eval_expr(args[0], store, req)?
+                match av {
+                    .Known(v) => {
+                        let .Str(s) = v else {
+                            fail EvalError.new(.TypeError, "argument to `decimal` must be String")
+                        }
+                        let dec = Decimal.parse(s) catch {
+                            ExtError { message } => fail EvalError.new(.ExtensionError, message)
+                        }
+                        return .Known(.Dec(dec))
+                    }
+                    .Residual(ae) => return .Residual(.Call { func: func.clone(), args: [move ae] })
+                }
+            }
+            fail EvalError.new(.UnknownExtension, "unknown extension function `${func.basename}`")
+        }
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum pe_ScopeState {
+    Satisfied
+    Failed
+    Residual
+}
+
+priv fn pe_resolve_slot(target: EntityOrSlot) -> EntityUid fails { EvalError } {
+    match target {
+        .Entity(uid) => uid.clone()
+        .Slot(_) => fail EvalError.new(.UnboundSlot, "cannot evaluate policy with unbound template slot")
+    }
+}
+
+priv fn pe_eval_principal_scope(c: PrincipalConstraint, p_opt: Option<EntityUid>, store: EntityStore) -> (pe_ScopeState, PrincipalConstraint) fails { EvalError } {
+    match c {
+        .Any => (.Satisfied, .Any)
+        .Eq(target) => {
+            let uid = pe_resolve_slot(target)?
+            match p_opt {
+                .Some(p) => if p == uid { (.Satisfied, .Any) } else { (.Failed, .Any) }
+                .None => (.Residual, c.clone())
+            }
+        }
+        .In(target) => {
+            let uid = pe_resolve_slot(target)?
+            match p_opt {
+                .Some(p) => if store.is_in(p, uid) { (.Satisfied, .Any) } else { (.Failed, .Any) }
+                .None => (.Residual, c.clone())
+            }
+        }
+        .Is(ty) => match p_opt {
+            .Some(p) => if p.entity_type == ty { (.Satisfied, .Any) } else { (.Failed, .Any) }
+            .None => (.Residual, c.clone())
+        }
+        .IsIn { entity_type, target } => {
+            let uid = pe_resolve_slot(target)?
+            match p_opt {
+                .Some(p) => if p.entity_type == entity_type && store.is_in(p, uid) { (.Satisfied, .Any) } else { (.Failed, .Any) }
+                .None => (.Residual, c.clone())
+            }
+        }
+    }
+}
+
+priv fn pe_eval_action_scope(c: ActionConstraint, a_opt: Option<EntityUid>, store: EntityStore) -> (pe_ScopeState, ActionConstraint) {
+    match c {
+        .Any => (.Satisfied, .Any)
+        .Eq(uid) => match a_opt {
+            .Some(a) => if a == uid { (.Satisfied, .Any) } else { (.Failed, .Any) }
+            .None => (.Residual, c.clone())
+        }
+        .In(uid) => match a_opt {
+            .Some(a) => if store.is_in(a, uid) { (.Satisfied, .Any) } else { (.Failed, .Any) }
+            .None => (.Residual, c.clone())
+        }
+        .InSet(uids) => match a_opt {
+            .Some(a) => {
+                for uid in uids {
+                    if store.is_in(a, uid) {
+                        return (.Satisfied, .Any)
+                    }
+                }
+                (.Failed, .Any)
+            }
+            .None => (.Residual, c.clone())
+        }
+    }
+}
+
+priv fn pe_eval_resource_scope(c: ResourceConstraint, r_opt: Option<EntityUid>, store: EntityStore) -> (pe_ScopeState, ResourceConstraint) fails { EvalError } {
+    match c {
+        .Any => (.Satisfied, .Any)
+        .Eq(target) => {
+            let uid = pe_resolve_slot(target)?
+            match r_opt {
+                .Some(r) => if r == uid { (.Satisfied, .Any) } else { (.Failed, .Any) }
+                .None => (.Residual, c.clone())
+            }
+        }
+        .In(target) => {
+            let uid = pe_resolve_slot(target)?
+            match r_opt {
+                .Some(r) => if store.is_in(r, uid) { (.Satisfied, .Any) } else { (.Failed, .Any) }
+                .None => (.Residual, c.clone())
+            }
+        }
+        .Is(ty) => match r_opt {
+            .Some(r) => if r.entity_type == ty { (.Satisfied, .Any) } else { (.Failed, .Any) }
+            .None => (.Residual, c.clone())
+        }
+        .IsIn { entity_type, target } => {
+            let uid = pe_resolve_slot(target)?
+            match r_opt {
+                .Some(r) => if r.entity_type == entity_type && store.is_in(r, uid) { (.Satisfied, .Any) } else { (.Failed, .Any) }
+                .None => (.Residual, c.clone())
+            }
+        }
+    }
+}
+
+/// Partially evaluate a single `Policy` against an `EntityStore` and `PartialRequest`.
+pub fn partial_eval_policy(policy: Policy, store: EntityStore, req: PartialRequest) -> PartialPolicyOutcome {
+    let p_res = try pe_eval_principal_scope(policy.principal, req.principal, store)
+    let p_pair = match p_res {
+        .Ok(pair) => pair
+        .Err(err) => return .Errored(move err)
+    }
+    let a_pair = pe_eval_action_scope(policy.action, req.action, store)
+    let r_res = try pe_eval_resource_scope(policy.resource, req.resource, store)
+    let r_pair = match r_res {
+        .Ok(pair) => pair
+        .Err(err) => return .Errored(move err)
+    }
+
+    if p_pair.0 == .Failed || a_pair.0 == .Failed || r_pair.0 == .Failed {
+        return .NotApplicable
+    }
+
+    let scope_residual = p_pair.0 == .Residual || a_pair.0 == .Residual || r_pair.0 == .Residual
+    let res_conds: Vec<Condition> = []
+
+    for cond in policy.conditions {
+        let eval_res = try partial_eval_expr(cond.body, store, req)
+        match eval_res {
+            .Err(err) => return .Errored(err.clone())
+            .Ok(pv) => match pv {
+                .Known(v) => {
+                    let .Bool(b) = v else {
+                        return .Errored(EvalError.new(.TypeError, "policy condition must evaluate to Bool"))
+                    }
+                    match cond.kind {
+                        .When => {
+                            if !b { return .NotApplicable }
+                        }
+                        .Unless => {
+                            if b { return .NotApplicable }
+                        }
+                    }
+                }
+                .Residual(re) => {
+                    res_conds.push(Condition {
+                        kind: cond.kind,
+                        body: pe_clone_expr(re),
+                        span: cond.span,
+                    })
+                }
+            }
+        }
+    }
+
+    if !scope_residual && res_conds.is_empty() {
+        return .Satisfied
+    }
+
+    .Residual(Policy {
+        annotations: policy.annotations.clone(),
+        effect: policy.effect,
+        principal: move p_pair.1,
+        action: move a_pair.1,
+        resource: move r_pair.1,
+        conditions: move res_conds,
+        span: policy.span,
+    })
+}
+
+priv fn pe_satisfied_permit_policy(policy: Policy) -> Policy {
+    Policy {
+        annotations: policy.annotations.clone(),
+        effect: .Permit,
+        principal: .Any,
+        action: .Any,
+        resource: .Any,
+        conditions: [],
+        span: policy.span,
+    }
+}
+
+/// Partially authorize a `PartialRequest` against a `PolicySet` and `EntityStore`.
+///
+/// Produces `.Allow` or `.Deny` whenever the outcome is already determined by
+/// the known fields, or `.Residual` with a self-contained simplified set of
+/// `residual_policies` that evaluates to the exact same `Decision` as the
+/// original `PolicySet` on every concrete completion of `req`.
+pub fn partial_authorize(policies: PolicySet, store: EntityStore, req: PartialRequest) -> PartialResponse {
+    let satisfied_permits: Vec<u64> = []
+    let satisfied_forbids: Vec<u64> = []
+    let satisfied_permit_policies: Vec<Policy> = []
+    let residual_permits: Vec<Policy> = []
+    let residual_forbids: Vec<Policy> = []
+    let errors: Vec<EvalError> = []
+
+    for i in 0..policies.policies.len() {
+        let policy = policies.policies[i]
+        match partial_eval_policy(policy, store, req) {
+            .Satisfied => match policy.effect {
+                .Permit => {
+                    satisfied_permits.push(i)
+                    satisfied_permit_policies.push(pe_satisfied_permit_policy(policy))
+                }
+                .Forbid => satisfied_forbids.push(i)
+            }
+            .NotApplicable => ()
+            .Errored(err) => errors.push(move err)
+            .Residual(res_pol) => match res_pol.effect {
+                .Permit => residual_permits.push(move res_pol)
+                .Forbid => residual_forbids.push(move res_pol)
+            }
+        }
+    }
+
+    if !satisfied_forbids.is_empty() {
+        return PartialResponse {
+            decision: .Deny,
+            satisfied_permits: move satisfied_permits,
+            satisfied_forbids: move satisfied_forbids,
+            residual_policies: [],
+            errors: move errors,
+        }
+    }
+
+    if !satisfied_permits.is_empty() && residual_forbids.is_empty() {
+        return PartialResponse {
+            decision: .Allow,
+            satisfied_permits: move satisfied_permits,
+            satisfied_forbids: move satisfied_forbids,
+            residual_policies: [],
+            errors: move errors,
+        }
+    }
+
+    if satisfied_permits.is_empty() && residual_permits.is_empty() {
+        return PartialResponse {
+            decision: .Deny,
+            satisfied_permits: move satisfied_permits,
+            satisfied_forbids: move satisfied_forbids,
+            residual_policies: [],
+            errors: move errors,
+        }
+    }
+
+    // Decision is Residual: assemble a self-contained residual policy set.
+    // If a permit is already satisfied (with remaining residual forbids),
+    // include the simplified unconditional permit(s) alongside the residual forbids
+    // so re-evaluating `residual_policies` yields `.Allow` when no forbid matches.
+    let residual_policies: Vec<Policy> = []
+    if !satisfied_permit_policies.is_empty() {
+        for p in satisfied_permit_policies {
+            residual_policies.push(p.clone())
+        }
+        for f in residual_forbids {
+            residual_policies.push(f.clone())
+        }
+    } else {
+        for p in residual_permits {
+            residual_policies.push(p.clone())
+        }
+        for f in residual_forbids {
+            residual_policies.push(f.clone())
+        }
+    }
+
+    PartialResponse {
+        decision: .Residual,
+        satisfied_permits: move satisfied_permits,
+        satisfied_forbids: move satisfied_forbids,
+        residual_policies: move residual_policies,
+        errors: move errors,
+    }
+}

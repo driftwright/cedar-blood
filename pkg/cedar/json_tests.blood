@@ -1,0 +1,773 @@
+namespace cedar
+
+priv fn jsnt_uid(ty: str, id: str) -> EntityUid {
+    EntityUid { entity_type: Path.single(ty), id: id.clone() }
+}
+
+priv fn jsnt_ns_uid(ns: str, ty: str, id: str) -> EntityUid {
+    EntityUid {
+        entity_type: Path { namespaces: [ns.clone()], basename: ty.clone() },
+        id: id.clone(),
+    }
+}
+
+priv fn jsnt_photoflash_policies() -> str {
+    """
+    @id("owner-full-access")
+    permit (
+        principal is PhotoFlash::User,
+        action in [
+            PhotoFlash::Action::"viewPhoto",
+            PhotoFlash::Action::"editPhoto",
+            PhotoFlash::Action::"deletePhoto",
+        ],
+        resource is PhotoFlash::Photo
+    )
+    when { resource.owner == principal };
+
+    @id("public-showcase-view")
+    @audit
+    permit (
+        principal is PhotoFlash::User in PhotoFlash::UserGroup::"photographers",
+        action == PhotoFlash::Action::"viewPhoto",
+        resource is PhotoFlash::Photo in PhotoFlash::Album::"public_showcase"
+    )
+    when {
+        (resource.filename like "*.jpg" || resource.filename like "*.png") &&
+        context has quality_score &&
+        context.quality_score.greaterThanOrEqual(decimal("0.80"))
+    };
+
+    @id("shared-photo-view")
+    permit (
+        principal is PhotoFlash::User,
+        action == PhotoFlash::Action::"viewPhoto",
+        resource is PhotoFlash::Photo
+    )
+    when {
+        resource has sharedWith &&
+        resource.sharedWith.contains(principal)
+    };
+
+    @id("corporate-upload")
+    permit (
+        principal is PhotoFlash::User,
+        action == PhotoFlash::Action::"uploadPhoto",
+        resource is PhotoFlash::Album
+    )
+    when {
+        context has network &&
+        context.network.source_ip.isInRange(ip("10.0.0.0/8"))
+    }
+    when {
+        (["JPEG", "PNG"].contains(context.filetype) && context.filesize_mb <= 10) ||
+        (context.filetype == "RAW" &&
+         context.filesize_mb <= 100 &&
+         principal in PhotoFlash::UserGroup::"AVTeam")
+    };
+
+    @id("private-photo-forbid")
+    @advice("Only the photo owner or account admins may access private photos.")
+    forbid (
+        principal,
+        action,
+        resource is PhotoFlash::Photo
+    )
+    when { resource.private }
+    unless {
+        resource.owner == principal ||
+        (resource has account.admins && resource.account.admins.contains(principal))
+    };
+
+    @id("require-auth-and-valid-source")
+    forbid (
+        principal is PhotoFlash::User,
+        action,
+        resource
+    )
+    unless {
+        context.network.authenticated &&
+        !principal.suspended &&
+        !(context.network.source_ip.isLoopback()) &&
+        !(context.network.source_ip.isMulticast())
+    };
+    """
+}
+
+priv fn jsnt_photoflash_entities_json() -> str {
+    """
+    [
+      {
+        "uid": { "type": "PhotoFlash::UserGroup", "id": "photographers" },
+        "attrs": {},
+        "parents": []
+      },
+      {
+        "uid": { "type": "PhotoFlash::UserGroup", "id": "AVTeam" },
+        "attrs": {},
+        "parents": []
+      },
+      {
+        "uid": { "type": "PhotoFlash::User", "id": "alice" },
+        "attrs": {
+          "department": "Photography",
+          "jobLevel": 4,
+          "suspended": false
+        },
+        "parents": [
+          { "type": "PhotoFlash::UserGroup", "id": "photographers" },
+          { "type": "PhotoFlash::UserGroup", "id": "AVTeam" }
+        ]
+      },
+      {
+        "uid": { "type": "PhotoFlash::User", "id": "bob" },
+        "attrs": {
+          "department": "Engineering",
+          "jobLevel": 6,
+          "suspended": false
+        },
+        "parents": [
+          { "type": "PhotoFlash::UserGroup", "id": "photographers" }
+        ]
+      },
+      {
+        "uid": { "type": "PhotoFlash::User", "id": "mallory" },
+        "attrs": {
+          "department": "External",
+          "jobLevel": 1,
+          "suspended": true
+        },
+        "parents": []
+      },
+      {
+        "uid": { "type": "PhotoFlash::Account", "id": "acme_media" },
+        "attrs": {
+          "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+          "admins": [
+            { "__entity": { "type": "PhotoFlash::User", "id": "bob" } }
+          ],
+          "suspended": false
+        },
+        "parents": []
+      },
+      {
+        "uid": { "type": "PhotoFlash::Album", "id": "public_showcase" },
+        "attrs": {
+          "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+          "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+          "private": false
+        },
+        "parents": [
+          { "type": "PhotoFlash::Account", "id": "acme_media" }
+        ]
+      },
+      {
+        "uid": { "type": "PhotoFlash::Album", "id": "summer_2026" },
+        "attrs": {
+          "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+          "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+          "private": false
+        },
+        "parents": [
+          { "type": "PhotoFlash::Album", "id": "public_showcase" }
+        ]
+      },
+      {
+        "uid": { "type": "PhotoFlash::Album", "id": "private_vault" },
+        "attrs": {
+          "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+          "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+          "private": true
+        },
+        "parents": [
+          { "type": "PhotoFlash::Account", "id": "acme_media" }
+        ]
+      },
+      {
+        "uid": { "type": "PhotoFlash::Photo", "id": "sunset.jpg" },
+        "attrs": {
+          "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+          "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+          "filename": "sunset.jpg",
+          "private": false,
+          "labels": ["landscape", "featured"]
+        },
+        "parents": [
+          { "type": "PhotoFlash::Album", "id": "summer_2026" }
+        ]
+      },
+      {
+        "uid": { "type": "PhotoFlash::Photo", "id": "secret.png" },
+        "attrs": {
+          "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+          "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+          "filename": "secret.png",
+          "private": true,
+          "labels": ["confidential"],
+          "sharedWith": [
+            { "__entity": { "type": "PhotoFlash::User", "id": "alice" } }
+          ]
+        },
+        "parents": [
+          { "type": "PhotoFlash::Album", "id": "private_vault" }
+        ]
+      }
+    ]
+    """
+}
+
+// -----------------------------------------------------------------------------
+// parse_entity_uid_str tests
+// -----------------------------------------------------------------------------
+
+test "json: parse_entity_uid_str simple and namespaced" {
+    let u1 = parse_entity_uid_str("User::\"alice\"")?
+    assert u1 == jsnt_uid("User", "alice")
+
+    let u2 = parse_entity_uid_str("PhotoFlash::Photo::\"p1\"")?
+    assert u2 == jsnt_ns_uid("PhotoFlash", "Photo", "p1")
+
+    let u3 = parse_entity_uid_str("Org::Team::Service::\"id with \\\"quotes\\\"\"")?
+    assert u3.entity_type.namespaces == ["Org", "Team"]
+    assert u3.entity_type.basename == "Service"
+    assert u3.id == "id with \"quotes\""
+}
+
+test "json: parse_entity_uid_str rejects non-uid expressions and trailing tokens" {
+    assert (try parse_entity_uid_str("123")).is_err()
+    assert (try parse_entity_uid_str("\"just a string\"")).is_err()
+    assert (try parse_entity_uid_str("User::\"alice\" + 1")).is_err()
+    assert (try parse_entity_uid_str("")).is_err()
+}
+
+// -----------------------------------------------------------------------------
+// parse_entities_json tests
+// -----------------------------------------------------------------------------
+
+test "json: parse_entities_json supports all UID formats and value types" {
+    let src = """
+    [
+      {
+        "uid": { "type": "UserGroup", "id": "friends" },
+        "attrs": {},
+        "parents": []
+      },
+      {
+        "uid": { "__entity": { "type": "UserGroup", "id": "admins" } }
+      },
+      {
+        "uid": "User::\\"alice\\"",
+        "attrs": {
+          "active": true,
+          "level": -42,
+          "name": "Alice",
+          "tags": ["a", "b", "a"],
+          "manager": { "__entity": { "type": "User", "id": "bob" } },
+          "net": { "__extn": { "fn": "ip", "arg": "192.168.1.0/24" } },
+          "score": { "__extn": { "fn": "decimal", "arg": "12.3450" } },
+          "nested": {
+            "inner_set": [1, 2, 2, 3],
+            "inner_rec": {
+              "flag": false,
+              "v6": { "__extn": { "fn": "ip", "arg": "2001:db8::1" } }
+            }
+          }
+        },
+        "parents": [
+          { "type": "UserGroup", "id": "friends" },
+          { "__entity": { "type": "UserGroup", "id": "admins" } },
+          "UserGroup::\\"extra\\""
+        ]
+      }
+    ]
+    """
+    let store = parse_entities_json(src)?
+    assert store.entities.len() == 3
+
+    let alice_uid = jsnt_uid("User", "alice")
+    assert store.is_in(alice_uid, jsnt_uid("UserGroup", "friends"))
+    assert store.is_in(alice_uid, jsnt_uid("UserGroup", "admins"))
+    assert store.is_in(alice_uid, jsnt_uid("UserGroup", "extra"))
+
+    let .Some(alice) = store.get_view(alice_uid) else {
+        assert false
+        return
+    }
+    assert value_record_get(alice.attrs, "active") == .Some(.Bool(true))
+    assert value_record_get(alice.attrs, "level") == .Some(.Long(-42))
+    assert value_record_get(alice.attrs, "name") == .Some(.Str("Alice"))
+
+    // Set deduplication via value_set_from
+    let .Some(.Set(tags)) = value_record_get(alice.attrs, "tags") else {
+        assert false
+        return
+    }
+    assert tags.len() == 2
+
+    // __entity
+    assert value_record_get(alice.attrs, "manager") == .Some(.Entity(jsnt_uid("User", "bob")))
+
+    // __extn ip and decimal
+    let expected_ip = IpAddr.parse("192.168.1.0/24")?
+    let expected_dec = Decimal.parse("12.345")?
+    assert value_record_get(alice.attrs, "net") == .Some(.Ip(expected_ip))
+    assert value_record_get(alice.attrs, "score") == .Some(.Dec(expected_dec))
+
+    // Nested record + nested set + nested extn
+    let .Some(.Record(nested)) = value_record_get(alice.attrs, "nested") else {
+        assert false
+        return
+    }
+    let .Some(.Set(inner_set)) = value_record_get(nested, "inner_set") else {
+        assert false
+        return
+    }
+    assert inner_set.len() == 3
+    let .Some(.Record(inner_rec)) = value_record_get(nested, "inner_rec") else {
+        assert false
+        return
+    }
+    assert value_record_get(inner_rec, "flag") == .Some(.Bool(false))
+    let expected_v6 = IpAddr.parse("2001:db8::1")?
+    assert value_record_get(inner_rec, "v6") == .Some(.Ip(expected_v6))
+}
+
+test "json: parse_entities_json rejects invalid inputs" {
+    // Malformed JSON
+    assert (try parse_entities_json("{not json")).is_err()
+    // Root not an array
+    assert (try parse_entities_json("{}")).is_err()
+    // Non-integer float
+    assert (try parse_entities_json("[{\"uid\": \"User::\\\"a\\\"\", \"attrs\": {\"x\": 1.5}, \"parents\": []}]")).is_err()
+    // Float with .0 still rejected as non-integer JSON number
+    assert (try parse_entities_json("[{\"uid\": \"User::\\\"a\\\"\", \"attrs\": {\"x\": 1.0}, \"parents\": []}]")).is_err()
+    // Scientific notation rejected
+    assert (try parse_entities_json("[{\"uid\": \"User::\\\"a\\\"\", \"attrs\": {\"x\": 1e3}, \"parents\": []}]")).is_err()
+    // JSON null rejected
+    assert (try parse_entities_json("[{\"uid\": \"User::\\\"a\\\"\", \"attrs\": {\"x\": null}, \"parents\": []}]")).is_err()
+    // Unknown extension function
+    assert (try parse_entities_json("[{\"uid\": \"User::\\\"a\\\"\", \"attrs\": {\"x\": {\"__extn\": {\"fn\": \"datetime\", \"arg\": \"2026-01-01\"}}}, \"parents\": []}]")).is_err()
+    // Invalid IP argument
+    assert (try parse_entities_json("[{\"uid\": \"User::\\\"a\\\"\", \"attrs\": {\"x\": {\"__extn\": {\"fn\": \"ip\", \"arg\": \"999.1.1.1\"}}}, \"parents\": []}]")).is_err()
+    // Invalid decimal argument
+    assert (try parse_entities_json("[{\"uid\": \"User::\\\"a\\\"\", \"attrs\": {\"x\": {\"__extn\": {\"fn\": \"decimal\", \"arg\": \"1.23456\"}}}, \"parents\": []}]")).is_err()
+    // Missing uid
+    assert (try parse_entities_json("[{\"attrs\": {}, \"parents\": []}]")).is_err()
+    // Duplicate entity UID
+    assert (try parse_entities_json("[{\"uid\": \"User::\\\"a\\\"\"}, {\"uid\": \"User::\\\"a\\\"\"}]")).is_err()
+    // Invalid entity type
+    assert (try parse_entities_json("[{\"uid\": {\"type\": \"Bad::\", \"id\": \"a\"}}]")).is_err()
+    // Mixed __entity with extra key in record
+    assert (try parse_entities_json("[{\"uid\": \"User::\\\"a\\\"\", \"attrs\": {\"x\": {\"__entity\": {\"type\": \"User\", \"id\": \"b\"}, \"extra\": 1}}}]")).is_err()
+    // Duplicate key inside record
+    assert (try parse_entities_json("[{\"uid\": \"User::\\\"a\\\"\", \"attrs\": {\"k\": 1, \"k\": 2}}]")).is_err()
+}
+
+// -----------------------------------------------------------------------------
+// parse_request_json tests
+// -----------------------------------------------------------------------------
+
+test "json: parse_request_json with full context and omitted context" {
+    let req_min = parse_request_json("""
+    {
+      "principal": "User::\\"alice\\"",
+      "action": { "type": "Action", "id": "view" },
+      "resource": { "__entity": { "type": "Photo", "id": "p1" } }
+    }
+    """)?
+    assert req_min.principal == jsnt_uid("User", "alice")
+    assert req_min.action == jsnt_uid("Action", "view")
+    assert req_min.resource == jsnt_uid("Photo", "p1")
+    assert req_min.context.is_empty()
+
+    let req_full = parse_request_json("""
+    {
+      "principal": { "type": "PhotoFlash::User", "id": "alice" },
+      "action": { "type": "PhotoFlash::Action", "id": "viewPhoto" },
+      "resource": { "type": "PhotoFlash::Photo", "id": "sunset.jpg" },
+      "context": {
+        "network": {
+          "source_ip": { "__extn": { "fn": "ip", "arg": "10.24.0.15" } },
+          "authenticated": true
+        },
+        "quality_score": { "__extn": { "fn": "decimal", "arg": "0.95" } }
+      }
+    }
+    """)?
+    assert req_full.principal == jsnt_ns_uid("PhotoFlash", "User", "alice")
+    assert req_full.action == jsnt_ns_uid("PhotoFlash", "Action", "viewPhoto")
+    assert req_full.resource == jsnt_ns_uid("PhotoFlash", "Photo", "sunset.jpg")
+    assert req_full.context.len() == 2
+    let expected_score = Decimal.parse("0.95")?
+    assert value_record_get(req_full.context, "quality_score") == .Some(.Dec(expected_score))
+}
+
+test "json: parse_request_json rejects missing/bad fields" {
+    assert (try parse_request_json("[]")).is_err()
+    assert (try parse_request_json("{\"action\": \"Action::\\\"v\\\"\", \"resource\": \"Photo::\\\"p\\\"\"}")).is_err()
+    assert (try parse_request_json("{\"principal\": \"User::\\\"a\\\"\", \"resource\": \"Photo::\\\"p\\\"\"}")).is_err()
+    assert (try parse_request_json("{\"principal\": \"User::\\\"a\\\"\", \"action\": \"Action::\\\"v\\\"\"}")).is_err()
+    assert (try parse_request_json("{\"principal\": \"User::\\\"a\\\"\", \"action\": \"Action::\\\"v\\\"\", \"resource\": \"Photo::\\\"p\\\"\", \"context\": [1, 2]}")).is_err()
+    assert (try parse_request_json("{\"principal\": \"User::\\\"a\\\"\", \"action\": \"Action::\\\"v\\\"\", \"resource\": \"Photo::\\\"p\\\"\", \"unknown\": 1}")).is_err()
+}
+
+// -----------------------------------------------------------------------------
+// format_response_explain & format_response_json tests
+// -----------------------------------------------------------------------------
+
+test "json: format_response_explain and format_response_json on allow with error" {
+    let ps = parse_policy_set("""
+        @id("broken-forbid")
+        forbid (principal, action, resource)
+        when { principal.missing_attr == 1 };
+
+        @id("allow-alice")
+        permit (principal == User::"alice", action == Action::"view", resource);
+
+        permit (principal == User::"bob", action, resource);
+    """)?
+    let store = parse_entities_json("""
+        [{"uid": "User::\\"alice\\"", "attrs": {}, "parents": []}]
+    """)?
+    let req = parse_request_json("""
+        {
+          "principal": "User::\\"alice\\"",
+          "action": "Action::\\"view\\"",
+          "resource": "Photo::\\"p1\\""
+        }
+    """)?
+    let resp = authorize(ps, store, req)
+    assert resp.decision == .Allow
+    assert resp.determining_policies == [1]
+    assert resp.errors.len() == 1
+
+    let explain = format_response_explain(ps, resp)
+    assert explain.contains("Decision: ALLOW")
+    assert explain.contains("policy#1 (@id=\"allow-alice\")")
+    assert explain.contains("[ERROR]")
+    assert explain.contains("[SATISFIED]")
+    assert explain.contains("[NOT APPLICABLE]")
+    assert explain.contains("AttrNotFound")
+
+    let json_str = format_response_json(resp)
+    let parsed = match try std.json.Value.parse(json_str) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let .Some(dec_v) = parsed.get_view("decision") else {
+        assert false
+        return
+    }
+    assert dec_v.as_str() == .Some("Allow")
+    let .Some(det) = parsed.get_view("determining_policies") else {
+        assert false
+        return
+    }
+    assert det.len() == 1
+    let .Some(v0) = det.at_view(0) else {
+        assert false
+        return
+    }
+    assert v0.as_i64() == .Some(1)
+
+    let .Some(errs) = parsed.get_view("errors") else {
+        assert false
+        return
+    }
+    assert errs.len() == 1
+    let .Some(e0) = errs.at_view(0) else {
+        assert false
+        return
+    }
+    let .Some(ek) = e0.get_view("kind") else {
+        assert false
+        return
+    }
+    assert ek.as_str() == .Some("AttrNotFound")
+
+    let .Some(traces) = parsed.get_view("traces") else {
+        assert false
+        return
+    }
+    assert traces.len() == 3
+    let .Some(t0) = traces.at_view(0) else {
+        assert false
+        return
+    }
+    let .Some(t0_out) = t0.get_view("outcome") else {
+        assert false
+        return
+    }
+    assert t0_out.as_str() == .Some("Errored")
+    let .Some(t0_id) = t0.get_view("id") else {
+        assert false
+        return
+    }
+    assert t0_id.as_str() == .Some("broken-forbid")
+    let .Some(t1) = traces.at_view(1) else {
+        assert false
+        return
+    }
+    let .Some(t1_out) = t1.get_view("outcome") else {
+        assert false
+        return
+    }
+    assert t1_out.as_str() == .Some("Satisfied")
+    let .Some(t1_eff) = t1.get_view("effect") else {
+        assert false
+        return
+    }
+    assert t1_eff.as_str() == .Some("permit")
+    let .Some(t2) = traces.at_view(2) else {
+        assert false
+        return
+    }
+    let .Some(t2_out) = t2.get_view("outcome") else {
+        assert false
+        return
+    }
+    assert t2_out.as_str() == .Some("NotApplicable")
+    let .Some(t2_id) = t2.get_view("id") else {
+        assert false
+        return
+    }
+    assert t2_id.is_null()
+}
+
+// -----------------------------------------------------------------------------
+// End-to-end PhotoFlash JSON authorization tests
+// -----------------------------------------------------------------------------
+
+test "json: end-to-end PhotoFlash allow via public-showcase-view (hierarchy + decimal + ip)" {
+    let ps = parse_policy_set(jsnt_photoflash_policies())?
+    let store = parse_entities_json(jsnt_photoflash_entities_json())?
+    let req = parse_request_json("""
+    {
+      "principal": { "type": "PhotoFlash::User", "id": "alice" },
+      "action": { "type": "PhotoFlash::Action", "id": "viewPhoto" },
+      "resource": { "type": "PhotoFlash::Photo", "id": "sunset.jpg" },
+      "context": {
+        "network": {
+          "source_ip": { "__extn": { "fn": "ip", "arg": "10.24.0.15" } },
+          "authenticated": true
+        },
+        "quality_score": { "__extn": { "fn": "decimal", "arg": "0.95" } }
+      }
+    }
+    """)?
+
+    let resp = authorize(ps, store, req)
+    assert resp.decision == .Allow
+    assert resp.determining_policies == [1]
+    assert resp.errors.is_empty()
+    assert resp.traces.len() == 6
+
+    let explain = format_response_explain(ps, resp)
+    assert explain.contains("Decision: ALLOW")
+    assert explain.contains("public-showcase-view")
+
+    let json_out = format_response_json(resp)
+    let parsed = match try std.json.Value.parse(json_out) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let .Some(dec_v) = parsed.get_view("decision") else {
+        assert false
+        return
+    }
+    assert dec_v.as_str() == .Some("Allow")
+}
+
+test "json: end-to-end PhotoFlash corporate RAW upload and private/loopback denies" {
+    let ps = parse_policy_set(jsnt_photoflash_policies())?
+    let store = parse_entities_json(jsnt_photoflash_entities_json())?
+
+    // 1. Alice (AVTeam) uploads 64MB RAW from 10.24.0.15 -> Allow via corporate-upload (index 3)
+    let upload_req = parse_request_json("""
+    {
+      "principal": "PhotoFlash::User::\\"alice\\"",
+      "action": "PhotoFlash::Action::\\"uploadPhoto\\"",
+      "resource": "PhotoFlash::Album::\\"public_showcase\\"",
+      "context": {
+        "network": {
+          "source_ip": { "__extn": { "fn": "ip", "arg": "10.24.0.15" } },
+          "authenticated": true
+        },
+        "filetype": "RAW",
+        "filesize_mb": 64
+      }
+    }
+    """)?
+    let upload_resp = authorize(ps, store, upload_req)
+    assert upload_resp.decision == .Allow
+    assert upload_resp.determining_policies == [3]
+    assert upload_resp.errors.is_empty()
+
+    // 2. Alice views secret.png (sharedWith alice, but private: true) -> Deny via private-photo-forbid (index 4)
+    let priv_req = parse_request_json("""
+    {
+      "principal": "PhotoFlash::User::\\"alice\\"",
+      "action": "PhotoFlash::Action::\\"viewPhoto\\"",
+      "resource": "PhotoFlash::Photo::\\"secret.png\\"",
+      "context": {
+        "network": {
+          "source_ip": { "__extn": { "fn": "ip", "arg": "10.24.0.15" } },
+          "authenticated": true
+        }
+      }
+    }
+    """)?
+    let priv_resp = authorize(ps, store, priv_req)
+    assert priv_resp.decision == .Deny
+    assert priv_resp.determining_policies == [4]
+    assert priv_resp.errors.is_empty()
+
+    let priv_explain = format_response_explain(ps, priv_resp)
+    assert priv_explain.contains("Decision: DENY")
+    assert priv_explain.contains("private-photo-forbid")
+    assert priv_explain.contains("Only the photo owner or account admins may access private photos.")
+
+    // 3. Alice views sunset.jpg from loopback 127.0.0.1 -> Deny via require-auth-and-valid-source (index 5)
+    let loopback_req = parse_request_json("""
+    {
+      "principal": "PhotoFlash::User::\\"alice\\"",
+      "action": "PhotoFlash::Action::\\"viewPhoto\\"",
+      "resource": "PhotoFlash::Photo::\\"sunset.jpg\\"",
+      "context": {
+        "network": {
+          "source_ip": { "__extn": { "fn": "ip", "arg": "127.0.0.1" } },
+          "authenticated": true
+        },
+        "quality_score": { "__extn": { "fn": "decimal", "arg": "0.95" } }
+      }
+    }
+    """)?
+    let lb_resp = authorize(ps, store, loopback_req)
+    assert lb_resp.decision == .Deny
+    assert lb_resp.determining_policies == [5]
+    assert lb_resp.errors.is_empty()
+
+    let lb_json = format_response_json(lb_resp)
+    let lb_parsed = match try std.json.Value.parse(lb_json) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let .Some(lb_dec) = lb_parsed.get_view("decision") else {
+        assert false
+        return
+    }
+    assert lb_dec.as_str() == .Some("Deny")
+}
+
+test "json: i64 boundary values and overflow rejection" {
+    let ok_store = parse_entities_json("""
+    [
+      {
+        "uid": { "type": "Stats", "id": "limits" },
+        "attrs": {
+          "max": 9223372036854775807,
+          "min": -9223372036854775808,
+          "zero": 0
+        },
+        "parents": []
+      }
+    ]
+    """)?
+    let .Some(ent) = ok_store.get_view(jsnt_uid("Stats", "limits")) else {
+        assert false
+        return
+    }
+    assert value_record_get(ent.attrs, "max") == .Some(.Long(std.i64.MAX))
+    assert value_record_get(ent.attrs, "min") == .Some(.Long(std.i64.MIN))
+    assert value_record_get(ent.attrs, "zero") == .Some(.Long(0))
+
+    // Out-of-range integer (> i64.MAX) rejected
+    assert (try parse_entities_json("[{\"uid\": \"Stats::\\\"o\\\"\", \"attrs\": {\"big\": 9223372036854775808}}]")).is_err()
+    // Out-of-range negative integer (< i64.MIN) rejected
+    assert (try parse_entities_json("[{\"uid\": \"Stats::\\\"o\\\"\", \"attrs\": {\"small\": -9223372036854775809}}]")).is_err()
+    // Non-array parents rejected
+    assert (try parse_entities_json("[{\"uid\": \"Stats::\\\"o\\\"\", \"parents\": \"User::\\\"a\\\"\"}]")).is_err()
+    // Non-object attrs rejected
+    assert (try parse_entities_json("[{\"uid\": \"Stats::\\\"o\\\"\", \"attrs\": []}]")).is_err()
+    // Missing arg in __extn rejected
+    assert (try parse_entities_json("[{\"uid\": \"Stats::\\\"o\\\"\", \"attrs\": {\"ip\": {\"__extn\": {\"fn\": \"ip\"}}}}]")).is_err()
+}
+
+test "json: format_response_explain and format_response_json edge cases (empty & escaped @id)" {
+    let empty_ps = parse_policy_set("")?
+    let store = EntityStore.new()
+    let req = parse_request_json("""
+    {
+      "principal": "User::\\"alice\\"",
+      "action": "Action::\\"view\\"",
+      "resource": "Photo::\\"p1\\""
+    }
+    """)?
+    let empty_resp = authorize(empty_ps, store, req)
+    let empty_explain = format_response_explain(empty_ps, empty_resp)
+    assert empty_explain.contains("Decision: DENY")
+    assert empty_explain.contains("Determining policies: none")
+    assert empty_explain.contains("(no policies)")
+
+    let empty_json = format_response_json(empty_resp)
+    let empty_parsed = match try std.json.Value.parse(empty_json) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let .Some(edec) = empty_parsed.get_view("decision") else {
+        assert false
+        return
+    }
+    assert edec.as_str() == .Some("Deny")
+
+    // Special characters in @id and multiple determining policies
+    let multi_ps = parse_policy_set("""
+        @id("allow \\"quoted\\" \\\\ id")
+        permit (principal, action, resource);
+
+        @id("second-permit")
+        permit (principal == User::"alice", action, resource);
+    """)?
+    let multi_resp = authorize(multi_ps, store, req)
+    assert multi_resp.decision == .Allow
+    assert multi_resp.determining_policies == [0, 1]
+
+    let multi_explain = format_response_explain(multi_ps, multi_resp)
+    assert multi_explain.contains("Decision: ALLOW")
+    assert multi_explain.contains("policy#0")
+    assert multi_explain.contains("policy#1 (@id=\"second-permit\")")
+
+    let multi_json = format_response_json(multi_resp)
+    let multi_parsed = match try std.json.Value.parse(multi_json) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let .Some(traces) = multi_parsed.get_view("traces") else {
+        assert false
+        return
+    }
+    let .Some(t0) = traces.at_view(0) else {
+        assert false
+        return
+    }
+    let .Some(t0_id) = t0.get_view("id") else {
+        assert false
+        return
+    }
+    assert t0_id.as_str() == .Some("allow \"quoted\" \\ id")
+}

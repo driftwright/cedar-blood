@@ -1,0 +1,117 @@
+[
+  {
+    "uid": { "type": "PhotoFlash::UserGroup", "id": "photographers" },
+    "attrs": {},
+    "parents": []
+  },
+  {
+    "uid": { "type": "PhotoFlash::UserGroup", "id": "AVTeam" },
+    "attrs": {},
+    "parents": []
+  },
+  {
+    "uid": { "type": "PhotoFlash::User", "id": "alice" },
+    "attrs": {
+      "department": "Photography",
+      "jobLevel": 4,
+      "suspended": false
+    },
+    "parents": [
+      { "type": "PhotoFlash::UserGroup", "id": "photographers" },
+      { "type": "PhotoFlash::UserGroup", "id": "AVTeam" }
+    ]
+  },
+  {
+    "uid": { "type": "PhotoFlash::User", "id": "bob" },
+    "attrs": {
+      "department": "Engineering",
+      "jobLevel": 6,
+      "suspended": false
+    },
+    "parents": [
+      { "type": "PhotoFlash::UserGroup", "id": "photographers" }
+    ]
+  },
+  {
+    "uid": { "type": "PhotoFlash::User", "id": "mallory" },
+    "attrs": {
+      "department": "External",
+      "jobLevel": 1,
+      "suspended": true
+    },
+    "parents": []
+  },
+  {
+    "uid": { "type": "PhotoFlash::Account", "id": "acme_media" },
+    "attrs": {
+      "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+      "admins": [
+        { "__entity": { "type": "PhotoFlash::User", "id": "bob" } }
+      ],
+      "suspended": false
+    },
+    "parents": []
+  },
+  {
+    "uid": { "type": "PhotoFlash::Album", "id": "public_showcase" },
+    "attrs": {
+      "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+      "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+      "private": false
+    },
+    "parents": [
+      { "type": "PhotoFlash::Account", "id": "acme_media" }
+    ]
+  },
+  {
+    "uid": { "type": "PhotoFlash::Album", "id": "summer_2026" },
+    "attrs": {
+      "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+      "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+      "private": false
+    },
+    "parents": [
+      { "type": "PhotoFlash::Album", "id": "public_showcase" }
+    ]
+  },
+  {
+    "uid": { "type": "PhotoFlash::Album", "id": "private_vault" },
+    "attrs": {
+      "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+      "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+      "private": true
+    },
+    "parents": [
+      { "type": "PhotoFlash::Account", "id": "acme_media" }
+    ]
+  },
+  {
+    "uid": { "type": "PhotoFlash::Photo", "id": "sunset.jpg" },
+    "attrs": {
+      "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+      "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+      "filename": "sunset.jpg",
+      "private": false,
+      "labels": ["landscape", "featured"]
+    },
+    "parents": [
+      { "type": "PhotoFlash::Album", "id": "summer_2026" }
+    ]
+  },
+  {
+    "uid": { "type": "PhotoFlash::Photo", "id": "secret.png" },
+    "attrs": {
+      "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+      "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+      "filename": "secret.png",
+      "private": true,
+      "labels": ["confidential"],
+      "sharedWith": [
+        { "__entity": { "type": "PhotoFlash::User", "id": "alice" } }
+      ]
+    },
+    "parents": [
+      { "type": "PhotoFlash::Album", "id": "private_vault" }
+    ]
+  }
+]

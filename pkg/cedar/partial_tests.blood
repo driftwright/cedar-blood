@@ -1,0 +1,924 @@
+namespace cedar
+
+priv fn pet_uid(ty: str, id: str) -> EntityUid {
+    EntityUid { entity_type: Path.single(ty), id: id.clone() }
+}
+
+priv fn pet_full_to_partial(req: Request, mask_p: bool, mask_a: bool, mask_r: bool, mask_c: bool) -> PartialRequest {
+    PartialRequest {
+        principal: if mask_p { .None } else { .Some(req.principal.clone()) },
+        action: if mask_a { .None } else { .Some(req.action.clone()) },
+        resource: if mask_r { .None } else { .Some(req.resource.clone()) },
+        context: if mask_c { .None } else { .Some(req.context.clone()) },
+    }
+}
+
+priv fn pet_sample_store() -> EntityStore {
+    let store = EntityStore.new()
+    let alice = pet_uid("User", "alice")
+    let bob = pet_uid("User", "bob")
+    let admins = pet_uid("Group", "admins")
+    let staff = pet_uid("Group", "staff")
+    let p1 = pet_uid("Photo", "p1")
+    let p2 = pet_uid("Photo", "p2")
+    let pub_album = pet_uid("Album", "public")
+    let priv_album = pet_uid("Album", "private")
+
+    store.insert(Entity {
+        uid: alice.clone(),
+        attrs: [
+            ValueEntry { key: "level", value: .Long(5) },
+            ValueEntry { key: "active", value: .Bool(true) },
+            ValueEntry { key: "dept", value: .Str("eng") },
+            ValueEntry { key: "tags", value: .Set([.Str("core"), .Str("oncall")]) },
+        ],
+        parents: [admins.clone()],
+    })
+    store.insert(Entity {
+        uid: bob.clone(),
+        attrs: [
+            ValueEntry { key: "level", value: .Long(1) },
+            ValueEntry { key: "active", value: .Bool(false) },
+            ValueEntry { key: "dept", value: .Str("sales") },
+            ValueEntry { key: "tags", value: .Set([.Str("guest")]) },
+        ],
+        parents: [staff.clone()],
+    })
+    store.insert(Entity { uid: admins.clone(), attrs: [], parents: [staff.clone()] })
+    store.insert(Entity { uid: staff.clone(), attrs: [], parents: [] })
+    store.insert(Entity {
+        uid: p1.clone(),
+        attrs: [
+            ValueEntry { key: "owner", value: .Entity(alice.clone()) },
+            ValueEntry { key: "public", value: .Bool(true) },
+            ValueEntry { key: "min_level", value: .Long(3) },
+            ValueEntry { key: "name", value: .Str("holiday.jpg") },
+        ],
+        parents: [pub_album.clone()],
+    })
+    store.insert(Entity {
+        uid: p2.clone(),
+        attrs: [
+            ValueEntry { key: "owner", value: .Entity(bob.clone()) },
+            ValueEntry { key: "public", value: .Bool(false) },
+            ValueEntry { key: "min_level", value: .Long(10) },
+            ValueEntry { key: "name", value: .Str("secret.png") },
+        ],
+        parents: [priv_album.clone()],
+    })
+    store.insert(Entity { uid: pub_album.clone(), attrs: [], parents: [] })
+    store.insert(Entity { uid: priv_album.clone(), attrs: [], parents: [] })
+    store
+}
+
+// -----------------------------------------------------------------------------
+// Unit tests: value_to_expr
+// -----------------------------------------------------------------------------
+
+test "partial: value_to_expr round-trips all Cedar value variants" {
+    let store = EntityStore.new()
+    let req = Request {
+        principal: pet_uid("User", "alice"),
+        action: pet_uid("Action", "view"),
+        resource: pet_uid("Photo", "p1"),
+        context: [],
+    }
+    let ip4 = IpAddr.parse("10.0.0.0/8")?
+    let ip6 = IpAddr.parse("2001:db8::1/64")?
+    let dec = Decimal.parse("-42.125")?
+
+    let vals: Vec<Value> = [
+        .Bool(true),
+        .Bool(false),
+        .Long(0),
+        .Long(std.i64.MAX),
+        .Long(std.i64.MIN),
+        .Str("hello \"world\"\n"),
+        .Entity(pet_uid("User", "alice")),
+        .Ip(ip4),
+        .Ip(ip6),
+        .Dec(dec),
+        .Set([.Long(1), .Str("two"), .Ip(ip4)]),
+        .Record([
+            ValueEntry { key: "ok", value: .Bool(true) },
+            ValueEntry { key: "price", value: .Dec(dec) },
+            ValueEntry { key: "host-ip", value: .Ip(ip6) },
+        ]),
+    ]
+
+    for v in vals {
+        let .Some(expr) = value_to_expr(v) else {
+            assert false
+            return
+        }
+        let evaluated = eval_expr(expr, store, req)?
+        assert value_eq(evaluated, v)
+
+        // Format and re-parse must preserve value semantics too
+        let src = format_expr(expr)
+        let reparsed = parse_expr(src)?
+        let re_eval = eval_expr(reparsed, store, req)?
+        assert value_eq(re_eval, v)
+    }
+
+    // Invalid IP prefix returns .None
+    let bad_ip = IpAddr { is_v6: false, hi: 0, lo: 0, prefix: 99 }
+    assert value_to_expr(.Ip(bad_ip)) == .None
+}
+
+// -----------------------------------------------------------------------------
+// Unit tests: boolean algebra, short-circuiting, and error soundness
+// -----------------------------------------------------------------------------
+
+test "partial eval: boolean algebra folding and short-circuiting" {
+    let store = pet_sample_store()
+    let req = PartialRequest {
+        principal: .Some(pet_uid("User", "alice")),
+        action: .Some(pet_uid("Action", "view")),
+        resource: .None,
+        context: .Some([]),
+    }
+
+    // false && unknown -> Known(false) (short-circuits!)
+    let e1 = parse_expr("false && resource.public")?
+    assert partial_eval_expr(e1, store, req)? == .Known(.Bool(false))
+
+    // true || unknown -> Known(true) (short-circuits!)
+    let e2 = parse_expr("true || resource.public")?
+    assert partial_eval_expr(e2, store, req)? == .Known(.Bool(true))
+
+    // true && unknown -> unknown
+    let e3 = parse_expr("(principal.level == 5) && resource.public")?
+    let r3 = partial_eval_expr(e3, store, req)?
+    assert r3 == .Residual(parse_expr("resource.public")?)
+
+    // false || unknown -> unknown
+    let e4 = parse_expr("(principal.level == 99) || resource.public")?
+    let r4 = partial_eval_expr(e4, store, req)?
+    assert r4 == .Residual(parse_expr("resource.public")?)
+
+    // unknown && true -> unknown
+    let e5 = parse_expr("resource.public && (principal.active)")?
+    let r5 = partial_eval_expr(e5, store, req)?
+    assert r5 == .Residual(parse_expr("resource.public")?)
+
+    // unknown || false -> unknown
+    let e6 = parse_expr("resource.public || (!principal.active)")?
+    let r6 = partial_eval_expr(e6, store, req)?
+    assert r6 == .Residual(parse_expr("resource.public")?)
+
+    // unknown && false MUST stay residual (cannot discard potential error in LHS!)
+    let e7 = parse_expr("resource.missing_attr && false")?
+    let r7 = partial_eval_expr(e7, store, req)?
+    assert r7 == .Residual(parse_expr("resource.missing_attr && false")?)
+
+    // unknown || true MUST stay residual (cannot discard potential error in LHS!)
+    let e8 = parse_expr("resource.missing_attr || true")?
+    let r8 = partial_eval_expr(e8, store, req)?
+    assert r8 == .Residual(parse_expr("resource.missing_attr || true")?)
+
+    // unknown && <erroring rhs> MUST stay residual (if lhs is false, rhs doesn't run)
+    let e9 = parse_expr("resource.public && (9223372036854775807 + 1 == 0)")?
+    let r9 = partial_eval_expr(e9, store, req)?
+    assert r9 is .Residual(_)
+}
+
+test "partial eval: if-then-else folding and error laziness in residual branches" {
+    let store = pet_sample_store()
+    let req = PartialRequest {
+        principal: .Some(pet_uid("User", "alice")),
+        action: .Some(pet_uid("Action", "view")),
+        resource: .None,
+        context: .Some([]),
+    }
+
+    // Known true condition discards else branch (even if else would overflow)
+    let e1 = parse_expr("if principal.active then resource.min_level + 1 else 9223372036854775807 + 1")?
+    assert partial_eval_expr(e1, store, req)? == .Residual(parse_expr("resource.min_level + 1")?)
+
+    // Known false condition discards then branch
+    let e2 = parse_expr("if !principal.active then principal.nope else principal.level * 2")?
+    assert partial_eval_expr(e2, store, req)? == .Known(.Long(10))
+
+    // Residual condition simplifies known branches and keeps erroring branch lazy
+    let e3 = parse_expr("if resource.public then principal.level + 1 else 9223372036854775807 + 1")?
+    let r3 = partial_eval_expr(e3, store, req)?
+    assert r3 == .Residual(parse_expr("if resource.public then 6 else 9223372036854775807 + 1")?)
+}
+
+// -----------------------------------------------------------------------------
+// Unit tests: partial_authorize scenarios & residual policy formatting
+// -----------------------------------------------------------------------------
+
+test "partial authorize: unknown resource produces simplified formattable residual policy" {
+    let store = pet_sample_store()
+    let src = """
+        @id("eng-photo-read")
+        permit (
+            principal in Group::"admins",
+            action == Action::"view",
+            resource is Photo
+        )
+        when { principal.active }
+        unless { false }
+        when { resource.owner == principal && principal.level >= resource.min_level };
+    """
+    let ps = parse_policy_set(src)?
+    let req = PartialRequest {
+        principal: .Some(pet_uid("User", "alice")),
+        action: .Some(pet_uid("Action", "view")),
+        resource: .None,
+        context: .Some([]),
+    }
+
+    let resp = partial_authorize(ps, store, req)
+    assert resp.decision == .Residual
+    assert resp.satisfied_permits.is_empty()
+    assert resp.satisfied_forbids.is_empty()
+    assert resp.errors.is_empty()
+    assert resp.residual_policies.len() == 1
+
+    let res_pol = resp.residual_policies[0]
+    // Known satisfied principal & action scopes simplified to .Any; resource stays `is Photo`
+    assert res_pol.principal == .Any
+    assert res_pol.action == .Any
+    assert res_pol.resource == .Is(Path.single("Photo"))
+    // `when { true }` and `unless { false }` dropped; only 1 simplified condition remains
+    assert res_pol.conditions.len() == 1
+    assert res_pol.conditions[0].body == parse_expr("resource.owner == User::\"alice\" && 5 >= resource.min_level")?
+
+    // Format back to valid readable Cedar and re-parse
+    let formatted = format_policy(res_pol)
+    assert formatted.contains("resource is Photo")
+    assert formatted.contains("User::\"alice\"")
+    assert formatted.contains("5 >= resource.min_level")
+    let reparsed = parse_policy(formatted)?
+    let res_set = PolicySet { policies: [move reparsed] }
+
+    // Concrete completion with Photo::"p1" -> Allow; Photo::"p2" -> Deny
+    let req_p1 = Request {
+        principal: pet_uid("User", "alice"),
+        action: pet_uid("Action", "view"),
+        resource: pet_uid("Photo", "p1"),
+        context: [],
+    }
+    let req_p2 = Request {
+        principal: pet_uid("User", "alice"),
+        action: pet_uid("Action", "view"),
+        resource: pet_uid("Photo", "p2"),
+        context: [],
+    }
+    assert authorize(res_set, store, req_p1).decision == .Allow
+    assert authorize(ps, store, req_p1).decision == .Allow
+    assert authorize(res_set, store, req_p2).decision == .Deny
+    assert authorize(ps, store, req_p2).decision == .Deny
+}
+
+test "partial authorize: definite forbid short-circuits to Deny despite unknown resource" {
+    let store = pet_sample_store()
+    let src = """
+        @id("maybe-permit")
+        permit (
+            principal == User::"bob",
+            action == Action::"view",
+            resource is Photo
+        )
+        when { resource.public };
+
+        @id("block-inactive")
+        forbid (
+            principal,
+            action,
+            resource
+        )
+        when { !principal.active };
+    """
+    let ps = parse_policy_set(src)?
+    let req = PartialRequest {
+        principal: .Some(pet_uid("User", "bob")),
+        action: .Some(pet_uid("Action", "view")),
+        resource: .None,
+        context: .Some([]),
+    }
+
+    let resp = partial_authorize(ps, store, req)
+    assert resp.decision == .Deny
+    assert resp.satisfied_forbids == [1]
+    assert resp.errors.is_empty()
+}
+
+test "partial authorize: definite permit with no residual forbid returns Allow" {
+    let store = pet_sample_store()
+    let src = """
+        @id("admin-all")
+        permit (
+            principal in Group::"admins",
+            action == Action::"view",
+            resource
+        )
+        when { principal.active };
+
+        @id("forbid-bob-only")
+        forbid (
+            principal == User::"bob",
+            action,
+            resource is Photo
+        )
+        when { resource.public };
+
+        @id("extra-residual-permit")
+        permit (
+            principal,
+            action,
+            resource == Photo::"p1"
+        );
+    """
+    let ps = parse_policy_set(src)?
+    let req = PartialRequest {
+        principal: .Some(pet_uid("User", "alice")),
+        action: .Some(pet_uid("Action", "view")),
+        resource: .None,
+        context: .Some([]),
+    }
+
+    let resp = partial_authorize(ps, store, req)
+    assert resp.decision == .Allow
+    assert resp.satisfied_permits == [0]
+    assert resp.satisfied_forbids.is_empty()
+    assert resp.errors.is_empty()
+}
+
+test "partial authorize: satisfied permit with residual forbid stays Residual and preserves Allow/Deny" {
+    let store = pet_sample_store()
+    let src = """
+        @id("allow-alice")
+        permit (
+            principal == User::"alice",
+            action == Action::"view",
+            resource
+        );
+
+        @id("forbid-private-photos")
+        forbid (
+            principal,
+            action,
+            resource in Album::"private"
+        );
+    """
+    let ps = parse_policy_set(src)?
+    let req = PartialRequest {
+        principal: .Some(pet_uid("User", "alice")),
+        action: .Some(pet_uid("Action", "view")),
+        resource: .None,
+        context: .Some([]),
+    }
+
+    let resp = partial_authorize(ps, store, req)
+    assert resp.decision == .Residual
+    assert resp.satisfied_permits == [0]
+    assert resp.satisfied_forbids.is_empty()
+    assert resp.residual_policies.len() == 2
+
+    let res_ps = PolicySet { policies: resp.residual_policies.clone() }
+    let req_pub = Request {
+        principal: pet_uid("User", "alice"),
+        action: pet_uid("Action", "view"),
+        resource: pet_uid("Photo", "p1"),
+        context: [],
+    }
+    let req_priv = Request {
+        principal: pet_uid("User", "alice"),
+        action: pet_uid("Action", "view"),
+        resource: pet_uid("Photo", "p2"),
+        context: [],
+    }
+    assert authorize(res_ps, store, req_pub).decision == .Allow
+    assert authorize(res_ps, store, req_priv).decision == .Deny
+}
+
+test "partial authorize: when false and unless true eliminate inapplicable policies" {
+    let store = pet_sample_store()
+    let src = """
+        permit (principal, action, resource)
+        when { principal.dept == "finance" }
+        when { resource.public };
+
+        permit (principal, action, resource)
+        unless { principal.active }
+        when { resource.public };
+    """
+    let ps = parse_policy_set(src)?
+    let req = PartialRequest {
+        principal: .Some(pet_uid("User", "alice")),
+        action: .Some(pet_uid("Action", "view")),
+        resource: .None,
+        context: .Some([]),
+    }
+
+    let resp = partial_authorize(ps, store, req)
+    assert resp.decision == .Deny
+    assert resp.satisfied_permits.is_empty()
+    assert resp.residual_policies.is_empty()
+    assert resp.errors.is_empty()
+}
+
+test "partial eval: ip and decimal extension folding" {
+    let store = EntityStore.new()
+    let ip_val = IpAddr.parse("10.24.0.5")?
+    let dec_val = Decimal.parse("250.50")?
+
+    // Context known, resource unknown: ip & decimal subexpressions fold to Known
+    let req_known_ctx = PartialRequest {
+        principal: .Some(pet_uid("User", "alice")),
+        action: .Some(pet_uid("Action", "pay")),
+        resource: .None,
+        context: .Some([
+            ValueEntry { key: "ip", value: .Ip(ip_val) },
+            ValueEntry { key: "amount", value: .Dec(dec_val) },
+        ]),
+    }
+
+    let e_ip = parse_expr("context.ip.isIpv4() && context.ip.isInRange(ip(\"10.0.0.0/8\")) && resource.enabled")?
+    assert partial_eval_expr(e_ip, store, req_known_ctx)? == .Residual(parse_expr("resource.enabled")?)
+
+    let e_dec = parse_expr("context.amount.lessThan(decimal(\"500.00\")) && resource.limit.greaterThanOrEqual(context.amount)")?
+    let r_dec = partial_eval_expr(e_dec, store, req_known_ctx)?
+    assert r_dec == .Residual(parse_expr("resource.limit.greaterThanOrEqual(decimal(\"250.5000\"))")?)
+
+    // Context unknown: ip/decimal literals still parse & validate and fold cleanly inside residual call
+    let req_unknown_ctx = PartialRequest {
+        principal: .Some(pet_uid("User", "alice")),
+        action: .Some(pet_uid("Action", "pay")),
+        resource: .Some(pet_uid("Account", "main")),
+        context: .None,
+    }
+    let e_ctx = parse_expr("context.ip.isInRange(ip(\"10.0.0.0/8\")) && context.amount.lessThanOrEqual(decimal(\"100.5\"))")?
+    let r_ctx = partial_eval_expr(e_ctx, store, req_unknown_ctx)?
+    assert r_ctx == .Residual(parse_expr("context.ip.isInRange(ip(\"10.0.0.0/8\")) && context.amount.lessThanOrEqual(decimal(\"100.5000\"))")?)
+
+    // Invalid IP literal in strict method argument errors during partial eval
+    let e_bad = parse_expr("context.ip.isInRange(ip(\"not-an-ip\"))")?
+    let bad_res = try partial_eval_expr(e_bad, store, req_unknown_ctx)
+    assert bad_res.is_err()
+}
+
+test "partial eval: has, like, is, set methods, and unbound slots" {
+    let store = pet_sample_store()
+    let req = PartialRequest {
+        principal: .Some(pet_uid("User", "alice")),
+        action: .Some(pet_uid("Action", "view")),
+        resource: .None,
+        context: .Some([]),
+    }
+
+    // Known `has` & `like` & `is` fold completely
+    assert partial_eval_expr(parse_expr("principal has dept")?, store, req)? == .Known(.Bool(true))
+    assert partial_eval_expr(parse_expr("principal has missing")?, store, req)? == .Known(.Bool(false))
+    assert partial_eval_expr(parse_expr("principal.dept like \"e*\"")?, store, req)? == .Known(.Bool(true))
+    assert partial_eval_expr(parse_expr("principal is User in Group::\"staff\"")?, store, req)? == .Known(.Bool(true))
+    assert partial_eval_expr(parse_expr("principal is Admin in resource")?, store, req)? == .Known(.Bool(false))
+
+    // `is ... in` with known matching type and unknown RHS simplifies to `in`
+    assert partial_eval_expr(parse_expr("principal is User in resource")?, store, req)?
+        == .Residual(parse_expr("User::\"alice\" in resource")?)
+
+    // Residual `has`, `like`, `is`, set methods fold known operands
+    assert partial_eval_expr(parse_expr("resource has owner")?, store, req)?
+        == .Residual(parse_expr("resource has owner")?)
+    assert partial_eval_expr(parse_expr("resource.name like \"*.jpg\"")?, store, req)?
+        == .Residual(parse_expr("resource.name like \"*.jpg\"")?)
+    assert partial_eval_expr(parse_expr("principal.tags.contains(\"core\") && !principal.tags.isEmpty()")?, store, req)?
+        == .Known(.Bool(true))
+    assert partial_eval_expr(parse_expr("principal.tags.contains(resource.name)")?, store, req)?
+        == .Residual(parse_expr("[\"core\", \"oncall\"].contains(resource.name)")?)
+
+    // All four PartialPolicyOutcome variants directly via partial_eval_policy
+    let p_sat = parse_policy("permit (principal == User::\"alice\", action == Action::\"view\", resource);")?
+    assert partial_eval_policy(p_sat, store, req) == .Satisfied
+
+    let p_na = parse_policy("permit (principal == User::\"bob\", action, resource);")?
+    assert partial_eval_policy(p_na, store, req) == .NotApplicable
+
+    let p_res = parse_policy("permit (principal == User::\"alice\", action, resource == Photo::\"p1\");")?
+    assert partial_eval_policy(p_res, store, req) is .Residual(_)
+
+    let p_slot = parse_policy("permit (principal == ?principal, action, resource);")?
+    let slot_out = partial_eval_policy(p_slot, store, req)
+    assert slot_out is .Errored(_)
+    let p_err_resp = partial_authorize(PolicySet { policies: [move p_slot] }, store, req)
+    assert p_err_resp.decision == .Deny
+    assert p_err_resp.errors.len() == 1
+    assert p_err_resp.errors[0].kind == .UnboundSlot
+}
+
+// -----------------------------------------------------------------------------
+// Soundness Property Tests
+// -----------------------------------------------------------------------------
+
+priv fn pet_gen_user(mut t: std.Tape) -> EntityUid {
+    match t.pick(3) {
+        0 => pet_uid("User", "u0")
+        1 => pet_uid("User", "u1")
+        _ => pet_uid("User", "u2")
+    }
+}
+
+priv fn pet_gen_group(mut t: std.Tape) -> EntityUid {
+    match t.pick(2) {
+        0 => pet_uid("Group", "g0")
+        _ => pet_uid("Group", "g1")
+    }
+}
+
+priv fn pet_gen_action(mut t: std.Tape) -> EntityUid {
+    match t.pick(3) {
+        0 => pet_uid("Action", "read")
+        1 => pet_uid("Action", "write")
+        _ => pet_uid("Action", "delete")
+    }
+}
+
+priv fn pet_gen_photo(mut t: std.Tape) -> EntityUid {
+    match t.pick(3) {
+        0 => pet_uid("Photo", "p0")
+        1 => pet_uid("Photo", "p1")
+        _ => pet_uid("Photo", "p2")
+    }
+}
+
+priv fn pet_gen_album(mut t: std.Tape) -> EntityUid {
+    match t.pick(2) {
+        0 => pet_uid("Album", "a0")
+        _ => pet_uid("Album", "a1")
+    }
+}
+
+priv fn pet_gen_ip(mut t: std.Tape) -> IpAddr {
+    let s = match t.pick(4) {
+        0 => "10.0.0.1"
+        1 => "10.0.0.0/8"
+        2 => "127.0.0.1"
+        _ => "192.168.1.5"
+    }
+    IpAddr.parse(s) catch { ExtError { .. } => IpAddr { is_v6: false, hi: 0, lo: 0, prefix: 32 } }
+}
+
+priv fn pet_gen_dec(mut t: std.Tape) -> Decimal {
+    let s = match t.pick(4) {
+        0 => "0.00"
+        1 => "10.50"
+        2 => "99.99"
+        _ => "-5.25"
+    }
+    Decimal.parse(s) catch { ExtError { .. } => Decimal { raw: 0 } }
+}
+
+priv fn pet_gen_store(mut t: std.Tape) -> EntityStore {
+    let store = EntityStore.new()
+    let g0 = pet_uid("Group", "g0")
+    let g1 = pet_uid("Group", "g1")
+    let a0 = pet_uid("Album", "a0")
+    let a1 = pet_uid("Album", "a1")
+
+    // Group hierarchy: optionally g0 in g1
+    let g0_parents: Vec<EntityUid> = if t.bool() { [g1.clone()] } else { [] }
+    store.insert(Entity { uid: g0.clone(), attrs: [], parents: move g0_parents })
+    store.insert(Entity { uid: g1.clone(), attrs: [], parents: [] })
+
+    // Album hierarchy: optionally a0 in a1
+    let a0_parents: Vec<EntityUid> = if t.bool() { [a1.clone()] } else { [] }
+    store.insert(Entity { uid: a0.clone(), attrs: [], parents: move a0_parents })
+    store.insert(Entity { uid: a1.clone(), attrs: [], parents: [] })
+
+    // Users u0, u1 (u2 intentionally sometimes omitted to test missing entity)
+    let user_ids: Vec<str> = ["u0", "u1", "u2"]
+    for idx in 0..user_ids.len() {
+        if idx == 2 && t.bool() {
+            continue
+        }
+        let parents: Vec<EntityUid> = []
+        if t.bool() { parents.push(g0.clone()) }
+        if t.bool() { parents.push(g1.clone()) }
+        let attrs: Vec<ValueEntry> = [
+            ValueEntry { key: "active", value: .Bool(t.bool()) },
+            ValueEntry { key: "level", value: .Long(t.int_span(-5, 10)) },
+            ValueEntry { key: "role", value: .Str(if t.bool() { "admin" } else { "viewer" }) },
+            ValueEntry { key: "tags", value: .Set([.Str(if t.bool() { "a" } else { "b" })]) },
+        ]
+        if t.bool() {
+            attrs.push(ValueEntry { key: "opt", value: .Long(t.int_span(0, 5)) })
+        }
+        store.insert(Entity {
+            uid: pet_uid("User", user_ids[idx]),
+            attrs: move attrs,
+            parents: move parents,
+        })
+    }
+
+    // Photos p0, p1, p2 (p2 optionally omitted)
+    let photo_ids: Vec<str> = ["p0", "p1", "p2"]
+    for idx in 0..photo_ids.len() {
+        if idx == 2 && t.bool() {
+            continue
+        }
+        let parents: Vec<EntityUid> = []
+        if t.bool() { parents.push(a0.clone()) }
+        if t.bool() { parents.push(a1.clone()) }
+        let attrs: Vec<ValueEntry> = [
+            ValueEntry { key: "public", value: .Bool(t.bool()) },
+            ValueEntry { key: "score", value: .Long(t.int_span(-5, 10)) },
+            ValueEntry { key: "owner", value: .Entity(pet_gen_user(mut t)) },
+            ValueEntry { key: "name", value: .Str(if t.bool() { "pic.jpg" } else { "doc.png" }) },
+            ValueEntry { key: "price", value: .Dec(pet_gen_dec(mut t)) },
+        ]
+        if t.bool() {
+            attrs.push(ValueEntry { key: "opt", value: .Bool(t.bool()) })
+        }
+        store.insert(Entity {
+            uid: pet_uid("Photo", photo_ids[idx]),
+            attrs: move attrs,
+            parents: move parents,
+        })
+    }
+    store
+}
+
+priv fn pet_gen_request(mut t: std.Tape) -> Request {
+    let ctx: Vec<ValueEntry> = [
+        ValueEntry { key: "mfa", value: .Bool(t.bool()) },
+        ValueEntry { key: "risk", value: .Long(t.int_span(-5, 10)) },
+        ValueEntry { key: "ip", value: .Ip(pet_gen_ip(mut t)) },
+        ValueEntry { key: "amount", value: .Dec(pet_gen_dec(mut t)) },
+    ]
+    if t.bool() {
+        ctx.push(ValueEntry { key: "extra", value: .Str(if t.bool() { "ok" } else { "bad" }) })
+    }
+    Request {
+        principal: pet_gen_user(mut t),
+        action: pet_gen_action(mut t),
+        resource: pet_gen_photo(mut t),
+        context: move ctx,
+    }
+}
+
+priv fn pet_gen_int_expr(mut t: std.Tape, depth: u64) -> Expr {
+    if depth == 0 {
+        return match t.pick(6) {
+            0 => .IntLit(t.int_span(-5, 10))
+            1 => .GetAttr { target: Box.new(.Var(.Principal)), attr: "level" }
+            2 => .GetAttr { target: Box.new(.Var(.Resource)), attr: "score" }
+            3 => .GetAttr { target: Box.new(.Var(.Context)), attr: "risk" }
+            4 => .GetAttr { target: Box.new(.Var(.Principal)), attr: "opt" }
+            _ => .IntLit(std.i64.MAX)
+        }
+    }
+    let next = depth - 1
+    match t.pick(5) {
+        0 => pet_gen_int_expr(mut t, 0)
+        1 => .Binary {
+            op: .Add,
+            lhs: Box.new(pet_gen_int_expr(mut t, next)),
+            rhs: Box.new(pet_gen_int_expr(mut t, next)),
+        }
+        2 => .Binary {
+            op: .Sub,
+            lhs: Box.new(pet_gen_int_expr(mut t, next)),
+            rhs: Box.new(pet_gen_int_expr(mut t, next)),
+        }
+        3 => .Unary {
+            op: .Neg,
+            expr: Box.new(pet_gen_int_expr(mut t, next)),
+        }
+        _ => .If {
+            cond: Box.new(pet_gen_bool_expr(mut t, next)),
+            then_expr: Box.new(pet_gen_int_expr(mut t, next)),
+            else_expr: Box.new(pet_gen_int_expr(mut t, next)),
+        }
+    }
+}
+
+priv fn pet_gen_bool_expr(mut t: std.Tape, depth: u64) -> Expr {
+    if depth == 0 {
+        return match t.pick(16) {
+            0 => .BoolLit(t.bool())
+            1 => .GetAttr { target: Box.new(.Var(.Principal)), attr: "active" }
+            2 => .GetAttr { target: Box.new(.Var(.Resource)), attr: "public" }
+            3 => .GetAttr { target: Box.new(.Var(.Context)), attr: "mfa" }
+            4 => .GetAttr { target: Box.new(.Var(.Resource)), attr: "opt" }
+            5 => .Has { target: Box.new(.Var(.Principal)), attrs: ["opt"] }
+            6 => .Has { target: Box.new(.Var(.Context)), attrs: ["extra"] }
+            7 => .Binary {
+                op: .Eq,
+                lhs: Box.new(.GetAttr { target: Box.new(.Var(.Resource)), attr: "owner" }),
+                rhs: Box.new(.Var(.Principal)),
+            }
+            8 => .Binary {
+                op: .In,
+                lhs: Box.new(.Var(.Principal)),
+                rhs: Box.new(.EntityUid(pet_gen_group(mut t))),
+            }
+            9 => .Binary {
+                op: .In,
+                lhs: Box.new(.Var(.Resource)),
+                rhs: Box.new(.Set([.EntityUid(pet_gen_album(mut t)), .EntityUid(pet_gen_photo(mut t))])),
+            }
+            10 => .Like {
+                target: Box.new(.GetAttr { target: Box.new(.Var(.Resource)), attr: "name" }),
+                pattern: [.Wildcard, .Literal(if t.bool() { ".jpg" } else { ".png" })],
+            }
+            11 => .Is {
+                target: Box.new(.Var(.Principal)),
+                entity_type: Path.single(if t.bool() { "User" } else { "Admin" }),
+                in_entity: if t.bool() { .Some(Box.new(.EntityUid(pet_gen_group(mut t)))) } else { .None },
+            }
+            12 => .MethodCall {
+                receiver: Box.new(.GetAttr { target: Box.new(.Var(.Principal)), attr: "tags" }),
+                method: "contains",
+                args: [.StrLit(if t.bool() { "a" } else { "b" })],
+            }
+            13 => .MethodCall {
+                receiver: Box.new(.GetAttr { target: Box.new(.Var(.Context)), attr: "ip" }),
+                method: "isInRange",
+                args: [.Call { func: Path.single("ip"), args: [.StrLit("10.0.0.0/8")] }],
+            }
+            14 => .MethodCall {
+                receiver: Box.new(.GetAttr { target: Box.new(.Var(.Context)), attr: "amount" }),
+                method: "lessThanOrEqual",
+                args: [.GetAttr { target: Box.new(.Var(.Resource)), attr: "price" }],
+            }
+            _ => .Binary {
+                op: .Eq,
+                lhs: Box.new(.Var(.Action)),
+                rhs: Box.new(.EntityUid(pet_gen_action(mut t))),
+            }
+        }
+    }
+    let next = depth - 1
+    match t.pick(8) {
+        0 => pet_gen_bool_expr(mut t, 0)
+        1 => .Binary {
+            op: .And,
+            lhs: Box.new(pet_gen_bool_expr(mut t, next)),
+            rhs: Box.new(pet_gen_bool_expr(mut t, next)),
+        }
+        2 => .Binary {
+            op: .Or,
+            lhs: Box.new(pet_gen_bool_expr(mut t, next)),
+            rhs: Box.new(pet_gen_bool_expr(mut t, next)),
+        }
+        3 => .Unary {
+            op: .Not,
+            expr: Box.new(pet_gen_bool_expr(mut t, next)),
+        }
+        4 => .If {
+            cond: Box.new(pet_gen_bool_expr(mut t, next)),
+            then_expr: Box.new(pet_gen_bool_expr(mut t, next)),
+            else_expr: Box.new(pet_gen_bool_expr(mut t, next)),
+        }
+        5 => .Binary {
+            op: match t.pick(4) {
+                0 => .Lt
+                1 => .Lte
+                2 => .Gt
+                _ => .Gte
+            },
+            lhs: Box.new(pet_gen_int_expr(mut t, next)),
+            rhs: Box.new(pet_gen_int_expr(mut t, next)),
+        }
+        6 => .Binary {
+            op: if t.bool() { .Eq } else { .Neq },
+            lhs: Box.new(pet_gen_int_expr(mut t, next)),
+            rhs: Box.new(pet_gen_int_expr(mut t, next)),
+        }
+        _ => .Binary {
+            op: .Eq,
+            lhs: Box.new(.Record([
+                RecordEntry { key: "k", value: pet_gen_int_expr(mut t, next) },
+                RecordEntry { key: "f", value: pet_gen_bool_expr(mut t, next) },
+            ])),
+            rhs: Box.new(.Record([
+                RecordEntry { key: "f", value: .BoolLit(t.bool()) },
+                RecordEntry { key: "k", value: .IntLit(t.int_span(-5, 10)) },
+            ])),
+        }
+    }
+}
+
+priv fn pet_gen_policy(mut t: std.Tape) -> Policy {
+    let effect = if t.pick(3) == 0 { Effect.Forbid } else { Effect.Permit }
+    let principal: PrincipalConstraint = match t.pick(5) {
+        0 => .Any
+        1 => .Eq(.Entity(pet_gen_user(mut t)))
+        2 => .In(.Entity(pet_gen_group(mut t)))
+        3 => .Is(Path.single(if t.bool() { "User" } else { "Admin" }))
+        _ => .IsIn {
+            entity_type: Path.single(if t.bool() { "User" } else { "Admin" }),
+            target: .Entity(pet_gen_group(mut t)),
+        }
+    }
+    let action: ActionConstraint = match t.pick(4) {
+        0 => .Any
+        1 => .Eq(pet_gen_action(mut t))
+        2 => .In(pet_gen_action(mut t))
+        _ => .InSet([pet_gen_action(mut t), pet_gen_action(mut t)])
+    }
+    let resource: ResourceConstraint = match t.pick(5) {
+        0 => .Any
+        1 => .Eq(.Entity(pet_gen_photo(mut t)))
+        2 => .In(.Entity(pet_gen_album(mut t)))
+        3 => .Is(Path.single(if t.bool() { "Photo" } else { "Doc" }))
+        _ => .IsIn {
+            entity_type: Path.single(if t.bool() { "Photo" } else { "Doc" }),
+            target: .Entity(pet_gen_album(mut t)),
+        }
+    }
+    let cond_count = t.pick(3)
+    let conditions: Vec<Condition> = []
+    for _ in 0..cond_count {
+        let kind = if t.bool() { ConditionKind.When } else { ConditionKind.Unless }
+        let body = pet_gen_bool_expr(mut t, t.pick(3))
+        conditions.push(Condition { kind, body: move body, span: Span.new(0, 0) })
+    }
+    Policy {
+        annotations: [],
+        effect,
+        principal: move principal,
+        action: move action,
+        resource: move resource,
+        conditions: move conditions,
+        span: Span.new(0, 0),
+    }
+}
+
+test "prop soundness: partial_authorize matches authorize across random masks" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let store = pet_gen_store(mut t)
+    let full_req = pet_gen_request(mut t)
+
+    let policy_count = 1 + t.pick(5)
+    let policies: Vec<Policy> = []
+    for _ in 0..policy_count {
+        policies.push(pet_gen_policy(mut t))
+    }
+    let ps = PolicySet { policies: move policies }
+    let full_resp = authorize(ps, store, full_req)
+
+    // Mask a random subset of {principal, action, resource, context}
+    let mask_p = t.bool()
+    let mask_a = t.bool()
+    let mask_r = t.bool()
+    let mask_c = t.bool()
+    let part_req = pet_full_to_partial(full_req, mask_p, mask_a, mask_r, mask_c)
+    let part_resp = partial_authorize(ps, store, part_req)
+
+    match part_resp.decision {
+        .Allow => assert full_resp.decision == .Allow
+        .Deny => assert full_resp.decision == .Deny
+        .Residual => {
+            let res_ps = PolicySet { policies: part_resp.residual_policies.clone() }
+            let res_resp = authorize(res_ps, store, full_req)
+            assert res_resp.decision == full_resp.decision
+
+            // Every residual policy must also format & re-parse into an equivalent policy set
+            let formatted = format_policy_set(res_ps)
+            let reparsed = parse_policy_set(formatted)?
+            let reparsed_resp = authorize(reparsed, store, full_req)
+            assert reparsed_resp.decision == full_resp.decision
+        }
+    }
+}
+
+test "prop soundness: partial_eval_expr matches eval_expr across random masks" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let store = pet_gen_store(mut t)
+    let full_req = pet_gen_request(mut t)
+    let expr = pet_gen_bool_expr(mut t, t.pick(3))
+
+    let part_req = pet_full_to_partial(full_req, t.bool(), t.bool(), t.bool(), t.bool())
+    let full_res = try eval_expr(expr, store, full_req)
+    let part_res = try partial_eval_expr(expr, store, part_req)
+
+    match part_res {
+        .Err(_) => assert full_res.is_err()
+        .Ok(.Known(pv)) => {
+            let .Ok(fv) = full_res else {
+                assert false
+                return
+            }
+            assert value_eq(pv, fv)
+        }
+        .Ok(.Residual(re)) => {
+            let re_res = try eval_expr(re, store, full_req)
+            match full_res {
+                .Err(_) => assert re_res.is_err()
+                .Ok(fv) => {
+                    let .Ok(rv) = re_res else {
+                        assert false
+                        return
+                    }
+                    assert value_eq(rv, fv)
+                }
+            }
+        }
+    }
+}

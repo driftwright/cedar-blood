@@ -1,7 +1,7 @@
 namespace cedar.cli
 
 priv fn usage() -> str {
-    "cedar-blood CLI (v0.1.0)\n\nUsage:\n  cedar-cli check <file.cedar> [--schema <file.cedarschema>]\n  cedar-cli fmt <file.cedar>\n  cedar-cli ast <file.cedar>\n  cedar-cli schema <file.cedarschema>\n"
+    "cedar-blood CLI (v0.1.0)\n\nUsage:\n  cedar-cli check <file.cedar> [--schema <file.cedarschema>]\n  cedar-cli eval <file.cedar> --entities <entities.json> --request <request.json> [--explain | --json]\n  cedar-cli diff <old.cedar> <new.cedar> --entities <entities.json> --action <EntityUid> [--action ...]\n  cedar-cli fmt <file.cedar>\n  cedar-cli ast <file.cedar>\n  cedar-cli schema <file.cedarschema>\n"
 }
 
 priv fn read_file_or_report(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
@@ -18,16 +18,157 @@ priv fn read_file_or_report(path: str) -> Option<str> needs { std.sys.Fs, std.sy
     .Some(move text)
 }
 
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("error: failed to write to stdout")
+    }
+}
+
 priv fn format_finding(src: str, f: cedar.LintFinding) -> str {
     let lc = cedar.line_col(src, f.span.start)
     let sev = if f.severity == .Error { "error" } else { "warning" }
     "$sev[${std.text.show(f.code)}] at ${lc.line}:${lc.col} (policy #${f.policy_index}): ${f.message}"
 }
 
-priv fn write_stdout(s: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out(s) catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("error: failed to write to stdout")
+priv fn run_eval(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("error: `eval` requires <file.cedar> --entities <file> --request <file>")
+        return 2
     }
+    let pol_path = args[1]
+    let ent_path: Option<str> = .None
+    let req_path: Option<str> = .None
+    let as_json = false
+
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        if a == "--entities" && i + 1 < args.len() {
+            ent_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--request" && i + 1 < args.len() {
+            req_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--json" {
+            as_json = true
+            i += 1
+        } else if a == "--explain" {
+            as_json = false
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("error: unknown or incomplete option `$a` for `eval`")
+            return 2
+        }
+    }
+
+    let .Some(ep) = ent_path else {
+        std.sys.Stdio.eprintln("error: `eval` requires --entities <entities.json>")
+        return 2
+    }
+    let .Some(rp) = req_path else {
+        std.sys.Stdio.eprintln("error: `eval` requires --request <request.json>")
+        return 2
+    }
+
+    let .Some(pol_src) = read_file_or_report(pol_path) else { return 1 }
+    let .Some(ent_src) = read_file_or_report(ep) else { return 1 }
+    let .Some(req_src) = read_file_or_report(rp) else { return 1 }
+
+    let set = cedar.parse_policy_set(pol_src) catch {
+        err => {
+            std.sys.Stdio.eprintln(cedar.format_error(pol_src, err))
+            return 1
+        }
+    }
+    let store = cedar.parse_entities_json(ent_src) catch {
+        err => {
+            std.sys.Stdio.eprintln("entities error: ${err.message}")
+            return 1
+        }
+    }
+    let req = cedar.parse_request_json(req_src) catch {
+        err => {
+            std.sys.Stdio.eprintln("request error: ${err.message}")
+            return 1
+        }
+    }
+
+    let resp = cedar.authorize(set, store, req)
+    if as_json {
+        write_stdout("${cedar.format_response_json(resp)}\n")
+    } else {
+        write_stdout(cedar.format_response_explain(set, resp))
+    }
+    if resp.decision == .Allow { 0 } else { 3 }
+}
+
+priv fn run_diff(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("error: `diff` requires <old.cedar> <new.cedar> --entities <file> --action <EntityUid>")
+        return 2
+    }
+    let old_path = args[1]
+    let new_path = args[2]
+    let ent_path: Option<str> = .None
+    let actions: Vec<cedar.EntityUid> = []
+
+    let i: u64 = 3
+    while i < args.len() {
+        let a = args[i]
+        if a == "--entities" && i + 1 < args.len() {
+            ent_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--action" && i + 1 < args.len() {
+            let uid = cedar.parse_entity_uid_str(args[i + 1]) catch {
+                err => {
+                    std.sys.Stdio.eprintln("invalid --action UID: ${err.message}")
+                    return 2
+                }
+            }
+            actions.push(move uid)
+            i += 2
+        } else {
+            std.sys.Stdio.eprintln("error: unknown or incomplete option `$a` for `diff`")
+            return 2
+        }
+    }
+
+    let .Some(ep) = ent_path else {
+        std.sys.Stdio.eprintln("error: `diff` requires --entities <entities.json>")
+        return 2
+    }
+    if actions.is_empty() {
+        std.sys.Stdio.eprintln("error: `diff` requires at least one --action <EntityUid>")
+        return 2
+    }
+
+    let .Some(old_src) = read_file_or_report(old_path) else { return 1 }
+    let .Some(new_src) = read_file_or_report(new_path) else { return 1 }
+    let .Some(ent_src) = read_file_or_report(ep) else { return 1 }
+
+    let old_set = cedar.parse_policy_set(old_src) catch {
+        err => {
+            std.sys.Stdio.eprintln("old policy ${cedar.format_error(old_src, err)}")
+            return 1
+        }
+    }
+    let new_set = cedar.parse_policy_set(new_src) catch {
+        err => {
+            std.sys.Stdio.eprintln("new policy ${cedar.format_error(new_src, err)}")
+            return 1
+        }
+    }
+    let store = cedar.parse_entities_json(ent_src) catch {
+        err => {
+            std.sys.Stdio.eprintln("entities error: ${err.message}")
+            return 1
+        }
+    }
+
+    let domain = cedar.AnalysisDomain.from_store(store, actions, [])
+    let report = cedar.diff_policy_sets(old_set, new_set, domain)
+    write_stdout("${cedar.format_diff_report(report)}\n")
+    if report.is_no_more_permissive() { 0 } else { 4 }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -37,6 +178,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         return if args.len() == 0 { 0 } else { 2 }
     }
     let cmd = args[0]
+
+    if cmd == "eval" {
+        return run_eval(args)
+    }
+    if cmd == "diff" {
+        return run_diff(args)
+    }
+
     let path = args[1]
 
     if cmd == "schema" {

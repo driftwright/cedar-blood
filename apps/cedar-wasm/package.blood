@@ -1,0 +1,17 @@
+/// `cedar.wasm`: WebAssembly library exposing Cedar policy formatting, linting,
+/// schema validation, AST inspection, and request evaluation.
+Package {
+    name: "cedar.wasm"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "cedar", caps: [] }
+    ]
+    caps: []
+    ffi: Ffi {
+        symbols: ["cedar_*"]
+        common: Link {
+            ld_flags: ["--export-memory"]
+        }
+    }
+}

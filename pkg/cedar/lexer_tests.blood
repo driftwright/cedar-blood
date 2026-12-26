@@ -1,0 +1,332 @@
+namespace cedar
+
+priv fn m1t_lex_kinds(src: str) -> Vec<TokenKind> fails { ParseError } {
+    let toks = lex(src)?
+    let out: Vec<TokenKind> = []
+    for tok in toks {
+        out.push(tok.kind)
+    }
+    out
+}
+
+priv fn m1t_lex_err(src: str) -> ParseError {
+    match try lex(src) {
+        .Ok(_) => ParseError.new(.UnexpectedToken, Span.new(0, 0), "expected lex error")
+        .Err(e) => e
+    }
+}
+
+priv fn m1t_lex_decode_str_err(raw: str) -> ParseError {
+    match try decode_string(raw, Span.new(0, raw.len())) {
+        .Ok(_) => ParseError.new(.UnexpectedToken, Span.new(0, 0), "expected decode_string error")
+        .Err(e) => e
+    }
+}
+
+priv fn m1t_lex_decode_pat_err(raw: str) -> ParseError {
+    match try decode_pattern(raw, Span.new(0, raw.len())) {
+        .Ok(_) => ParseError.new(.UnexpectedToken, Span.new(0, 0), "expected decode_pattern error")
+        .Err(e) => e
+    }
+}
+
+test "lex reserved keywords vs contextual identifiers" {
+    let src = "true false if then else in is has like permit forbid principal action resource context when unless _foo a1_b2"
+    let toks = lex(src)?
+    assert toks.len() == 20
+
+    // Reserved keywords
+    assert toks[0].kind == .KwTrue && toks[0].text == "true"
+    assert toks[1].kind == .KwFalse && toks[1].text == "false"
+    assert toks[2].kind == .KwIf && toks[2].text == "if"
+    assert toks[3].kind == .KwThen && toks[3].text == "then"
+    assert toks[4].kind == .KwElse && toks[4].text == "else"
+    assert toks[5].kind == .KwIn && toks[5].text == "in"
+    assert toks[6].kind == .KwIs && toks[6].text == "is"
+    assert toks[7].kind == .KwHas && toks[7].text == "has"
+    assert toks[8].kind == .KwLike && toks[8].text == "like"
+
+    // Contextual words are lexed as Ident
+    assert toks[9].kind == .Ident && toks[9].text == "permit"
+    assert toks[10].kind == .Ident && toks[10].text == "forbid"
+    assert toks[11].kind == .Ident && toks[11].text == "principal"
+    assert toks[12].kind == .Ident && toks[12].text == "action"
+    assert toks[13].kind == .Ident && toks[13].text == "resource"
+    assert toks[14].kind == .Ident && toks[14].text == "context"
+    assert toks[15].kind == .Ident && toks[15].text == "when"
+    assert toks[16].kind == .Ident && toks[16].text == "unless"
+    assert toks[17].kind == .Ident && toks[17].text == "_foo"
+    assert toks[18].kind == .Ident && toks[18].text == "a1_b2"
+    assert toks[19].kind == .Eof
+}
+
+test "lex keyword prefixes remain identifiers" {
+    let toks = lex("true1 false_ ifx then2 else_ in_ isA has1 like2")?
+    assert toks.len() == 10
+    for i in 0..9 {
+        assert toks[i].kind == .Ident
+    }
+    assert toks[9].kind == .Eof
+}
+
+test "lex line comments and whitespace" {
+    let src = "// leading comment\n  \t\r\npermit // inline comment\n( // inside\n) // trailing without newline"
+    let toks = lex(src)?
+    assert toks.len() == 4
+    assert toks[0].kind == .Ident && toks[0].text == "permit"
+    assert toks[1].kind == .LParen
+    assert toks[2].kind == .RParen
+    assert toks[3].kind == .Eof
+}
+
+test "lex rejects block comments" {
+    let src = "permit /* block */ ()"
+    let r = try lex(src)
+    assert r.is_err()
+    let e = m1t_lex_err(src)
+    assert e.kind == .UnexpectedChar
+    assert e.span == Span.new(7, 9)
+}
+
+test "lex all operators delimiters and spans" {
+    let src = "( ) { } [ ] , ; : :: . @ ? == != < <= > >= && || ! + - * 42 \"hi\""
+    let toks = lex(src)?
+    let expected: Vec<TokenKind> = [
+        .LParen, .RParen, .LBrace, .RBrace, .LBracket, .RBracket,
+        .Comma, .Semi, .Colon, .ColonColon, .Dot, .At, .Question,
+        .EqEq, .BangEq, .Lt, .LtEq, .Gt, .GtEq, .AndAnd, .OrOr,
+        .Bang, .Plus, .Minus, .Star, .IntLit, .StrLit, .Eof,
+    ]
+    assert toks.len() == expected.len()
+    for i in 0..expected.len() {
+        assert toks[i].kind == expected[i]
+    }
+    // Check spans for single-char, two-char, integer, and string tokens
+    assert toks[0].span == Span.new(0, 1)
+    assert toks[8].span == Span.new(16, 17)
+    assert toks[9].span == Span.new(18, 20)
+    assert toks[9].text == "::"
+    assert toks[13].span == Span.new(27, 29)
+    assert toks[13].text == "=="
+    assert toks[25].text == "42"
+    assert toks[25].span == Span.new(57, 59)
+    assert toks[26].text == "hi"
+    assert toks[26].span == Span.new(60, 64)
+    assert toks[27].span == Span.new(src.len(), src.len())
+}
+
+test "lex adjacent operators without spaces" {
+    let kinds = m1t_lex_kinds("a::\"b\"==c!=d<=e>=f&&g||!h+1-2*3")?
+    let want: Vec<TokenKind> = [
+        .Ident, .ColonColon, .StrLit, .EqEq, .Ident, .BangEq, .Ident,
+        .LtEq, .Ident, .GtEq, .Ident, .AndAnd, .Ident, .OrOr, .Bang,
+        .Ident, .Plus, .IntLit, .Minus, .IntLit, .Star, .IntLit, .Eof,
+    ]
+    assert kinds == want
+}
+
+test "lex rejects unexpected single characters" {
+    let bads: Vec<str> = ["=", "&", "|", "/", "$", "#", "~", "`", "^", "%"]
+    for s in bads {
+        let r = try lex(s)
+        assert r.is_err()
+        let e = m1t_lex_err(s)
+        assert e.kind == .UnexpectedChar
+        assert e.span == Span.new(0, 1)
+    }
+}
+
+test "lex unterminated strings" {
+    // Missing closing quote at EOF
+    let r1 = try lex("\"hello")
+    assert r1.is_err()
+    let e1 = m1t_lex_err("\"hello")
+    assert e1.kind == .UnterminatedString
+    assert e1.span == Span.new(0, 6)
+
+    // Trailing backslash at EOF
+    let r2 = try lex("\"abc\\")
+    assert r2.is_err()
+    let e2 = m1t_lex_err("\"abc\\")
+    assert e2.kind == .UnterminatedString
+
+    // Escaped quote without closing quote
+    let r3 = try lex("\"abc\\\"")
+    assert r3.is_err()
+    let e3 = m1t_lex_err("\"abc\\\"")
+    assert e3.kind == .UnterminatedString
+
+    // Raw newline inside string
+    let r4 = try lex("\"line1\nline2\"")
+    assert r4.is_err()
+    let e4 = m1t_lex_err("\"line1\nline2\"")
+    assert e4.kind == .UnterminatedString
+    assert e4.span == Span.new(0, 6)
+
+    // Raw CR inside string
+    let r5 = try lex("\"line1\rline2\"")
+    assert r5.is_err()
+    let e5 = m1t_lex_err("\"line1\rline2\"")
+    assert e5.kind == .UnterminatedString
+}
+
+test "lex keeps raw string escapes for parser decoding" {
+    let toks = lex("\"a\\*b\\n\\u{41}\"")?
+    assert toks.len() == 2
+    assert toks[0].kind == .StrLit
+    assert toks[0].text == "a\\*b\\n\\u{41}"
+}
+
+test "decode_string standard escapes" {
+    let sp = Span.new(0, 1)
+    assert decode_string("", sp)? == ""
+    assert decode_string("plain text", sp)? == "plain text"
+    assert decode_string("\\n", sp)? == "\n"
+    assert decode_string("\\r", sp)? == "\r"
+    assert decode_string("\\t", sp)? == "\t"
+    assert decode_string("\\\\", sp)? == "\\"
+    assert decode_string("\\0", sp)? == "\0"
+    assert decode_string("\\'", sp)? == "'"
+    assert decode_string("\\\"", sp)? == "\""
+    assert decode_string("a\\nb\\rc\\td\\\\e\\0f\\'g\\\"h", sp)? == "a\nb\rc\td\\e\0f'g\"h"
+}
+
+test "decode_string hex and unicode escapes" {
+    let sp = Span.new(0, 1)
+    assert decode_string("\\x41", sp)? == "A"
+    assert decode_string("\\x00", sp)? == "\0"
+    assert decode_string("\\x7f", sp)? == "\x7f"
+    assert decode_string("\\x7F", sp)? == "\x7f"
+    assert decode_string("\\u{41}", sp)? == "A"
+    assert decode_string("\\u{000041}", sp)? == "A"
+    // 2-byte UTF-8: e-acute U+00E9 (0xC3 0xA9)
+    let e_acute = decode_string("\\u{e9}", sp)?
+    assert e_acute.len() == 2
+    assert e_acute.byte(0) == 0xC3 && e_acute.byte(1) == 0xA9
+    // 3-byte UTF-8: snowman U+2603 (0xE2 0x98 0x83)
+    let snowman = decode_string("\\u{2603}", sp)?
+    assert snowman.len() == 3
+    assert snowman.byte(0) == 0xE2 && snowman.byte(1) == 0x98 && snowman.byte(2) == 0x83
+    // 4-byte UTF-8: grinning face U+1F600 (0xF0 0x9F 0x98 0x80)
+    let emoji = decode_string("\\u{1F600}", sp)?
+    assert emoji.len() == 4
+    assert emoji.byte(0) == 0xF0 && emoji.byte(1) == 0x9F && emoji.byte(2) == 0x98 && emoji.byte(3) == 0x80
+    // Max Unicode scalar U+10FFFF (0xF4 0x8F 0xBF 0xBF)
+    let max_u = decode_string("\\u{10FFFF}", sp)?
+    assert max_u.len() == 4
+    assert max_u.byte(0) == 0xF4 && max_u.byte(1) == 0x8F && max_u.byte(2) == 0xBF && max_u.byte(3) == 0xBF
+}
+
+test "decode_string rejects invalid escapes" {
+    // \* is illegal in normal strings (only allowed in like patterns)
+    let bads: Vec<str> = [
+        "\\*",
+        "\\x80",
+        "\\xFF",
+        "\\x4",
+        "\\x",
+        "\\xGG",
+        "\\u41",
+        "\\u{}",
+        "\\u{1234567}",
+        "\\u{D800}",
+        "\\u{DFFF}",
+        "\\u{110000}",
+        "\\u{41",
+        "\\u{ZZ}",
+        "\\a",
+        "\\b",
+        "abc\\",
+    ]
+    for raw in bads {
+        let r = try decode_string(raw, Span.new(0, raw.len()))
+        assert r.is_err()
+        let e = m1t_lex_decode_str_err(raw)
+        assert e.kind == .InvalidEscape
+    }
+}
+
+test "decode_pattern wildcards escapes and collapsing" {
+    let sp = Span.new(0, 1)
+
+    // Empty pattern
+    let p_empty = decode_pattern("", sp)?
+    assert p_empty.is_empty()
+
+    // Pure literal
+    assert decode_pattern("hello", sp)? == [.Literal("hello")]
+
+    // Single wildcard and collapsed adjacent wildcards
+    assert decode_pattern("*", sp)? == [.Wildcard]
+    assert decode_pattern("**", sp)? == [.Wildcard]
+    assert decode_pattern("****", sp)? == [.Wildcard]
+
+    // Escaped star becomes literal '*'
+    assert decode_pattern("\\*", sp)? == [.Literal("*")]
+    assert decode_pattern("a\\*b", sp)? == [.Literal("a*b")]
+    assert decode_pattern("*\\**", sp)? == [.Wildcard, .Literal("*"), .Wildcard]
+
+    // Collapsing adjacent wildcards around literals
+    assert decode_pattern("**a***b**", sp)? == [.Wildcard, .Literal("a"), .Wildcard, .Literal("b"), .Wildcard]
+
+    // Mixed escapes inside pattern
+    let p_mix = decode_pattern("\\x41*\\*\\n\\u{1F600}*\\\\", sp)?
+    let expected_mid = "*\n"
+    let emoji = decode_string("\\u{1F600}", sp)?
+    let mid = std.bytes.Bytes.new()
+    mid.push_str(expected_mid)
+    mid.push_str(emoji)
+    let mid_str = mid.to_str()?
+    assert p_mix == [.Literal("A"), .Wildcard, .Literal(mid_str), .Wildcard, .Literal("\\")]
+}
+
+test "decode_pattern rejects invalid escapes" {
+    let bads: Vec<str> = ["\\x80", "\\u{D800}", "\\q", "abc\\"]
+    for raw in bads {
+        let r = try decode_pattern(raw, Span.new(0, raw.len()))
+        assert r.is_err()
+        let e = m1t_lex_decode_pat_err(raw)
+        assert e.kind == .InvalidEscape
+    }
+}
+
+test "line_col across multiline input" {
+    let src = "abc\ndef\nghi"
+    assert line_col(src, 0) == LineCol { line: 1, col: 1 }
+    assert line_col(src, 2) == LineCol { line: 1, col: 3 }
+    assert line_col(src, 3) == LineCol { line: 1, col: 4 }
+    assert line_col(src, 4) == LineCol { line: 2, col: 1 }
+    assert line_col(src, 6) == LineCol { line: 2, col: 3 }
+    assert line_col(src, 8) == LineCol { line: 3, col: 1 }
+    assert line_col(src, 11) == LineCol { line: 3, col: 4 }
+    // Offset past end clamps to src.len()
+    assert line_col(src, 999) == LineCol { line: 3, col: 4 }
+    // Empty input
+    assert line_col("", 0) == LineCol { line: 1, col: 1 }
+    assert line_col("", 5) == LineCol { line: 1, col: 1 }
+}
+
+test "Span.merge and format_error" {
+    assert Span.merge(Span.new(2, 5), Span.new(8, 12)) == Span.new(2, 12)
+    assert Span.merge(Span.new(10, 15), Span.new(3, 7)) == Span.new(3, 15)
+
+    let src = "permit (\n  principal,\n  $\n);"
+    // Offset 24 is '$' on line 3, col 3
+    let err = ParseError.new(.UnexpectedChar, Span.new(24, 25), "unexpected character")
+    assert format_error(src, err) == "error at 3:3: unexpected character"
+}
+
+test "TokenKind.describe returns non-empty descriptions" {
+    let all: Vec<TokenKind> = [
+        .KwTrue, .KwFalse, .KwIf, .KwThen, .KwElse, .KwIn, .KwIs, .KwHas, .KwLike,
+        .Ident, .IntLit, .StrLit, .LParen, .RParen, .LBrace, .RBrace, .LBracket, .RBracket,
+        .Comma, .Semi, .Colon, .ColonColon, .Dot, .At, .Question,
+        .EqEq, .BangEq, .Lt, .LtEq, .Gt, .GtEq, .AndAnd, .OrOr,
+        .Bang, .Plus, .Minus, .Star, .Eof,
+    ]
+    for k in all {
+        assert !k.describe().is_empty()
+    }
+    assert TokenKind.EqEq.describe() == "`==`"
+    assert TokenKind.Eof.describe() == "end of input"
+}

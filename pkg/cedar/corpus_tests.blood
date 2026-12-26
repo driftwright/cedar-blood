@@ -1,0 +1,720 @@
+// Official Cedar policy corpus and negative syntax tests.
+//
+// Corpus policy sets below are derived verbatim from the official Apache-2.0
+// `cedar-policy/cedar-integration-tests` and `cedar-policy/cedar-examples`
+// repositories (Copyright Cedar Contributors, Licensed under Apache-2.0).
+namespace cedar
+
+priv fn corpus_strip_policy(p: Policy) -> Policy {
+    let zero = Span.new(0, 0)
+    let anns: Vec<Annotation> = []
+    for ann in p.annotations {
+        anns.push(Annotation {
+            key: ann.key.clone(),
+            value: ann.value.clone(),
+            span: zero,
+        })
+    }
+    let conds: Vec<Condition> = []
+    for cond in p.conditions {
+        conds.push(Condition {
+            kind: cond.kind,
+            body: cond.body.clone(),
+            span: zero,
+        })
+    }
+    Policy {
+        annotations: move anns,
+        effect: p.effect,
+        principal: p.principal.clone(),
+        action: p.action.clone(),
+        resource: p.resource.clone(),
+        conditions: move conds,
+        span: zero,
+    }
+}
+
+priv fn corpus_strip_spans(set: PolicySet) -> PolicySet {
+    let policies: Vec<Policy> = []
+    for p in set.policies {
+        policies.push(corpus_strip_policy(p))
+    }
+    PolicySet { policies: move policies }
+}
+
+priv fn corpus_assert_roundtrip(src: str, expected_count: u64) fails { ParseError } {
+    let parsed = parse_policy_set(src)?
+    assert parsed.policies.len() == expected_count
+    let formatted = format_policy_set(parsed)
+    let reparsed = parse_policy_set(formatted)?
+    assert reparsed.policies.len() == expected_count
+    assert corpus_strip_spans(reparsed) == corpus_strip_spans(parsed)
+    assert format_policy_set(reparsed) == formatted
+}
+
+priv fn corpus_assert_parse_fails(src: str) {
+    let res: Result<PolicySet, ParseError> = try parse_policy_set(src)
+    assert res.is_err()
+}
+
+priv fn corpus_assert_parse_fails_kind(src: str, expected: ErrorKind) {
+    let res: Result<PolicySet, ParseError> = try parse_policy_set(src)
+    match res {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == expected
+    }
+}
+
+// ============================================================================
+// Official `cedar-policy/cedar-integration-tests` corpus (Apache-2.0)
+// ============================================================================
+
+test "corpus: cedar-integration-tests/tests/decimal/policies_1.cedar" {
+    let src = r#"
+permit (
+  principal,
+  action == Action::"view",
+  resource == Photo::"VacationPhoto94.jpg"
+)
+when { context.confidence_score.greaterThan(decimal("0.75")) };
+"#
+    corpus_assert_roundtrip(src, 1)?
+}
+
+test "corpus: cedar-integration-tests/tests/decimal/policies_2.cedar" {
+    let src = r#"
+permit (
+  principal,
+  action == Action::"view",
+  resource == Photo::"VacationPhoto94.jpg"
+)
+when
+{
+  context.confidence_score.greaterThanOrEqual(decimal("0.4")) &&
+  context.confidence_score.lessThanOrEqual(decimal("0.5"))
+};
+"#
+    corpus_assert_roundtrip(src, 1)?
+}
+
+test "corpus: cedar-integration-tests/tests/example_use_cases/policies_1a.cedar" {
+    let src = r#"
+// Scenario 1A: One Principal, One Action, One Resource
+permit (
+  principal == User::"alice",
+  action == Action::"view",
+  resource == Photo::"VacationPhoto94.jpg"
+);
+"#
+    corpus_assert_roundtrip(src, 1)?
+}
+
+test "corpus: cedar-integration-tests/tests/example_use_cases/policies_2a.cedar" {
+    let src = r#"
+// Scenario 2A: Anyone in a given group can view a given photo
+permit (
+  principal in UserGroup::"jane_friends",
+  action == Action::"view",
+  resource == Photo::"VacationPhoto94.jpg"
+);
+"#
+    corpus_assert_roundtrip(src, 1)?
+}
+
+test "corpus: cedar-integration-tests/tests/example_use_cases/policies_2c.cedar" {
+    let src = r#"
+// Scenario 2C: Alice can view, edit, or comment on any photo in Jane's "Vacation" album
+permit (
+  principal == User::"alice",
+  action in [Action::"view", Action::"edit", Action::"comment"],
+  resource in Album::"jane_vacation"
+);
+"#
+    corpus_assert_roundtrip(src, 1)?
+}
+
+test "corpus: cedar-integration-tests/tests/example_use_cases/policies_3c.cedar" {
+    let src = r#"
+// Scenario 3C: Alice can perform any action on resources in jane's "Vacation" album
+permit (
+  principal == User::"alice",
+  action,
+  resource in Album::"jane_vacation"
+);
+"#
+    corpus_assert_roundtrip(src, 1)?
+}
+
+test "corpus: cedar-integration-tests/tests/example_use_cases/policies_4a.cedar" {
+    let src = r#"
+// Scenario 4A: The album device_prototypes is viewable by anyone in the
+// department HardwareEngineering with job level at least 5
+permit (
+  principal,
+  action in [Action::"listPhotos", Action::"view"],
+  resource in Album::"device_prototypes"
+)
+when
+{ principal.department == "HardwareEngineering" && principal.jobLevel >= 5 };
+"#
+    corpus_assert_roundtrip(src, 1)?
+}
+
+test "corpus: cedar-integration-tests/tests/example_use_cases/policies_4d.cedar" {
+    let src = r#"
+// Scenario 4D: Owners can perform any action over their own resources
+permit (principal, action, resource)
+when { resource has account && principal == resource.account.owner };
+"#
+    corpus_assert_roundtrip(src, 1)?
+}
+
+test "corpus: cedar-integration-tests/tests/example_use_cases/policies_4e.cedar" {
+    let src = r#"
+// Scenario 4E: Anyone can view a Photo if the department attribute on the
+// Principal equals the department attribute of the owner of the Photo
+permit (
+  principal,
+  action == Action::"view",
+  resource
+)
+when { principal.department == resource.account.owner.department };
+"#
+    corpus_assert_roundtrip(src, 1)?
+}
+
+test "corpus: cedar-integration-tests/tests/example_use_cases/policies_4f.cedar" {
+    let src = r#"
+// Scenario 4F: Anyone who is an owner, or an admin, can perform any action on
+// the resource
+permit (principal, action, resource)
+when
+{
+  (resource has account && principal == resource.account.owner) ||
+  resource.admins.contains(principal)
+};
+"#
+    corpus_assert_roundtrip(src, 1)?
+}
+
+test "corpus: cedar-integration-tests/tests/example_use_cases/policies_5b.cedar" {
+    let src = r#"
+// Scenario 5B: Anyone can upload photos to albums in Alice's account as long as
+// the photo is a JPEG or PNG with maximum size of 1MB. However, members of the
+// group AVTeam can also create RAW files up to 100MB in size.
+permit (
+  principal,
+  action == Action::"addPhoto",
+  resource in Account::"alice"
+)
+when
+{
+  (["JPEG", "PNG"].contains(context.photo.filetype) &&
+   context.photo.filesize_mb <= 1) ||
+  (context.photo.filetype == "RAW" &&
+   context.photo.filesize_mb <= 100 &&
+   principal in UserGroup::"AVTeam")
+};
+"#
+    corpus_assert_roundtrip(src, 1)?
+}
+
+test "corpus: cedar-integration-tests/tests/ip/policies_2.cedar" {
+    let src = r#"
+permit (
+  principal,
+  action == Action::"view",
+  resource == Photo::"VacationPhoto94.jpg"
+)
+when
+{ !(context.source_ip.isLoopback()) && !(context.source_ip.isMulticast()) };
+"#
+    corpus_assert_roundtrip(src, 1)?
+}
+
+test "corpus: cedar-integration-tests/tests/ip/policies_3.cedar" {
+    let src = r#"
+permit (
+  principal,
+  action == Action::"view",
+  resource == Photo::"VacationPhoto94.jpg"
+)
+when { context.source_ip.isInRange(ip("222.222.222.0/24")) };
+"#
+    corpus_assert_roundtrip(src, 1)?
+}
+
+test "corpus: cedar-integration-tests/tests/multi/policies_3.cedar" {
+    let src = r#"
+// Alice's friends can view all of her photos
+permit (
+  principal in UserGroup::"alice_friends",
+  action == Action::"view",
+  resource in Account::"alice"
+);
+
+// anything marked private can only be viewed by the account owner
+forbid (principal, action, resource)
+when { resource.private }
+unless { resource has account && resource.account.owner == principal };
+"#
+    corpus_assert_roundtrip(src, 2)?
+}
+
+test "corpus: cedar-integration-tests/tests/multi/policies_4.cedar" {
+    let src = r#"
+// Alice's friends can view all of her photos
+permit (
+  principal in UserGroup::"alice_friends",
+  action == Action::"view",
+  resource in Account::"alice"
+);
+
+// Anyone in the Sales department can view Alice's vacation photos
+permit (
+  principal,
+  action,
+  resource in Album::"alice_vacation"
+)
+when { principal.department == "Sales" };
+
+// anything marked private can only be viewed by the account owner
+forbid (principal, action, resource)
+when { resource.private }
+unless { resource has account && resource.account.owner == principal };
+
+// deny all requests that have context.authenticated set to false
+forbid (principal, action, resource)
+when { !context.authenticated };
+"#
+    corpus_assert_roundtrip(src, 4)?
+}
+
+test "corpus: cedar-integration-tests/tests/multi/policies_5.cedar" {
+    let src = r#"
+// Anyone in the Sales department can perform any action on Alice's vacation photos
+permit (
+  principal,
+  action,
+  resource in Album::"alice_vacation"
+)
+when { principal.department == "Sales" };
+
+// Deny all requests that have context.authenticated set to false
+forbid (principal, action, resource)
+unless { context.authenticated };
+
+// Users with job level >= 7 can view any resource
+permit (
+  principal,
+  action == Action::"view",
+  resource
+)
+when { principal.jobLevel >= 7 };
+"#
+    corpus_assert_roundtrip(src, 3)?
+}
+
+// ============================================================================
+// Official `cedar-policy/cedar-examples` Cedar 4.x corpus (Apache-2.0)
+// Exercises `is`, `@id`, `?principal`/`?resource`, `like`, `if/then/else`,
+// namespaced UIDs, bracket string indexing, and multiple `when` clauses.
+// ============================================================================
+
+test "corpus: cedar-examples/tinytodo/policies-templates.cedar" {
+    let src = r#"
+// Policy 0: Any User can create a list and see what lists they own
+permit (
+    principal,
+    action in [Action::"CreateList", Action::"GetLists"],
+    resource == Application::"TinyTodo"
+);
+
+// Policy 1: A User can perform any action on a List they own
+permit (principal, action, resource)
+when { resource is List && resource.owner == principal };
+
+// Policy 2: Users who are members of [?principal] are readers of [?resource]
+@id("reader-template")
+permit (
+    principal in ?principal,
+    action == Action::"GetList",
+    resource == ?resource
+);
+
+// Policy 3: Users who are members of [?principal] are editors of [?resource]
+@id("editor-template")
+permit (
+    principal in ?principal,
+    action in
+        [Action::"GetList",
+         Action::"UpdateList",
+         Action::"CreateTask",
+         Action::"UpdateTask",
+         Action::"DeleteTask"],
+    resource == ?resource
+);
+
+// Policy 6 (uncommented from tinytodo): `is` scope + `unless` + `like`
+forbid(
+    principal,
+    action,
+    resource is List
+) unless {
+    principal.joblevel > 6 && principal.location like "DEF*" ||
+    principal.location == resource.owner.location
+};
+"#
+    corpus_assert_roundtrip(src, 5)?
+}
+
+test "corpus: cedar-examples/PhotoApp/photoapp.cedar" {
+    let src = r#"
+@id("Photo.owner")
+permit (
+  principal,
+  action in
+    [PhotoApp::Action::"viewPhoto",
+     PhotoApp::Action::"editPhoto",
+     PhotoApp::Action::"deletePhoto"],
+  resource in PhotoApp::Application::"PhotoApp"
+)
+when { resource.owner == principal };
+
+@id("label_private")
+forbid (
+  principal,
+  action,
+  resource in PhotoApp::Application::"PhotoApp"
+)
+when { resource.labels.contains("private") }
+unless { resource.owner == principal };
+
+@id("Photo.subjects")
+permit (
+  principal,
+  action == PhotoApp::Action::"viewPhoto",
+  resource in PhotoApp::Application::"PhotoApp"
+)
+when { resource has subjects && resource.subjects.contains(principal) };
+
+@id("PhotoJudge")
+permit (
+  principal in PhotoApp::Role::"PhotoJudge",
+  action == PhotoApp::Action::"viewPhoto",
+  resource in PhotoApp::Application::"PhotoApp"
+)
+when { resource.labels.contains("contest") }
+when { context has judgingSession && context.judgingSession == true };
+
+@id("DoeFamily")
+permit (
+  principal in PhotoApp::UserGroup::"DoeFamily",
+  action == PhotoApp::Action::"viewPhoto",
+  resource in PhotoApp::Album::"DoePhotos"
+);
+
+@id("JaneVacation")
+permit (
+  principal == PhotoApp::User::"JohnDoe",
+  action == PhotoApp::Action::"viewPhoto",
+  resource in PhotoApp::Album::"JaneVacation"
+);
+"#
+    corpus_assert_roundtrip(src, 6)?
+}
+
+test "corpus: cedar-examples/tags_n_roles/policies.cedar" {
+    let src = r#"
+@id("Role-A policy")
+permit (
+  principal in Role::"Role-A",
+  action in [Action::"Role-A Actions"],
+  resource
+)
+when
+{
+  principal.allowedTagsForRole has "Role-A" &&
+  (if
+     principal.allowedTagsForRole["Role-A"] has production_status
+   then
+     if
+       resource.tags has production_status
+     then
+       principal.allowedTagsForRole["Role-A"].production_status.contains("ALL") ||
+       resource.tags.production_status.contains("ALL") ||
+       principal.allowedTagsForRole["Role-A"].production_status.containsAll(resource.tags.production_status)
+     else
+       true
+   else
+     true)
+}
+when
+{
+  principal.allowedTagsForRole has "Role-A" &&
+  (if
+     principal.allowedTagsForRole["Role-A"] has country
+   then
+     if
+       resource.tags has country
+     then
+       principal.allowedTagsForRole["Role-A"].country.contains("ALL") ||
+       resource.tags.country.contains("ALL") ||
+       principal.allowedTagsForRole["Role-A"].country.containsAll(resource.tags.country)
+     else
+       true
+   else
+     true)
+};
+"#
+    corpus_assert_roundtrip(src, 1)?
+}
+
+test "corpus: photoflash example policy set round-trips" {
+    let src = r#"
+// 1. Photo owners have full view/edit/delete access to their own photos.
+@id("owner-full-access")
+permit (
+    principal is PhotoFlash::User,
+    action in [
+        PhotoFlash::Action::"viewPhoto",
+        PhotoFlash::Action::"editPhoto",
+        PhotoFlash::Action::"deletePhoto",
+    ],
+    resource is PhotoFlash::Photo
+)
+when { resource.owner == principal };
+
+// 2. Photographers may view high-quality JPEG/PNG images in the public showcase album.
+@id("public-showcase-view")
+@audit
+permit (
+    principal is PhotoFlash::User in PhotoFlash::UserGroup::"photographers",
+    action == PhotoFlash::Action::"viewPhoto",
+    resource is PhotoFlash::Photo in PhotoFlash::Album::"public_showcase"
+)
+when {
+    (resource.filename like "*.jpg" || resource.filename like "*.png") &&
+    context has quality_score &&
+    context.quality_score.greaterThanOrEqual(decimal("0.80"))
+};
+
+// 3. Users explicitly listed in a photo's optional `sharedWith` set may view it.
+@id("shared-photo-view")
+permit (
+    principal is PhotoFlash::User,
+    action == PhotoFlash::Action::"viewPhoto",
+    resource is PhotoFlash::Photo
+)
+when {
+    resource has sharedWith &&
+    resource.sharedWith.contains(principal)
+};
+
+// 4. Uploads from the corporate 10.0.0.0/8 network allow JPEG/PNG up to 10MB,
+//    or RAW up to 100MB for AVTeam members.
+@id("corporate-upload")
+permit (
+    principal is PhotoFlash::User,
+    action == PhotoFlash::Action::"uploadPhoto",
+    resource is PhotoFlash::Album
+)
+when {
+    context has network &&
+    context.network.source_ip.isInRange(ip("10.0.0.0/8"))
+}
+when {
+    (["JPEG", "PNG"].contains(context.filetype) && context.filesize_mb <= 10) ||
+    (context.filetype == "RAW" &&
+     context.filesize_mb <= 100 &&
+     principal in PhotoFlash::UserGroup::"AVTeam")
+};
+
+// 5. Private photos cannot be accessed except by the photo owner or account admins.
+@id("private-photo-forbid")
+@advice("Only the photo owner or account admins may access private photos.")
+forbid (
+    principal,
+    action,
+    resource is PhotoFlash::Photo
+)
+when { resource.private }
+unless {
+    resource.owner == principal ||
+    (resource has account.admins && resource.account.admins.contains(principal))
+};
+
+// 6. Deny unauthenticated requests, suspended users, or loopback/multicast source IPs.
+@id("require-auth-and-valid-source")
+forbid (
+    principal is PhotoFlash::User,
+    action,
+    resource
+)
+unless {
+    context.network.authenticated &&
+    !principal.suspended &&
+    !(context.network.source_ip.isLoopback()) &&
+    !(context.network.source_ip.isMulticast())
+};
+"#
+    corpus_assert_roundtrip(src, 6)?
+}
+
+// ============================================================================
+// Negative Cedar syntax tests (spec conformance)
+// ============================================================================
+
+test "corpus negative: malformed scopes" {
+    // Missing resource clause
+    corpus_assert_parse_fails(r#"permit (principal, action);"#)
+    // Wrong order of scope variables
+    corpus_assert_parse_fails(r#"permit (action, principal, resource);"#)
+    corpus_assert_parse_fails(r#"permit (principal, resource, action);"#)
+    // Invalid operator in scope
+    corpus_assert_parse_fails(r#"permit (principal != User::"alice", action, resource);"#)
+    corpus_assert_parse_fails(r#"permit (principal == User::"alice", action != Action::"view", resource);"#)
+    // Mismatched or unknown template slots
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal == ?resource, action, resource);"#,
+        .InvalidScope,
+    )
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal, action, resource == ?principal);"#,
+        .InvalidScope,
+    )
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal == ?action, action, resource);"#,
+        .InvalidScope,
+    )
+    // Template slot in action position is invalid in Cedar
+    corpus_assert_parse_fails(r#"permit (principal, action == ?principal, resource);"#)
+    // Unknown effect keyword
+    corpus_assert_parse_fails(r#"allow (principal, action, resource);"#)
+    // Missing terminating semicolon
+    corpus_assert_parse_fails_kind(r#"permit (principal, action, resource)"#, .UnexpectedEof)
+    // Empty condition clause
+    corpus_assert_parse_fails(r#"permit (principal, action, resource) when {};"#)
+    corpus_assert_parse_fails(r#"permit (principal, action, resource) unless {};"#)
+    // Duplicate annotation on the same policy
+    corpus_assert_parse_fails_kind(
+        r#"@id("a") @id("b") permit (principal, action, resource);"#,
+        .DuplicateAnnotation,
+    )
+}
+
+test "corpus negative: bad escapes and string errors" {
+    // Unknown escape sequence
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal == User::"bad\q", action, resource);"#,
+        .InvalidEscape,
+    )
+    // `\*` is only valid in `like` patterns, not ordinary strings
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal == User::"no\*star", action, resource);"#,
+        .InvalidEscape,
+    )
+    // `\x` escape must be valid 7-bit ASCII (<= 0x7F)
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal == User::"\x80", action, resource);"#,
+        .InvalidEscape,
+    )
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal == User::"\xFF", action, resource);"#,
+        .InvalidEscape,
+    )
+    // Incomplete `\x` escape
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal == User::"\x4", action, resource);"#,
+        .InvalidEscape,
+    )
+    // Malformed `\u{...}` escapes: empty, >6 digits, surrogate, out of range
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal == User::"\u{}", action, resource);"#,
+        .InvalidEscape,
+    )
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal == User::"\u{0123456}", action, resource);"#,
+        .InvalidEscape,
+    )
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal == User::"\u{D800}", action, resource);"#,
+        .InvalidEscape,
+    )
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal == User::"\u{110000}", action, resource);"#,
+        .InvalidEscape,
+    )
+    // Unterminated string literal
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal == User::"unterminated, action, resource);"#,
+        .UnterminatedString,
+    )
+    // Block comments are forbidden in Cedar
+    corpus_assert_parse_fails_kind(
+        r#"/* block comment */ permit (principal, action, resource);"#,
+        .UnexpectedChar,
+    )
+}
+
+test "corpus negative: chained comparisons are forbidden" {
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal, action, resource) when { 1 < 2 < 3 };"#,
+        .InvalidRelationChain,
+    )
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal, action, resource) when { principal.level <= 5 <= 10 };"#,
+        .InvalidRelationChain,
+    )
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal, action, resource) when { principal == User::"a" == true };"#,
+        .InvalidRelationChain,
+    )
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal, action, resource) when { principal in Group::"a" in Group::"b" };"#,
+        .InvalidRelationChain,
+    )
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal, action, resource) when { resource is Photo == true };"#,
+        .InvalidRelationChain,
+    )
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal, action, resource) when { resource has owner == true };"#,
+        .InvalidRelationChain,
+    )
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal, action, resource) when { resource.name like "a*" == true };"#,
+        .InvalidRelationChain,
+    )
+}
+
+test "corpus negative: invalid entity UIDs and expressions" {
+    // Missing quotes around entity ID
+    corpus_assert_parse_fails(r#"permit (principal == User::alice, action, resource);"#)
+    // Leading `::`
+    corpus_assert_parse_fails(r#"permit (principal == ::User::"alice", action, resource);"#)
+    // Missing entity ID after `::`
+    corpus_assert_parse_fails(r#"permit (principal == User::, action, resource);"#)
+    // Integer instead of string entity ID
+    corpus_assert_parse_fails(r#"permit (principal == User::123, action, resource);"#)
+    // Reserved keyword as entity type name
+    corpus_assert_parse_fails(r#"permit (principal == if::"alice", action, resource);"#)
+    corpus_assert_parse_fails(r#"permit (principal == in::"alice", action, resource);"#)
+    // Integer overflow (> i64::MAX without unary minus, or < i64::MIN)
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal, action, resource) when { context.x == 9223372036854775808 };"#,
+        .InvalidInteger,
+    )
+    corpus_assert_parse_fails_kind(
+        r#"permit (principal, action, resource) when { context.x == -9223372036854775809 };"#,
+        .InvalidInteger,
+    )
+    // Bare unknown identifier in expression
+    corpus_assert_parse_fails(
+        r#"permit (principal, action, resource) when { unknown_var == 1 };"#,
+    )
+    // Incomplete `if-then` missing `else`
+    corpus_assert_parse_fails(
+        r#"permit (principal, action, resource) when { if context.ok then true };"#,
+    )
+}

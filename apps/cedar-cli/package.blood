@@ -1,0 +1,11 @@
+/// `cedar.cli`: command-line tool for checking, formatting, inspecting, and evaluating Cedar policies.
+Package {
+    name: "cedar.cli"
+    version: "0.1.0"
+    src: "."
+    entry: "cedar.cli.main"
+    deps: [
+        Dep { name: "cedar", caps: [] }
+    ]
+    caps: [.Fs, .Env, .Stdio]
+}

@@ -1,0 +1,728 @@
+namespace cedar
+
+/// Category of Cedar runtime evaluation error.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum EvalErrorKind {
+    TypeError
+    IntegerOverflow
+    AttrNotFound
+    EntityNotFound
+    UnboundSlot
+    UnknownExtension
+    ExtensionError
+    ArityMismatch
+}
+
+/// Structured Cedar expression or policy evaluation error.
+@derive(Eq, Show)
+pub struct EvalError {
+    pub kind: EvalErrorKind
+    pub message: str
+}
+
+pub fn EvalError.new(kind: EvalErrorKind, message: str) -> EvalError {
+    EvalError { kind, message: message.clone() }
+}
+
+/// Final authorization decision.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Decision {
+    Allow
+    Deny
+}
+
+/// Outcome of evaluating a single policy against a request.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PolicyOutcome {
+    Satisfied
+    NotApplicable
+    Errored
+}
+
+/// Explainable trace entry for one policy in a `PolicySet`.
+@derive(Eq, Show)
+pub struct PolicyTrace {
+    pub index: u64
+    pub id: Option<str>
+    pub effect: Effect
+    pub scope_matched: bool
+    pub outcome: PolicyOutcome
+    pub error: Option<EvalError>
+}
+
+/// Result of authorizing a request against a `PolicySet`.
+@derive(Eq, Show)
+pub struct AuthResponse {
+    pub decision: Decision
+    pub determining_policies: Vec<u64>
+    pub errors: Vec<EvalError>
+    pub traces: Vec<PolicyTrace>
+}
+
+priv fn ev_checked_add(a: i64, b: i64) -> i64 fails { EvalError } {
+    if b > 0 && a > std.i64.MAX - b {
+        fail EvalError.new(.IntegerOverflow, "integer overflow in addition")
+    }
+    if b < 0 && a < std.i64.MIN - b {
+        fail EvalError.new(.IntegerOverflow, "integer overflow in addition")
+    }
+    a + b
+}
+
+priv fn ev_checked_sub(a: i64, b: i64) -> i64 fails { EvalError } {
+    if b < 0 && a > std.i64.MAX + b {
+        fail EvalError.new(.IntegerOverflow, "integer overflow in subtraction")
+    }
+    if b > 0 && a < std.i64.MIN + b {
+        fail EvalError.new(.IntegerOverflow, "integer overflow in subtraction")
+    }
+    a - b
+}
+
+priv fn ev_checked_neg(a: i64) -> i64 fails { EvalError } {
+    if a == std.i64.MIN {
+        fail EvalError.new(.IntegerOverflow, "integer overflow in negation of i64.MIN")
+    }
+    -a
+}
+
+priv fn ev_checked_mul(a: i64, b: i64) -> i64 fails { EvalError } {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if (a == -1 && b == std.i64.MIN) || (b == -1 && a == std.i64.MIN) {
+        fail EvalError.new(.IntegerOverflow, "integer overflow in multiplication")
+    }
+    if a > 0 {
+        if b > 0 {
+            if a > std.i64.MAX / b {
+                fail EvalError.new(.IntegerOverflow, "integer overflow in multiplication")
+            }
+        } else {
+            if b < std.i64.MIN / a {
+                fail EvalError.new(.IntegerOverflow, "integer overflow in multiplication")
+            }
+        }
+    } else {
+        if b > 0 {
+            if a < std.i64.MIN / b {
+                fail EvalError.new(.IntegerOverflow, "integer overflow in multiplication")
+            }
+        } else {
+            if a < std.i64.MAX / b {
+                fail EvalError.new(.IntegerOverflow, "integer overflow in multiplication")
+            }
+        }
+    }
+    a * b
+}
+
+priv fn ev_set_contains(items: Vec<Value>, needle: Value) -> bool {
+    for item in items {
+        if value_eq(item, needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ev_eval_in_rhs(l_uid: EntityUid, rv: Value, store: EntityStore) -> bool fails { EvalError } {
+    match rv {
+        .Entity(r_uid) => store.is_in(l_uid, r_uid)
+        .Set(elems) => {
+            let found = false
+            for elem in elems {
+                match elem {
+                    .Entity(r_uid) => {
+                        if !found && store.is_in(l_uid, r_uid) {
+                            found = true
+                        }
+                    }
+                    _ => fail EvalError.new(.TypeError, "right-hand side set of `in` must contain only entities")
+                }
+            }
+            found
+        }
+        _ => fail EvalError.new(.TypeError, "right-hand side of `in` must be an entity or set of entities")
+    }
+}
+
+priv fn ev_eval_binary(op: BinaryOp, lhs: Expr, rhs: Expr, store: EntityStore, req: Request) -> Value fails { EvalError } {
+    match op {
+        .And => {
+            let lv = eval_expr(lhs, store, req)?
+            let .Bool(lb) = lv else {
+                fail EvalError.new(.TypeError, "left operand of `&&` must be Bool")
+            }
+            if !lb {
+                return .Bool(false)
+            }
+            let rv = eval_expr(rhs, store, req)?
+            let .Bool(rb) = rv else {
+                fail EvalError.new(.TypeError, "right operand of `&&` must be Bool")
+            }
+            .Bool(rb)
+        }
+        .Or => {
+            let lv = eval_expr(lhs, store, req)?
+            let .Bool(lb) = lv else {
+                fail EvalError.new(.TypeError, "left operand of `||` must be Bool")
+            }
+            if lb {
+                return .Bool(true)
+            }
+            let rv = eval_expr(rhs, store, req)?
+            let .Bool(rb) = rv else {
+                fail EvalError.new(.TypeError, "right operand of `||` must be Bool")
+            }
+            .Bool(rb)
+        }
+        .Eq => {
+            let lv = eval_expr(lhs, store, req)?
+            let rv = eval_expr(rhs, store, req)?
+            .Bool(value_eq(lv, rv))
+        }
+        .Neq => {
+            let lv = eval_expr(lhs, store, req)?
+            let rv = eval_expr(rhs, store, req)?
+            .Bool(!value_eq(lv, rv))
+        }
+        .Lt => {
+            let lv = eval_expr(lhs, store, req)?
+            let rv = eval_expr(rhs, store, req)?
+            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `<` must be Long") }
+            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `<` must be Long") }
+            .Bool(a < b)
+        }
+        .Lte => {
+            let lv = eval_expr(lhs, store, req)?
+            let rv = eval_expr(rhs, store, req)?
+            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `<=` must be Long") }
+            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `<=` must be Long") }
+            .Bool(a <= b)
+        }
+        .Gt => {
+            let lv = eval_expr(lhs, store, req)?
+            let rv = eval_expr(rhs, store, req)?
+            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `>` must be Long") }
+            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `>` must be Long") }
+            .Bool(a > b)
+        }
+        .Gte => {
+            let lv = eval_expr(lhs, store, req)?
+            let rv = eval_expr(rhs, store, req)?
+            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `>=` must be Long") }
+            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `>=` must be Long") }
+            .Bool(a >= b)
+        }
+        .Add => {
+            let lv = eval_expr(lhs, store, req)?
+            let rv = eval_expr(rhs, store, req)?
+            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `+` must be Long") }
+            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `+` must be Long") }
+            .Long(ev_checked_add(a, b)?)
+        }
+        .Sub => {
+            let lv = eval_expr(lhs, store, req)?
+            let rv = eval_expr(rhs, store, req)?
+            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `-` must be Long") }
+            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `-` must be Long") }
+            .Long(ev_checked_sub(a, b)?)
+        }
+        .Mul => {
+            let lv = eval_expr(lhs, store, req)?
+            let rv = eval_expr(rhs, store, req)?
+            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `*` must be Long") }
+            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `*` must be Long") }
+            .Long(ev_checked_mul(a, b)?)
+        }
+        .In => {
+            let lv = eval_expr(lhs, store, req)?
+            let rv = eval_expr(rhs, store, req)?
+            let .Entity(l_uid) = lv else {
+                fail EvalError.new(.TypeError, "left operand of `in` must be Entity")
+            }
+            .Bool(ev_eval_in_rhs(l_uid, rv, store)?)
+        }
+    }
+}
+
+priv fn ev_eval_has(target: Expr, attrs: Vec<str>, store: EntityStore, req: Request) -> Value fails { EvalError } {
+    let cur = eval_expr(target, store, req)?
+    for i in 0..attrs.len() {
+        let attr = attrs[i]
+        let next_opt: Option<Value> = match cur {
+            .Record(entries) => value_record_get(entries, attr)
+            .Entity(uid) => {
+                let .Some(ent) = store.get_view(uid) else {
+                    return .Bool(false)
+                }
+                value_record_get(ent.attrs, attr)
+            }
+            _ => {
+                if i == 0 {
+                    fail EvalError.new(.TypeError, "target of `has` must be Entity or Record")
+                }
+                return .Bool(false)
+            }
+        }
+        let .Some(next_val) = next_opt else {
+            return .Bool(false)
+        }
+        if i + 1 == attrs.len() {
+            return .Bool(true)
+        }
+        cur = move next_val
+    }
+    .Bool(true)
+}
+
+priv fn ev_eval_method(receiver: Expr, method: str, args: Vec<Expr>, store: EntityStore, req: Request) -> Value fails { EvalError } {
+    if method == "contains" {
+        if args.len() != 1 {
+            fail EvalError.new(.ArityMismatch, "`contains` expects 1 argument")
+        }
+        let recv = eval_expr(receiver, store, req)?
+        let .Set(items) = recv else {
+            fail EvalError.new(.TypeError, "receiver of `contains` must be Set")
+        }
+        let needle = eval_expr(args[0], store, req)?
+        return .Bool(ev_set_contains(items, needle))
+    }
+    if method == "containsAll" {
+        if args.len() != 1 {
+            fail EvalError.new(.ArityMismatch, "`containsAll` expects 1 argument")
+        }
+        let recv = eval_expr(receiver, store, req)?
+        let .Set(items) = recv else {
+            fail EvalError.new(.TypeError, "receiver of `containsAll` must be Set")
+        }
+        let arg = eval_expr(args[0], store, req)?
+        let .Set(other) = arg else {
+            fail EvalError.new(.TypeError, "argument of `containsAll` must be Set")
+        }
+        for elem in other {
+            if !ev_set_contains(items, elem) {
+                return .Bool(false)
+            }
+        }
+        return .Bool(true)
+    }
+    if method == "containsAny" {
+        if args.len() != 1 {
+            fail EvalError.new(.ArityMismatch, "`containsAny` expects 1 argument")
+        }
+        let recv = eval_expr(receiver, store, req)?
+        let .Set(items) = recv else {
+            fail EvalError.new(.TypeError, "receiver of `containsAny` must be Set")
+        }
+        let arg = eval_expr(args[0], store, req)?
+        let .Set(other) = arg else {
+            fail EvalError.new(.TypeError, "argument of `containsAny` must be Set")
+        }
+        for elem in other {
+            if ev_set_contains(items, elem) {
+                return .Bool(true)
+            }
+        }
+        return .Bool(false)
+    }
+    if method == "isEmpty" {
+        if args.len() != 0 {
+            fail EvalError.new(.ArityMismatch, "`isEmpty` expects 0 arguments")
+        }
+        let recv = eval_expr(receiver, store, req)?
+        let .Set(items) = recv else {
+            fail EvalError.new(.TypeError, "receiver of `isEmpty` must be Set")
+        }
+        return .Bool(items.is_empty())
+    }
+    // IP extension methods
+    if method == "isIpv4" || method == "isIpv6" || method == "isLoopback" || method == "isMulticast" {
+        if args.len() != 0 {
+            fail EvalError.new(.ArityMismatch, "`$method` expects 0 arguments")
+        }
+        let recv = eval_expr(receiver, store, req)?
+        let .Ip(ip) = recv else {
+            fail EvalError.new(.TypeError, "receiver of `$method` must be ipaddr")
+        }
+        if method == "isIpv4" { return .Bool(ip.is_ipv4()) }
+        if method == "isIpv6" { return .Bool(ip.is_ipv6()) }
+        if method == "isLoopback" { return .Bool(ip.is_loopback()) }
+        return .Bool(ip.is_multicast())
+    }
+    if method == "isInRange" {
+        if args.len() != 1 {
+            fail EvalError.new(.ArityMismatch, "`isInRange` expects 1 argument")
+        }
+        let recv = eval_expr(receiver, store, req)?
+        let .Ip(ip) = recv else {
+            fail EvalError.new(.TypeError, "receiver of `isInRange` must be ipaddr")
+        }
+        let arg = eval_expr(args[0], store, req)?
+        let .Ip(range) = arg else {
+            fail EvalError.new(.TypeError, "argument of `isInRange` must be ipaddr")
+        }
+        return .Bool(ip.is_in_range(range))
+    }
+    // Decimal extension methods
+    if method == "lessThan" || method == "lessThanOrEqual" || method == "greaterThan" || method == "greaterThanOrEqual" {
+        if args.len() != 1 {
+            fail EvalError.new(.ArityMismatch, "`$method` expects 1 argument")
+        }
+        let recv = eval_expr(receiver, store, req)?
+        let .Dec(a) = recv else {
+            fail EvalError.new(.TypeError, "receiver of `$method` must be decimal")
+        }
+        let arg = eval_expr(args[0], store, req)?
+        let .Dec(b) = arg else {
+            fail EvalError.new(.TypeError, "argument of `$method` must be decimal")
+        }
+        if method == "lessThan" { return .Bool(a.less_than(b)) }
+        if method == "lessThanOrEqual" { return .Bool(a.less_than_or_equal(b)) }
+        if method == "greaterThan" { return .Bool(a.greater_than(b)) }
+        return .Bool(a.greater_than_or_equal(b))
+    }
+    fail EvalError.new(.UnknownExtension, "unknown method `$method`")
+}
+
+/// Evaluate a Cedar expression against an `EntityStore` and `Request`.
+pub fn eval_expr(expr: Expr, store: EntityStore, req: Request) -> Value fails { EvalError } {
+    match expr {
+        .BoolLit(b) => .Bool(b)
+        .IntLit(n) => .Long(n)
+        .StrLit(s) => .Str(s.clone())
+        .Var(v) => match v {
+            .Principal => .Entity(req.principal.clone())
+            .Action => .Entity(req.action.clone())
+            .Resource => .Entity(req.resource.clone())
+            .Context => .Record(req.context.clone())
+        }
+        .Slot(_) => fail EvalError.new(.UnboundSlot, "cannot evaluate unbound template slot")
+        .EntityUid(uid) => .Entity(uid.clone())
+        .If { cond, then_expr, else_expr } => {
+            let cv = eval_expr(cond.view(), store, req)?
+            let .Bool(cb) = cv else {
+                fail EvalError.new(.TypeError, "`if` condition must be Bool")
+            }
+            if cb {
+                eval_expr(then_expr.view(), store, req)?
+            } else {
+                eval_expr(else_expr.view(), store, req)?
+            }
+        }
+        .Binary { op, lhs, rhs } => ev_eval_binary(op, lhs.view(), rhs.view(), store, req)?
+        .Unary { op, expr: inner } => {
+            let v = eval_expr(inner.view(), store, req)?
+            match op {
+                .Not => {
+                    let .Bool(b) = v else { fail EvalError.new(.TypeError, "operand of `!` must be Bool") }
+                    .Bool(!b)
+                }
+                .Neg => {
+                    let .Long(n) = v else { fail EvalError.new(.TypeError, "operand of unary `-` must be Long") }
+                    .Long(ev_checked_neg(n)?)
+                }
+            }
+        }
+        .Has { target, attrs } => ev_eval_has(target.view(), attrs, store, req)?
+        .Like { target, pattern } => {
+            let tv = eval_expr(target.view(), store, req)?
+            let .Str(s) = tv else {
+                fail EvalError.new(.TypeError, "left operand of `like` must be String")
+            }
+            .Bool(match_like(s, pattern))
+        }
+        .Is { target, entity_type, in_entity } => {
+            let tv = eval_expr(target.view(), store, req)?
+            let .Entity(uid) = tv else {
+                fail EvalError.new(.TypeError, "left operand of `is` must be Entity")
+            }
+            if uid.entity_type != entity_type {
+                return .Bool(false)
+            }
+            if in_entity is .Some(rhs_box) {
+                let rv = eval_expr(rhs_box.view(), store, req)?
+                .Bool(ev_eval_in_rhs(uid, rv, store)?)
+            } else {
+                .Bool(true)
+            }
+        }
+        .GetAttr { target, attr } => {
+            let tv = eval_expr(target.view(), store, req)?
+            match tv {
+                .Record(entries) => {
+                    let .Some(val) = value_record_get(entries, attr) else {
+                        fail EvalError.new(.AttrNotFound, "record does not have attribute `$attr`")
+                    }
+                    val
+                }
+                .Entity(uid) => {
+                    let .Some(ent) = store.get_view(uid) else {
+                        fail EvalError.new(.EntityNotFound, "entity `${uid.entity_type.basename}::\"${uid.id}\"` not found")
+                    }
+                    let .Some(val) = value_record_get(ent.attrs, attr) else {
+                        fail EvalError.new(.AttrNotFound, "entity does not have attribute `$attr`")
+                    }
+                    val
+                }
+                _ => fail EvalError.new(.TypeError, "attribute access requires Entity or Record")
+            }
+        }
+        .Set(items) => {
+            let vals: Vec<Value> = []
+            for item in items {
+                vals.push(eval_expr(item, store, req)?)
+            }
+            value_set_from(vals)
+        }
+        .Record(entries) => {
+            let out: Vec<ValueEntry> = []
+            for entry in entries {
+                let val = eval_expr(entry.value, store, req)?
+                let replaced = for existing in mut out {
+                    if existing.key == entry.key {
+                        existing.value = val.clone()
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !replaced {
+                    out.push(ValueEntry { key: entry.key.clone(), value: move val })
+                }
+            }
+            .Record(move out)
+        }
+        .MethodCall { receiver, method, args } => ev_eval_method(receiver.view(), method, args, store, req)?
+        .Call { func, args } => {
+            if func.namespaces.is_empty() && func.basename == "ip" {
+                if args.len() != 1 {
+                    fail EvalError.new(.ArityMismatch, "`ip` expects 1 argument")
+                }
+                let arg = eval_expr(args[0], store, req)?
+                let .Str(s) = arg else {
+                    fail EvalError.new(.TypeError, "argument to `ip` must be String")
+                }
+                let ip = IpAddr.parse(s) catch {
+                    ExtError { message } => fail EvalError.new(.ExtensionError, message)
+                }
+                return .Ip(ip)
+            }
+            if func.namespaces.is_empty() && func.basename == "decimal" {
+                if args.len() != 1 {
+                    fail EvalError.new(.ArityMismatch, "`decimal` expects 1 argument")
+                }
+                let arg = eval_expr(args[0], store, req)?
+                let .Str(s) = arg else {
+                    fail EvalError.new(.TypeError, "argument to `decimal` must be String")
+                }
+                let dec = Decimal.parse(s) catch {
+                    ExtError { message } => fail EvalError.new(.ExtensionError, message)
+                }
+                return .Dec(dec)
+            }
+            fail EvalError.new(.UnknownExtension, "unknown extension function `${func.basename}`")
+        }
+    }
+}
+
+priv fn ev_policy_id(policy: Policy) -> Option<str> {
+    for ann in policy.annotations {
+        if ann.key == "id" {
+            if ann.value is .Some(v) {
+                return .Some(v.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn ev_resolve_entity_or_slot(target: EntityOrSlot) -> EntityUid fails { EvalError } {
+    match target {
+        .Entity(uid) => uid.clone()
+        .Slot(_) => fail EvalError.new(.UnboundSlot, "cannot evaluate policy with unbound template slot")
+    }
+}
+
+priv fn ev_match_principal(c: PrincipalConstraint, principal: EntityUid, store: EntityStore) -> bool fails { EvalError } {
+    match c {
+        .Any => true
+        .Eq(target) => {
+            let uid = ev_resolve_entity_or_slot(target)?
+            principal == uid
+        }
+        .In(target) => {
+            let uid = ev_resolve_entity_or_slot(target)?
+            store.is_in(principal, uid)
+        }
+        .Is(ty) => principal.entity_type == ty
+        .IsIn { entity_type, target } => {
+            let uid = ev_resolve_entity_or_slot(target)?
+            principal.entity_type == entity_type && store.is_in(principal, uid)
+        }
+    }
+}
+
+priv fn ev_match_action(c: ActionConstraint, action: EntityUid, store: EntityStore) -> bool {
+    match c {
+        .Any => true
+        .Eq(uid) => action == uid
+        .In(uid) => store.is_in(action, uid)
+        .InSet(uids) => {
+            for uid in uids {
+                if store.is_in(action, uid) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn ev_match_resource(c: ResourceConstraint, resource: EntityUid, store: EntityStore) -> bool fails { EvalError } {
+    match c {
+        .Any => true
+        .Eq(target) => {
+            let uid = ev_resolve_entity_or_slot(target)?
+            resource == uid
+        }
+        .In(target) => {
+            let uid = ev_resolve_entity_or_slot(target)?
+            store.is_in(resource, uid)
+        }
+        .Is(ty) => resource.entity_type == ty
+        .IsIn { entity_type, target } => {
+            let uid = ev_resolve_entity_or_slot(target)?
+            resource.entity_type == entity_type && store.is_in(resource, uid)
+        }
+    }
+}
+
+priv fn ev_match_scope(policy: Policy, store: EntityStore, req: Request) -> bool fails { EvalError } {
+    let p_ok = ev_match_principal(policy.principal, req.principal, store)?
+    let a_ok = ev_match_action(policy.action, req.action, store)
+    let r_ok = ev_match_resource(policy.resource, req.resource, store)?
+    p_ok && a_ok && r_ok
+}
+
+priv fn ev_eval_conditions(conditions: Vec<Condition>, store: EntityStore, req: Request) -> bool fails { EvalError } {
+    for cond in conditions {
+        let val = eval_expr(cond.body, store, req)?
+        let .Bool(b) = val else {
+            fail EvalError.new(.TypeError, "policy condition must evaluate to Bool")
+        }
+        match cond.kind {
+            .When => {
+                if !b { return false }
+            }
+            .Unless => {
+                if b { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Authorize a `Request` against a `PolicySet` and `EntityStore`, returning the
+/// Cedar decision, determining policy indices, all evaluation errors, and a full
+/// explainable trace for every policy.
+pub fn authorize(policies: PolicySet, store: EntityStore, req: Request) -> AuthResponse {
+    let satisfied_permits: Vec<u64> = []
+    let satisfied_forbids: Vec<u64> = []
+    let errors: Vec<EvalError> = []
+    let traces: Vec<PolicyTrace> = []
+
+    for i in 0..policies.policies.len() {
+        let policy = policies.policies[i]
+        let pid = ev_policy_id(policy)
+
+        let scope_res = try ev_match_scope(policy, store, req)
+        match scope_res {
+            .Err(err) => {
+                errors.push(err.clone())
+                traces.push(PolicyTrace {
+                    index: i,
+                    id: move pid,
+                    effect: policy.effect,
+                    scope_matched: false,
+                    outcome: .Errored,
+                    error: .Some(err.clone()),
+                })
+            }
+            .Ok(false) => {
+                traces.push(PolicyTrace {
+                    index: i,
+                    id: move pid,
+                    effect: policy.effect,
+                    scope_matched: false,
+                    outcome: .NotApplicable,
+                    error: .None,
+                })
+            }
+            .Ok(true) => {
+                let cond_res = try ev_eval_conditions(policy.conditions, store, req)
+                match cond_res {
+                    .Err(err) => {
+                        errors.push(err.clone())
+                        traces.push(PolicyTrace {
+                            index: i,
+                            id: move pid,
+                            effect: policy.effect,
+                            scope_matched: true,
+                            outcome: .Errored,
+                            error: .Some(err.clone()),
+                        })
+                    }
+                    .Ok(false) => {
+                        traces.push(PolicyTrace {
+                            index: i,
+                            id: move pid,
+                            effect: policy.effect,
+                            scope_matched: true,
+                            outcome: .NotApplicable,
+                            error: .None,
+                        })
+                    }
+                    .Ok(true) => {
+                        match policy.effect {
+                            .Permit => satisfied_permits.push(i)
+                            .Forbid => satisfied_forbids.push(i)
+                        }
+                        traces.push(PolicyTrace {
+                            index: i,
+                            id: move pid,
+                            effect: policy.effect,
+                            scope_matched: true,
+                            outcome: .Satisfied,
+                            error: .None,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    if !satisfied_forbids.is_empty() {
+        AuthResponse {
+            decision: .Deny,
+            determining_policies: move satisfied_forbids,
+            errors: move errors,
+            traces: move traces,
+        }
+    } else if !satisfied_permits.is_empty() {
+        AuthResponse {
+            decision: .Allow,
+            determining_policies: move satisfied_permits,
+            errors: move errors,
+            traces: move traces,
+        }
+    } else {
+        AuthResponse {
+            decision: .Deny,
+            determining_policies: [],
+            errors: move errors,
+            traces: move traces,
+        }
+    }
+}

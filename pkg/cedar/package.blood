@@ -1,0 +1,9 @@
+/// `cedar`: pure-Blood Cedar policy language parser, AST, formatter, evaluator,
+/// schema validator, and formal analyzer.
+/// Zero capabilities (`caps: []`), zero FFI, zero `unsafe`.
+Package {
+    name: "cedar"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

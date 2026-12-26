@@ -1,0 +1,186 @@
+namespace cedar
+
+/// A key-value attribute entry inside a Cedar record value or entity attribute map.
+@derive(Eq, Show)
+pub struct ValueEntry {
+    pub key: str
+    pub value: Value
+}
+
+/// Runtime Cedar value produced by evaluating an expression.
+@derive(Eq, Show)
+pub enum Value {
+    Bool(bool)
+    Long(i64)
+    Str(str)
+    Entity(EntityUid)
+    Ip(IpAddr)
+    Dec(Decimal)
+    Set(Vec<Value>)
+    Record(Vec<ValueEntry>)
+}
+
+priv fn val_vec_contains(items: Vec<Value>, needle: Value) -> bool {
+    for item in items {
+        if value_eq(item, needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// Look up a key in a Cedar record entry list.
+pub fn value_record_get(entries: Vec<ValueEntry>, key: str) -> Option<Value> {
+    for entry in entries {
+        if entry.key == key {
+            return .Some(entry.value.clone())
+        }
+    }
+    .None
+}
+
+/// Construct a deduplicated Cedar `Value.Set` using `value_eq`.
+pub fn value_set_from(items: Vec<Value>) -> Value {
+    let out: Vec<Value> = []
+    for item in items {
+        if !val_vec_contains(out, item) {
+            out.push(item.clone())
+        }
+    }
+    .Set(move out)
+}
+
+/// Cedar semantic value equality:
+/// - Sets are compared order-independently and ignoring duplicates.
+/// - Records are compared key-order-independently.
+/// - Values of different types are unequal (never a type error).
+pub fn value_eq(a: Value, b: Value) -> bool {
+    match a {
+        .Bool(x) => if b is .Bool(y) { x == y } else { false }
+        .Long(x) => if b is .Long(y) { x == y } else { false }
+        .Str(x) => if b is .Str(y) { x == y } else { false }
+        .Entity(x) => if b is .Entity(y) { x == y } else { false }
+        .Ip(x) => if b is .Ip(y) { x == y } else { false }
+        .Dec(x) => if b is .Dec(y) { x == y } else { false }
+        .Set(xs) => {
+            let .Set(ys) = b else { return false }
+            for x in xs {
+                if !val_vec_contains(ys, x) {
+                    return false
+                }
+            }
+            for y in ys {
+                if !val_vec_contains(xs, y) {
+                    return false
+                }
+            }
+            true
+        }
+        .Record(xs) => {
+            let .Record(ys) = b else { return false }
+            for ex in xs {
+                let .Some(yv) = value_record_get(ys, ex.key) else { return false }
+                if !value_eq(ex.value, yv) {
+                    return false
+                }
+            }
+            for ey in ys {
+                let .Some(xv) = value_record_get(xs, ey.key) else { return false }
+                if !value_eq(xv, ey.value) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn val_bytes_eq_at(text: str, offset: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    if offset + nlen > text.len() {
+        return false
+    }
+    for i in 0..nlen {
+        if text.byte(offset + i) != needle.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn val_find_segment(text: str, start: u64, end: u64, needle: str) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0 {
+        return .Some(start)
+    }
+    if end < start || end - start < nlen {
+        return .None
+    }
+    let last = end - nlen
+    let first_byte = needle.byte(0)
+    let pos = start
+    while pos <= last {
+        if text.byte(pos) == first_byte && val_bytes_eq_at(text, pos, needle) {
+            return .Some(pos)
+        }
+        pos += 1
+    }
+    .None
+}
+
+/// Exact Cedar `like` wildcard matcher over `PatternElem`.
+/// Splits on `*` wildcards and performs deterministic leftmost non-overlapping
+/// segment matching in polynomial time (immune to exponential backtracking).
+pub fn match_like(text: str, pattern: Vec<PatternElem>) -> bool {
+    let segments: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let has_wildcard = false
+    for elem in pattern {
+        match elem {
+            .Wildcard => {
+                let s = cur.to_str() ?? ""
+                segments.push(move s)
+                cur.clear()
+                has_wildcard = true
+            }
+            .Literal(lit) => {
+                cur.push_str(lit)
+            }
+        }
+    }
+    let tail = cur.to_str() ?? ""
+    segments.push(move tail)
+
+    if !has_wildcard {
+        return text == segments[0]
+    }
+
+    let seg_count = segments.len()
+    let prefix = segments[0]
+    let suffix = segments[seg_count - 1]
+
+    if text.len() < prefix.len() || !val_bytes_eq_at(text, 0, prefix) {
+        return false
+    }
+    let pos = prefix.len()
+
+    if text.len() - pos < suffix.len() {
+        return false
+    }
+    let end = text.len() - suffix.len()
+    if !val_bytes_eq_at(text, end, suffix) {
+        return false
+    }
+
+    for idx in 1..(seg_count - 1) {
+        let seg = segments[idx]
+        if seg.is_empty() {
+            continue
+        }
+        let .Some(found) = val_find_segment(text, pos, end, seg) else {
+            return false
+        }
+        pos = found + seg.len()
+    }
+    true
+}

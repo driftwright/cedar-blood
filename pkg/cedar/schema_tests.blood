@@ -1,0 +1,507 @@
+namespace cedar
+
+priv fn scht_has_code(findings: Vec<LintFinding>, code: LintCode) -> bool {
+    for i in 0..findings.len() {
+        if findings[i].code == code {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scht_count_code(findings: Vec<LintFinding>, code: LintCode) -> u64 {
+    let n: u64 = 0
+    for i in 0..findings.len() {
+        if findings[i].code == code {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn scht_uid(ns: Vec<str>, ty: str, id: str) -> EntityUid {
+    EntityUid {
+        entity_type: Path { namespaces: ns.clone(), basename: ty.clone() },
+        id: id.clone(),
+    }
+}
+
+priv fn scht_path(ns: Vec<str>, name: str) -> Path {
+    Path { namespaces: ns.clone(), basename: name.clone() }
+}
+
+// ============================================================================
+// Schema parser tests
+// ============================================================================
+
+test "parse_schema parses empty and comment-only schemas" {
+    let s1 = parse_schema("")?
+    assert s1.namespaces.is_empty()
+
+    let s2 = parse_schema("// leading comment\n  // another comment\n")?
+    assert s2.namespaces.is_empty()
+}
+
+test "parse_schema parses top-level entity, action, common type, Set, optional attrs, and tags" {
+    let src = """
+        // Common address type
+        type Addr = {
+            street: String,
+            zip?: String,
+        };
+
+        entity Group;
+        entity User, Admin in [Group] = {
+            name: String,
+            age?: Long,
+            active: Bool,
+            roles: Set<String>,
+            home: Addr,
+            manager?: User,
+            ip?: ipaddr,
+            score?: decimal,
+        } tags String;
+
+        entity Photo;
+
+        action "read";
+        action "view", edit in [Action::"read"] appliesTo {
+            principal: [User, Admin],
+            resource: [Photo],
+            context: {
+                ip?: ipaddr,
+                authenticated: Bool,
+            },
+        };
+    """
+
+    let schema = parse_schema(src)?
+    assert schema.namespaces.len() == 1
+    let root = schema.namespaces[0]
+    assert root.name.is_empty()
+    assert root.common_types.len() == 1
+    assert root.common_types[0].name == "Addr"
+    assert root.entity_types.len() == 4
+    assert root.actions.len() == 3
+
+    // Lookup helpers
+    assert Schema.has_entity_type(schema, Path.single("Group"))
+    assert Schema.has_entity_type(schema, Path.single("User"))
+    assert Schema.has_entity_type(schema, Path.single("Admin"))
+    assert Schema.has_entity_type(schema, Path.single("Photo"))
+    assert !Schema.has_entity_type(schema, Path.single("Ghost"))
+
+    assert Schema.has_action(schema, scht_uid([], "Action", "read"))
+    assert Schema.has_action(schema, scht_uid([], "Action", "view"))
+    assert Schema.has_action(schema, scht_uid([], "Action", "edit"))
+    assert !Schema.has_action(schema, scht_uid([], "Action", "delete"))
+    assert !Schema.has_action(schema, scht_uid([], "User", "view"))
+
+    // Verify User entity details
+    let user = root.entity_types[1]
+    assert user.name == "User"
+    assert user.member_of.len() == 1
+    assert user.member_of[0] == Path.single("Group")
+    assert user.attrs.len() == 8
+    assert user.attrs[0] == AttrDecl { name: "name", optional: false, ty: .String }
+    assert user.attrs[1] == AttrDecl { name: "age", optional: true, ty: .Long }
+    assert user.attrs[2] == AttrDecl { name: "active", optional: false, ty: .Bool }
+    assert user.attrs[3] == AttrDecl { name: "roles", optional: false, ty: .Set(Box.new(SchemaType.String)) }
+    assert user.attrs[4] == AttrDecl { name: "home", optional: false, ty: .TypeRef(Path.single("Addr")) }
+    assert user.attrs[5] == AttrDecl { name: "manager", optional: true, ty: .EntityRef(Path.single("User")) }
+    assert user.attrs[6] == AttrDecl { name: "ip", optional: true, ty: .Extension("ipaddr") }
+    assert user.attrs[7] == AttrDecl { name: "score", optional: true, ty: .Extension("decimal") }
+    assert user.tags == .Some(SchemaType.String)
+
+    // Verify Admin shares User's shape
+    let admin = root.entity_types[2]
+    assert admin.name == "Admin"
+    assert admin.member_of == user.member_of
+    assert admin.attrs == user.attrs
+    assert admin.tags == user.tags
+
+    // Verify Action details
+    let view = root.actions[1]
+    assert view.name == "view"
+    assert view.member_of.len() == 1
+    assert view.member_of[0] == scht_uid([], "Action", "read")
+    let .Some(at) = view.applies_to else {
+        assert false
+        return
+    }
+    assert at.principal_types.len() == 2
+    assert at.principal_types[0] == Path.single("User")
+    assert at.principal_types[1] == Path.single("Admin")
+    assert at.resource_types.len() == 1
+    assert at.resource_types[0] == Path.single("Photo")
+    assert at.context_attrs.len() == 2
+    assert at.context_attrs[0] == AttrDecl { name: "ip", optional: true, ty: .Extension("ipaddr") }
+    assert at.context_attrs[1] == AttrDecl { name: "authenticated", optional: false, ty: .Bool }
+}
+
+test "parse_schema parses multi-namespace PhotoFlash schema with forward type refs and aliases" {
+    let src = """
+        namespace PhotoFlash {
+            entity UserGroup;
+            entity Account;
+            entity User in [UserGroup] = UserAttrs;
+            entity Album in [Album, Account];
+            entity Photo in [Album, Account] = {
+                private: Bool,
+                account: Account,
+            } tags Set<String>;
+
+            type UserAttrs = {
+                name: String,
+                email?: String,
+            };
+
+            type RequestContext = {
+                authenticated: Bool,
+                sourceIp?: ipaddr,
+            };
+
+            action "viewPhoto" appliesTo {
+                principal: [User],
+                resource: [Photo],
+                context: RequestContext,
+            };
+
+            action "listPhotos" appliesTo {
+                principal: [User],
+                resource: [Album, Account],
+            };
+        }
+
+        namespace PhotoFlash::Admin {
+            entity Auditor;
+            action "audit" appliesTo {
+                principal: [Auditor],
+                resource: [PhotoFlash::Photo],
+            };
+        }
+    """
+
+    let schema = parse_schema(src)?
+    assert schema.namespaces.len() == 2
+    assert schema.namespaces[0].name == ["PhotoFlash"]
+    assert schema.namespaces[1].name == ["PhotoFlash", "Admin"]
+
+    assert Schema.has_entity_type(schema, scht_path(["PhotoFlash"], "User"))
+    assert Schema.has_entity_type(schema, scht_path(["PhotoFlash"], "Photo"))
+    assert Schema.has_entity_type(schema, scht_path(["PhotoFlash", "Admin"], "Auditor"))
+    assert !Schema.has_entity_type(schema, Path.single("User"))
+
+    assert Schema.has_action(schema, scht_uid(["PhotoFlash"], "Action", "viewPhoto"))
+    assert Schema.has_action(schema, scht_uid(["PhotoFlash", "Admin"], "Action", "audit"))
+    assert !Schema.has_action(schema, scht_uid([], "Action", "viewPhoto"))
+
+    // Forward type alias `entity User = UserAttrs;` expanded
+    let user = schema.namespaces[0].entity_types[2]
+    assert user.name == "User"
+    assert user.attrs.len() == 2
+    assert user.attrs[0].name == "name"
+    assert user.attrs[1].name == "email"
+    assert user.attrs[1].optional
+
+    // Context alias `context: RequestContext` expanded
+    let view = schema.namespaces[0].actions[0]
+    let .Some(at) = view.applies_to else {
+        assert false
+        return
+    }
+    assert at.context_attrs.len() == 2
+    assert at.context_attrs[0].name == "authenticated"
+    assert at.context_attrs[1].name == "sourceIp"
+}
+
+test "parse_schema rejects invalid syntax and block comments" {
+    let r1 = try parse_schema("/* block comment */ entity User;")
+    assert r1.is_err()
+
+    let r2 = try parse_schema("namespace A { namespace B { entity User; } }")
+    assert r2.is_err()
+
+    let r3 = try parse_schema("entity User = { name: String ")
+    assert r3.is_err()
+
+    let r4 = try parse_schema("action \"view\" appliesTo { unknown: [User] };")
+    assert r4.is_err()
+
+    let r5 = try parse_schema("entity User = { a: Bool, a: Long };")
+    assert r5.is_err()
+
+    let r6 = try parse_schema("bogus Foo;")
+    assert r6.is_err()
+}
+
+// ============================================================================
+// Schema-free linter tests (`lint_policies`)
+// ============================================================================
+
+test "lint_policies returns zero findings for clean policies" {
+    let src = """
+        @id("p1")
+        permit(
+            principal is User,
+            action == Action::"view",
+            resource is Photo
+        ) when {
+            resource.public == true
+        };
+
+        @id("p2")
+        forbid(
+            principal in Group::"banned",
+            action in [Action::"view", Action::"edit"],
+            resource
+        ) unless {
+            principal.override
+        };
+    """
+    let set = parse_policy_set(src)?
+    let findings = lint_policies(set)
+    assert findings.is_empty()
+}
+
+test "lint_policies detects EmptyActionSet, AlwaysFalseCondition, AlwaysTrueUnless, DuplicatePolicyId, UnboundTemplateSlot" {
+    let src = """
+        @id("dup")
+        permit(
+            principal == ?principal,
+            action in [],
+            resource == ?resource
+        ) when {
+            false
+        } unless {
+            true
+        };
+
+        @id("dup")
+        permit(principal, action, resource)
+        when { principal == ?principal };
+    """
+    let set = parse_policy_set(src)?
+    let findings = lint_policies(set)
+
+    assert scht_has_code(findings, .EmptyActionSet)
+    assert scht_has_code(findings, .AlwaysFalseCondition)
+    assert scht_has_code(findings, .AlwaysTrueUnless)
+    assert scht_has_code(findings, .DuplicatePolicyId)
+    assert scht_has_code(findings, .UnboundTemplateSlot)
+
+    assert scht_count_code(findings, .EmptyActionSet) == 1
+    assert scht_count_code(findings, .AlwaysFalseCondition) == 1
+    assert scht_count_code(findings, .AlwaysTrueUnless) == 1
+    assert scht_count_code(findings, .DuplicatePolicyId) == 1
+    // ?principal in scope, ?resource in scope, ?principal in policy 1 condition
+    assert scht_count_code(findings, .UnboundTemplateSlot) == 3
+
+    // Verify DuplicatePolicyId is Error on policy index 1
+    let found_dup = false
+    for i in 0..findings.len() {
+        if findings[i].code == .DuplicatePolicyId {
+            assert findings[i].severity == .Error
+            assert findings[i].policy_index == 1
+            found_dup = true
+        }
+    }
+    assert found_dup
+}
+
+// ============================================================================
+// Schema-aware validator tests (`validate_policies`)
+// ============================================================================
+
+priv fn scht_photoflash_schema() -> Schema fails { ParseError } {
+    parse_schema("""
+        namespace PhotoFlash {
+            entity Group;
+            entity User in [Group] = {
+                name: String,
+            };
+            entity Album;
+            entity Photo in [Album] = {
+                owner: User,
+            };
+
+            action "read";
+            action "view" in [Action::"read"] appliesTo {
+                principal: [User],
+                resource: [Photo],
+            };
+            action "delete" appliesTo {
+                principal: [User],
+                resource: [Photo],
+            };
+        }
+    """)?
+}
+
+test "validate_policies produces zero findings for valid schema-conforming policies" {
+    let schema = scht_photoflash_schema()?
+    let policies = parse_policy_set("""
+        @id("allow-group-read")
+        permit(
+            principal in PhotoFlash::Group::"friends",
+            action in PhotoFlash::Action::"read",
+            resource in PhotoFlash::Album::"vacation"
+        ) when {
+            principal is PhotoFlash::User && resource is PhotoFlash::Photo
+        };
+
+        @id("allow-direct-view")
+        permit(
+            principal == PhotoFlash::User::"alice",
+            action == PhotoFlash::Action::"view",
+            resource == PhotoFlash::Photo::"p1"
+        );
+    """)?
+
+    let findings = validate_policies(policies, schema)
+    assert findings.is_empty()
+}
+
+test "validate_policies detects UnknownEntityType in scope and in `is` condition" {
+    let schema = scht_photoflash_schema()?
+    let policies = parse_policy_set("""
+        permit(
+            principal == PhotoFlash::Ghost::"x",
+            action == PhotoFlash::Action::"view",
+            resource is PhotoFlash::MissingResource
+        ) when {
+            principal is PhotoFlash::Phantom
+        };
+    """)?
+
+    let findings = validate_policies(policies, schema)
+    assert scht_count_code(findings, .UnknownEntityType) == 3
+    assert !scht_has_code(findings, .UnknownAction)
+    assert !scht_has_code(findings, .IncompatiblePrincipal)
+    assert !scht_has_code(findings, .IncompatibleResource)
+}
+
+test "validate_policies detects UnknownAction in == and in [...]" {
+    let schema = scht_photoflash_schema()?
+    let policies = parse_policy_set("""
+        permit(
+            principal is PhotoFlash::User,
+            action == PhotoFlash::Action::"nonexistent",
+            resource is PhotoFlash::Photo
+        );
+
+        permit(
+            principal is PhotoFlash::User,
+            action in [PhotoFlash::Action::"view", PhotoFlash::Action::"bogus"],
+            resource is PhotoFlash::Photo
+        );
+    """)?
+
+    let findings = validate_policies(policies, schema)
+    assert scht_count_code(findings, .UnknownAction) == 2
+    assert !scht_has_code(findings, .UnknownEntityType)
+}
+
+test "validate_policies detects IncompatiblePrincipal and IncompatibleResource" {
+    let schema = scht_photoflash_schema()?
+    let policies = parse_policy_set("""
+        // Photo cannot be a principal, User cannot be a resource for `view`
+        permit(
+            principal == PhotoFlash::Photo::"p1",
+            action == PhotoFlash::Action::"view",
+            resource == PhotoFlash::User::"alice"
+        );
+
+        // `in PhotoFlash::Album::"a1"` cannot contain any `User`, and `in PhotoFlash::Group::"g1"` cannot contain any `Photo`
+        permit(
+            principal in PhotoFlash::Album::"a1",
+            action == PhotoFlash::Action::"delete",
+            resource in PhotoFlash::Group::"g1"
+        );
+    """)?
+
+    let findings = validate_policies(policies, schema)
+    assert scht_count_code(findings, .IncompatiblePrincipal) == 2
+    assert scht_count_code(findings, .IncompatibleResource) == 2
+    assert !scht_has_code(findings, .UnknownEntityType)
+    assert !scht_has_code(findings, .UnknownAction)
+}
+
+test "parse_schema supports nested records, quoted keys, annotations, and Cedar 4.x shorthands" {
+    let src = """
+        @doc("Top-level group")
+        entity Group;
+        entity Team in Group;
+        entity User in Team {
+            "first-name": String,
+            meta?: {
+                tags: Set<Set<String>>,
+                owner: User,
+            },
+        };
+        action "base";
+        action "leaf" in Action::"base" appliesTo {
+            principal: [User],
+            resource: [User],
+        };
+    """
+    let schema = parse_schema(src)?
+    assert schema.namespaces.len() == 1
+    let root = schema.namespaces[0]
+    assert root.entity_types.len() == 3
+    let user = root.entity_types[2]
+    assert user.member_of == [Path.single("Team")]
+    assert user.attrs.len() == 2
+    assert user.attrs[0] == AttrDecl { name: "first-name", optional: false, ty: .String }
+    assert user.attrs[1].name == "meta"
+    assert user.attrs[1].optional
+
+    // Transitive member_of: User -> Team -> Group
+    let valid_pol = parse_policy_set("""
+        permit(
+            principal in Group::"eng",
+            action in Action::"base",
+            resource is User in Team::"core"
+        );
+    """)?
+    assert validate_policies(valid_pol, schema).is_empty()
+}
+
+test "validate_policies handles cross-namespace appliesTo and IsIn checks" {
+    let schema = parse_schema("""
+        namespace Org {
+            entity Group;
+            entity User in [Group];
+            entity Doc;
+        }
+        namespace Audit {
+            entity Auditor;
+            action "inspect" appliesTo {
+                principal: [Auditor],
+                resource: [Org::Doc],
+            };
+        }
+    """)?
+
+    let ok_pol = parse_policy_set("""
+        permit(
+            principal is Audit::Auditor,
+            action == Audit::Action::"inspect",
+            resource == Org::Doc::"d1"
+        );
+    """)?
+    assert validate_policies(ok_pol, schema).is_empty()
+
+    let bad_pol = parse_policy_set("""
+        permit(
+            principal is Org::User in Org::Group::"g1",
+            action == Audit::Action::"inspect",
+            resource is Audit::Auditor
+        );
+    """)?
+    let findings = validate_policies(bad_pol, schema)
+    assert scht_count_code(findings, .IncompatiblePrincipal) == 1
+    assert scht_count_code(findings, .IncompatibleResource) == 1
+    assert !scht_has_code(findings, .UnknownEntityType)
+    assert !scht_has_code(findings, .UnknownAction)
+}

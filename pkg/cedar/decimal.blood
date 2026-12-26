@@ -1,0 +1,124 @@
+namespace cedar
+
+/// Cedar `decimal` extension value: signed fixed-point number scaled by `10_000`
+/// (4 decimal places), spanning `-922337203685477.5808` to `922337203685477.5807`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Decimal {
+    pub raw: i64
+}
+
+priv const DEC_SCALE: u64 = 10_000
+priv const DEC_MAX_POS: u64 = 9_223_372_036_854_775_807
+priv const DEC_MAX_NEG: u64 = 9_223_372_036_854_775_808
+priv const DEC_MAX_INT_DIV10: u64 = 92_233_720_368_547
+priv const DEC_MAX_INT_MOD10: u64 = 7
+
+priv fn dec_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Parse a Cedar decimal string matching `'-'? [0-9]+ '.' [0-9]{1,4}` within `i64` scaled bounds.
+pub fn Decimal.parse(s: str) -> Decimal fails { ExtError } {
+    let n = s.len()
+    if n < 3 {
+        fail ExtError.new("invalid decimal string")
+    }
+    let pos: u64 = 0
+    let neg = false
+    if s.byte(0) == '-' {
+        neg = true
+        pos = 1
+    }
+    let int_start = pos
+    let int_part: u64 = 0
+    while pos < n && dec_is_digit(s.byte(pos)) {
+        let d: u64 = (s.byte(pos) - '0').to_u64()
+        if int_part > DEC_MAX_INT_DIV10 || (int_part == DEC_MAX_INT_DIV10 && d > DEC_MAX_INT_MOD10) {
+            fail ExtError.new("decimal value out of range")
+        }
+        int_part = int_part * 10 + d
+        pos += 1
+    }
+    if pos == int_start {
+        fail ExtError.new("missing integer digits in decimal")
+    }
+    if pos >= n || s.byte(pos) != '.' {
+        fail ExtError.new("missing decimal point in decimal")
+    }
+    pos += 1
+    let frac_start = pos
+    let frac_part: u64 = 0
+    while pos < n && dec_is_digit(s.byte(pos)) {
+        let d: u64 = (s.byte(pos) - '0').to_u64()
+        if pos - frac_start >= 4 {
+            fail ExtError.new("too many fractional digits in decimal")
+        }
+        frac_part = frac_part * 10 + d
+        pos += 1
+    }
+    let frac_len = pos - frac_start
+    if frac_len == 0 {
+        fail ExtError.new("missing fractional digits in decimal")
+    }
+    if pos != n {
+        fail ExtError.new("unexpected trailing characters in decimal")
+    }
+    let pad = 4 - frac_len
+    for _ in 0..pad {
+        frac_part *= 10
+    }
+    let scaled: u64 = int_part * DEC_SCALE + frac_part
+    let limit: u64 = if neg { DEC_MAX_NEG } else { DEC_MAX_POS }
+    if scaled > limit {
+        fail ExtError.new("decimal value out of range")
+    }
+    let raw: i64 = if !neg {
+        scaled.to_i64()
+    } else if scaled == 0 {
+        0
+    } else if scaled == DEC_MAX_NEG {
+        std.i64.MIN
+    } else {
+        -(scaled.to_i64())
+    }
+    Decimal { raw }
+}
+
+/// Returns `true` if `a < b`.
+pub fn Decimal.less_than(a: Decimal, b: Decimal) -> bool {
+    a.raw < b.raw
+}
+
+/// Returns `true` if `a <= b`.
+pub fn Decimal.less_than_or_equal(a: Decimal, b: Decimal) -> bool {
+    a.raw <= b.raw
+}
+
+/// Returns `true` if `a > b`.
+pub fn Decimal.greater_than(a: Decimal, b: Decimal) -> bool {
+    a.raw > b.raw
+}
+
+/// Returns `true` if `a >= b`.
+pub fn Decimal.greater_than_or_equal(a: Decimal, b: Decimal) -> bool {
+    a.raw >= b.raw
+}
+
+/// Format a `Decimal` in canonical 4-decimal-place form (e.g. `1.2300`, `-0.0001`).
+pub fn Decimal.to_canonical(d: Decimal) -> str {
+    let out = std.bytes.Bytes.new()
+    if d.raw < 0 {
+        out.push_byte('-')
+    }
+    let mag: u64 = d.raw.unsigned_abs()
+    let int_part: u64 = mag / DEC_SCALE
+    let frac_part: u64 = mag % DEC_SCALE
+    out.push_u64(int_part)
+    out.push_byte('.')
+    let zero: u8 = '0'
+    out.push_byte(zero + ((frac_part / 1000) % 10).to_u8())
+    out.push_byte(zero + ((frac_part / 100) % 10).to_u8())
+    out.push_byte(zero + ((frac_part / 10) % 10).to_u8())
+    out.push_byte(zero + (frac_part % 10).to_u8())
+    out.to_str() ?? "0.0000"
+}

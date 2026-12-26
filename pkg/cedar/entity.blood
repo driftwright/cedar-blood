@@ -1,0 +1,84 @@
+namespace cedar
+
+/// A Cedar entity with its unique identifier, attributes, and direct parent entities.
+@derive(Eq, Show)
+pub struct Entity {
+    pub uid: EntityUid
+    pub attrs: Vec<ValueEntry>
+    pub parents: Vec<EntityUid>
+}
+
+/// In-memory store of Cedar entities and their parent hierarchy graph.
+@derive(Eq, Show)
+pub struct EntityStore {
+    pub entities: Vec<Entity>
+}
+
+/// Create an empty `EntityStore`.
+pub fn EntityStore.new() -> EntityStore {
+    EntityStore { entities: [] }
+}
+
+/// Insert an entity into the store, replacing any existing entity with the same `uid`.
+pub fn EntityStore.insert(mut store: EntityStore, move entity: Entity) {
+    for existing in mut store.entities {
+        if existing.uid == entity.uid {
+            existing = move entity
+            return
+        }
+    }
+    store.entities.push(move entity)
+}
+
+/// Borrow an entity by its `EntityUid`, if present in the store.
+pub fn EntityStore.get_view(store: EntityStore, uid: EntityUid) -> Option<view Entity> {
+    for i in 0..store.entities.len() {
+        if store.entities[i].uid == uid {
+            return store.entities.get_view(i)
+        }
+    }
+    .None
+}
+
+priv fn ent_uid_in_list(list: Vec<EntityUid>, uid: EntityUid) -> bool {
+    for item in list {
+        if item == uid {
+            return true
+        }
+    }
+    false
+}
+
+/// Return whether `child in ancestor` holds in the entity hierarchy.
+/// Reflexive (`child == ancestor` is always `true`) and transitive over `parents`,
+/// with cycle protection so cyclic parent graphs always terminate.
+pub fn EntityStore.is_in(store: EntityStore, child: EntityUid, ancestor: EntityUid) -> bool {
+    if child == ancestor {
+        return true
+    }
+    let visited: Vec<EntityUid> = [child.clone()]
+    let stack: Vec<EntityUid> = [child.clone()]
+    while (try stack.pop()).ok() is .Some(curr) {
+        if store.get_view(curr) is .Some(ent) {
+            for p in ent.parents {
+                if p == ancestor {
+                    return true
+                }
+                if !ent_uid_in_list(visited, p) {
+                    visited.push(p.clone())
+                    stack.push(p.clone())
+                }
+            }
+        }
+    }
+    false
+}
+
+/// A Cedar authorization request `(principal, action, resource, context)`.
+@derive(Eq, Show)
+pub struct Request {
+    pub principal: EntityUid
+    pub action: EntityUid
+    pub resource: EntityUid
+    pub context: Vec<ValueEntry>
+}

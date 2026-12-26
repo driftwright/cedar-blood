@@ -1,0 +1,82 @@
+namespace cedar
+
+/// Byte-offset span `[start, end)` in a Cedar source string.
+@derive(Copy, Eq, Ord, Hash, Show, Default)
+pub struct Span {
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+pub fn Span.merge(a: Span, b: Span) -> Span {
+    let start = if a.start < b.start { a.start } else { b.start }
+    let end = if a.end > b.end { a.end } else { b.end }
+    Span { start, end }
+}
+
+/// 1-based line and column coordinates derived from a byte offset.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct LineCol {
+    pub line: u64
+    pub col: u64
+}
+
+/// Category of lexical or syntactic error.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ErrorKind {
+    UnexpectedChar
+    UnterminatedString
+    InvalidEscape
+    InvalidInteger
+    UnexpectedToken
+    UnexpectedEof
+    InvalidScope
+    InvalidEntityUid
+    ReservedIdentifier
+    InvalidRelationChain
+    DuplicateAnnotation
+}
+
+/// Structured parse or lex error with byte span and message.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub kind: ErrorKind
+    pub span: Span
+    pub message: str
+}
+
+pub fn ParseError.new(kind: ErrorKind, span: Span, message: str) -> ParseError {
+    ParseError { kind, span, message: message.clone() }
+}
+
+/// Compute 1-based `(line, col)` for a byte offset in `src`.
+pub fn line_col(src: str, offset: u64) -> LineCol {
+    let limit = if offset < src.len() { offset } else { src.len() }
+    let line: u64 = 1
+    let col: u64 = 1
+    for i in 0..limit {
+        if src.byte(i) == '\n' {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+    }
+    LineCol { line, col }
+}
+
+/// Format a `ParseError` with `line:col` location and the offending source line.
+pub fn format_error(src: str, err: ParseError) -> str {
+    let lc = line_col(src, err.span.start)
+    let out = std.bytes.Bytes.new()
+    out.push_str("error at ")
+    out.push_u64(lc.line)
+    out.push_byte(':')
+    out.push_u64(lc.col)
+    out.push_str(": ")
+    out.push_str(err.message)
+    out.to_str() ?? err.message.clone()
+}

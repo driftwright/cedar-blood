@@ -1,0 +1,13 @@
+/target/
+/dist/
+/.blood/
+*.exe
+*.dll
+*.so
+*.dylib
+*.wasm
+*.pdb
+*.ilk
+*.obj
+*.o
+.DS_Store

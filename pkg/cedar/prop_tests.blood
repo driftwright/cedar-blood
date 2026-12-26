@@ -1,0 +1,443 @@
+namespace cedar
+
+priv fn prop_ident(mut t: std.Tape) -> str {
+    match t.pick(8) {
+        0 => "a"
+        1 => "b"
+        2 => "User"
+        3 => "Photo"
+        4 => "Action"
+        5 => "foo_1"
+        6 => "Ns"
+        _ => "val"
+    }
+}
+
+priv fn prop_any_str(mut t: std.Tape) -> str {
+    let len = t.pick(8)
+    let out = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len {
+        match t.pick(16) {
+            0 => out.push_byte('a')
+            1 => out.push_byte('Z')
+            2 => out.push_byte('0')
+            3 => out.push_byte(' ')
+            4 => out.push_byte('-')
+            5 => out.push_byte('*')
+            6 => out.push_byte('"')
+            7 => out.push_byte('\\')
+            8 => out.push_byte('\n')
+            9 => out.push_byte('\r')
+            10 => out.push_byte('\t')
+            11 => out.push_byte('\0')
+            12 => out.push_byte(0x07)
+            13 => out.push_byte(0x7F)
+            14 => out.push_str("\u{00E9}")
+            _ => out.push_str("\u{1F600}")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn prop_attr_key(mut t: std.Tape) -> str {
+    match t.pick(4) {
+        0 => prop_ident(mut t)
+        1 => "if"
+        2 => "has-dash"
+        _ => prop_any_str(mut t)
+    }
+}
+
+priv fn prop_path(mut t: std.Tape) -> Path {
+    let ns_count = t.pick(3)
+    let namespaces: Vec<str> = []
+    for _ in 0..ns_count {
+        namespaces.push(prop_ident(mut t))
+    }
+    let basename = prop_ident(mut t)
+    Path { namespaces: move namespaces, basename }
+}
+
+priv fn prop_entity_uid(mut t: std.Tape) -> EntityUid {
+    let entity_type = prop_path(mut t)
+    let id = prop_any_str(mut t)
+    EntityUid { entity_type: move entity_type, id }
+}
+
+priv fn prop_slot(mut t: std.Tape) -> SlotId {
+    if t.bool() { .Principal } else { .Resource }
+}
+
+priv fn prop_var(mut t: std.Tape) -> Var {
+    match t.pick(4) {
+        0 => .Principal
+        1 => .Action
+        2 => .Resource
+        _ => .Context
+    }
+}
+
+priv fn prop_int(mut t: std.Tape) -> i64 {
+    match t.pick(7) {
+        0 => 0
+        1 => 1
+        2 => -1
+        3 => std.i64.MIN
+        4 => std.i64.MAX
+        5 => t.int_span(-1000, 1000)
+        _ => t.int_span(-1000000000, 1000000000)
+    }
+}
+
+priv fn prop_binary_op(mut t: std.Tape) -> BinaryOp {
+    match t.pick(12) {
+        0 => .Or
+        1 => .And
+        2 => .Eq
+        3 => .Neq
+        4 => .Lt
+        5 => .Lte
+        6 => .Gt
+        7 => .Gte
+        8 => .In
+        9 => .Add
+        10 => .Sub
+        _ => .Mul
+    }
+}
+
+/// Generate a canonical `like` pattern (no adjacent wildcards, no adjacent/empty literals).
+priv fn prop_pattern(mut t: std.Tape) -> Vec<PatternElem> {
+    let count = t.pick(6)
+    let elems: Vec<PatternElem> = []
+    let next_wild = t.bool()
+    for _ in 0..count {
+        if next_wild {
+            elems.push(.Wildcard)
+        } else {
+            let s = prop_any_str(mut t)
+            if s.is_empty() {
+                elems.push(.Literal("x"))
+            } else {
+                elems.push(.Literal(move s))
+            }
+        }
+        next_wild = !next_wild
+    }
+    elems
+}
+
+priv fn prop_leaf_expr(mut t: std.Tape) -> Expr {
+    match t.pick(6) {
+        0 => .BoolLit(t.bool())
+        1 => .IntLit(prop_int(mut t))
+        2 => .StrLit(prop_any_str(mut t))
+        3 => .Var(prop_var(mut t))
+        4 => .Slot(prop_slot(mut t))
+        _ => .EntityUid(prop_entity_uid(mut t))
+    }
+}
+
+priv fn prop_expr(mut t: std.Tape, depth: u64) -> Expr {
+    if depth == 0 {
+        return prop_leaf_expr(mut t)
+    }
+    let next = depth - 1
+    match t.pick(17) {
+        0 => .BoolLit(t.bool())
+        1 => .IntLit(prop_int(mut t))
+        2 => .StrLit(prop_any_str(mut t))
+        3 => .Var(prop_var(mut t))
+        4 => .Slot(prop_slot(mut t))
+        5 => .EntityUid(prop_entity_uid(mut t))
+        6 => .If {
+            cond: Box.new(prop_expr(mut t, next)),
+            then_expr: Box.new(prop_expr(mut t, next)),
+            else_expr: Box.new(prop_expr(mut t, next)),
+        }
+        7 => .Binary {
+            op: prop_binary_op(mut t),
+            lhs: Box.new(prop_expr(mut t, next)),
+            rhs: Box.new(prop_expr(mut t, next)),
+        }
+        8 => .Unary {
+            op: if t.bool() { .Not } else { .Neg },
+            expr: Box.new(prop_expr(mut t, next)),
+        }
+        9 => {
+            let target = Box.new(prop_expr(mut t, next))
+            let attrs: Vec<str> = [prop_attr_key(mut t)]
+            let extra = t.pick(3)
+            for _ in 0..extra {
+                attrs.push(prop_ident(mut t))
+            }
+            .Has { target: move target, attrs: move attrs }
+        }
+        10 => .Like {
+            target: Box.new(prop_expr(mut t, next)),
+            pattern: prop_pattern(mut t),
+        }
+        11 => {
+            let target = Box.new(prop_expr(mut t, next))
+            let entity_type = prop_path(mut t)
+            let in_entity: Option<Box<Expr>> = if t.bool() {
+                .Some(Box.new(prop_expr(mut t, next)))
+            } else {
+                .None
+            }
+            .Is { target: move target, entity_type: move entity_type, in_entity: move in_entity }
+        }
+        12 => .GetAttr {
+            target: Box.new(prop_expr(mut t, next)),
+            attr: prop_attr_key(mut t),
+        }
+        13 => {
+            let func = prop_path(mut t)
+            let argc = t.pick(3)
+            let args: Vec<Expr> = []
+            for _ in 0..argc {
+                args.push(prop_expr(mut t, next))
+            }
+            .Call { func: move func, args: move args }
+        }
+        14 => {
+            let receiver = Box.new(prop_expr(mut t, next))
+            let method = prop_ident(mut t)
+            let argc = t.pick(3)
+            let args: Vec<Expr> = []
+            for _ in 0..argc {
+                args.push(prop_expr(mut t, next))
+            }
+            .MethodCall { receiver: move receiver, method, args: move args }
+        }
+        15 => {
+            let count = t.pick(4)
+            let items: Vec<Expr> = []
+            for _ in 0..count {
+                items.push(prop_expr(mut t, next))
+            }
+            .Set(move items)
+        }
+        _ => {
+            let count = t.pick(4)
+            let entries: Vec<RecordEntry> = []
+            for _ in 0..count {
+                let key = prop_attr_key(mut t)
+                let value = prop_expr(mut t, next)
+                entries.push(RecordEntry { key, value: move value })
+            }
+            .Record(move entries)
+        }
+    }
+}
+
+priv fn prop_entity_or_slot(mut t: std.Tape, slot: SlotId) -> EntityOrSlot {
+    if t.bool() {
+        .Entity(prop_entity_uid(mut t))
+    } else {
+        .Slot(slot)
+    }
+}
+
+priv fn prop_principal_constraint(mut t: std.Tape) -> PrincipalConstraint {
+    match t.pick(5) {
+        0 => .Any
+        1 => .Eq(prop_entity_or_slot(mut t, .Principal))
+        2 => .In(prop_entity_or_slot(mut t, .Principal))
+        3 => .Is(prop_path(mut t))
+        _ => .IsIn {
+            entity_type: prop_path(mut t),
+            target: prop_entity_or_slot(mut t, .Principal),
+        }
+    }
+}
+
+priv fn prop_action_constraint(mut t: std.Tape) -> ActionConstraint {
+    match t.pick(4) {
+        0 => .Any
+        1 => .Eq(prop_entity_uid(mut t))
+        2 => .In(prop_entity_uid(mut t))
+        _ => {
+            let count = t.pick(4)
+            let uids: Vec<EntityUid> = []
+            for _ in 0..count {
+                uids.push(prop_entity_uid(mut t))
+            }
+            .InSet(move uids)
+        }
+    }
+}
+
+priv fn prop_resource_constraint(mut t: std.Tape) -> ResourceConstraint {
+    match t.pick(5) {
+        0 => .Any
+        1 => .Eq(prop_entity_or_slot(mut t, .Resource))
+        2 => .In(prop_entity_or_slot(mut t, .Resource))
+        3 => .Is(prop_path(mut t))
+        _ => .IsIn {
+            entity_type: prop_path(mut t),
+            target: prop_entity_or_slot(mut t, .Resource),
+        }
+    }
+}
+
+priv fn prop_annotations(mut t: std.Tape) -> Vec<Annotation> {
+    let keys: Vec<str> = ["id", "advice", "owner", "tag"]
+    let anns: Vec<Annotation> = []
+    for k in keys {
+        if t.bool() {
+            let val: Option<str> = if t.bool() { .Some(prop_any_str(mut t)) } else { .None }
+            anns.push(Annotation {
+                key: k.clone(),
+                value: move val,
+                span: Span.new(0, 0),
+            })
+        }
+    }
+    anns
+}
+
+priv fn prop_policy(mut t: std.Tape, expr_depth: u64) -> Policy {
+    let annotations = prop_annotations(mut t)
+    let effect = if t.bool() { Effect.Permit } else { Effect.Forbid }
+    let principal = prop_principal_constraint(mut t)
+    let action = prop_action_constraint(mut t)
+    let resource = prop_resource_constraint(mut t)
+    let cond_count = t.pick(3)
+    let conditions: Vec<Condition> = []
+    for _ in 0..cond_count {
+        let kind = if t.bool() { ConditionKind.When } else { ConditionKind.Unless }
+        let body = prop_expr(mut t, expr_depth)
+        conditions.push(Condition { kind, body: move body, span: Span.new(0, 0) })
+    }
+    Policy {
+        annotations: move annotations,
+        effect,
+        principal: move principal,
+        action: move action,
+        resource: move resource,
+        conditions: move conditions,
+        span: Span.new(0, 0),
+    }
+}
+
+priv fn prop_strip_policy(p: Policy) -> Policy {
+    let anns: Vec<Annotation> = []
+    for a in p.annotations {
+        anns.push(Annotation {
+            key: a.key.clone(),
+            value: a.value.clone(),
+            span: Span.new(0, 0),
+        })
+    }
+    let conds: Vec<Condition> = []
+    for c in p.conditions {
+        conds.push(Condition {
+            kind: c.kind,
+            body: c.body.clone(),
+            span: Span.new(0, 0),
+        })
+    }
+    Policy {
+        annotations: move anns,
+        effect: p.effect,
+        principal: p.principal.clone(),
+        action: p.action.clone(),
+        resource: p.resource.clone(),
+        conditions: move conds,
+        span: Span.new(0, 0),
+    }
+}
+
+priv fn prop_strip_set(s: PolicySet) -> PolicySet {
+    let out: Vec<Policy> = []
+    for p in s.policies {
+        out.push(prop_strip_policy(p))
+    }
+    PolicySet { policies: move out }
+}
+
+priv fn prop_token_soup(mut t: std.Tape) -> str {
+    let pieces: Vec<str> = [
+        "permit", "forbid", "principal", "action", "resource", "context",
+        "when", "unless", "if", "then", "else", "true", "false",
+        "in", "is", "has", "like", "(", ")", "{", "}", "[", "]",
+        ",", ";", ":", "::", ".", "@", "?", "==", "!=", "<", "<=", ">", ">=",
+        "&&", "||", "!", "+", "-", "*", "0", "9223372036854775808",
+        "\"\"", "\"a\\nb\"", "\"*\\**\"", "\"\\u{41}\"", "\"\\x80\"",
+        "// comment\n", "/* bad */", " ", "\n",
+    ]
+    let count = t.pick(24)
+    let out = std.bytes.Bytes.new()
+    for _ in 0..count {
+        let idx = t.pick(pieces.len())
+        out.push_str(pieces[idx])
+        if t.bool() {
+            out.push_byte(' ')
+        }
+    }
+    out.to_str() ?? ""
+}
+
+test "prop expr format-parse round-trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let depth = t.pick(4)
+    let e = prop_expr(mut t, depth)
+    let formatted = format_expr(e)
+    let reparsed = parse_expr(formatted)?
+    assert reparsed == e
+}
+
+test "prop policy format-parse round-trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let depth = t.pick(3)
+    let p = prop_policy(mut t, depth)
+    let formatted = format_policy(p)
+    let reparsed = parse_policy(formatted)?
+    assert prop_strip_policy(reparsed) == prop_strip_policy(p)
+}
+
+test "prop policy set format-parse round-trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n = t.pick(4)
+    let policies: Vec<Policy> = []
+    for _ in 0..n {
+        policies.push(prop_policy(mut t, t.pick(3)))
+    }
+    let set = PolicySet { policies: move policies }
+    let formatted = format_policy_set(set)
+    let reparsed = parse_policy_set(formatted)?
+    assert prop_strip_set(reparsed) == prop_strip_set(set)
+    assert format_policy_set(reparsed) == formatted
+}
+
+test "prop fuzz ascii never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let s = t.ascii(128)
+    let r1 = try parse_policy_set(s)
+    assert r1.is_ok() || r1.is_err()
+    let r2 = try parse_expr(s)
+    assert r2.is_ok() || r2.is_err()
+    let r3 = try decode_string(s, Span.new(0, s.len()))
+    assert r3.is_ok() || r3.is_err()
+    let r4 = try decode_pattern(s, Span.new(0, s.len()))
+    assert r4.is_ok() || r4.is_err()
+}
+
+test "prop fuzz utf8 never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let s = t.utf8(128)
+    let r1 = try parse_policy_set(s)
+    assert r1.is_ok() || r1.is_err()
+    let r2 = try parse_expr(s)
+    assert r2.is_ok() || r2.is_err()
+}
+
+test "prop fuzz token soup never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let s = prop_token_soup(mut t)
+    let r1 = try parse_policy_set(s)
+    assert r1.is_ok() || r1.is_err()
+    let r2 = try parse_expr(s)
+    assert r2.is_ok() || r2.is_err()
+}

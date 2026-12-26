@@ -1,0 +1,607 @@
+namespace cedar
+
+priv fn evt_uid(ty: str, id: str) -> EntityUid {
+    EntityUid { entity_type: Path.single(ty), id: id.clone() }
+}
+
+priv fn evt_ns_uid(ns: str, ty: str, id: str) -> EntityUid {
+    EntityUid {
+        entity_type: Path { namespaces: [ns.clone()], basename: ty.clone() },
+        id: id.clone(),
+    }
+}
+
+priv fn evt_req(p: EntityUid, a: EntityUid, r: EntityUid, ctx: Vec<ValueEntry>) -> Request {
+    Request {
+        principal: p.clone(),
+        action: a.clone(),
+        resource: r.clone(),
+        context: ctx.clone(),
+    }
+}
+
+priv fn evt_simple_req() -> Request {
+    evt_req(evt_uid("User", "alice"), evt_uid("Action", "view"), evt_uid("Photo", "p1"), [])
+}
+
+priv fn evt_eval(src: str, store: EntityStore, req: Request) -> Value fails { ParseError, EvalError } {
+    let expr = parse_expr(src)?
+    eval_expr(expr, store, req)?
+}
+
+priv fn evt_eval_err(src: str, store: EntityStore, req: Request) -> EvalErrorKind fails { ParseError } {
+    let expr = parse_expr(src)?
+    let res = try eval_expr(expr, store, req)
+    match res {
+        .Err(e) => e.kind
+        .Ok(_) => EvalErrorKind.ArityMismatch // sentinel mismatch if unexpectedly ok
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Authorization decision & trace tests
+// -----------------------------------------------------------------------------
+
+test "authorize: default deny on empty policy set" {
+    let ps = parse_policy_set("")?
+    let store = EntityStore.new()
+    let resp = authorize(ps, store, evt_simple_req())
+    assert resp.decision == .Deny
+    assert resp.determining_policies.is_empty()
+    assert resp.errors.is_empty()
+    assert resp.traces.is_empty()
+}
+
+test "authorize: single permit allows with trace and @id" {
+    let src = """
+        @id("allow-alice")
+        permit (
+            principal == User::"alice",
+            action == Action::"view",
+            resource == Photo::"p1"
+        );
+    """
+    let ps = parse_policy_set(src)?
+    let store = EntityStore.new()
+    let resp = authorize(ps, store, evt_simple_req())
+    assert resp.decision == .Allow
+    assert resp.determining_policies == [0]
+    assert resp.errors.is_empty()
+    assert resp.traces.len() == 1
+    assert resp.traces[0].index == 0
+    assert resp.traces[0].id == .Some("allow-alice")
+    assert resp.traces[0].effect == .Permit
+    assert resp.traces[0].scope_matched
+    assert resp.traces[0].outcome == .Satisfied
+    assert resp.traces[0].error == .None
+}
+
+test "authorize: forbid overrides permit and lists only forbid indices" {
+    let src = """
+        @id("p0")
+        permit (principal, action, resource);
+
+        @id("f1")
+        forbid (principal == User::"alice", action, resource);
+
+        @id("p2")
+        permit (principal == User::"alice", action, resource);
+
+        @id("f3")
+        forbid (principal, action == Action::"view", resource);
+    """
+    let ps = parse_policy_set(src)?
+    let store = EntityStore.new()
+    let resp = authorize(ps, store, evt_simple_req())
+    assert resp.decision == .Deny
+    assert resp.determining_policies == [1, 3]
+    assert resp.errors.is_empty()
+    assert resp.traces.len() == 4
+    assert resp.traces[0].outcome == .Satisfied
+    assert resp.traces[1].outcome == .Satisfied
+    assert resp.traces[2].outcome == .Satisfied
+    assert resp.traces[3].outcome == .Satisfied
+}
+
+test "authorize: erroring policy does not crash or block permit or forbid" {
+    let src = """
+        @id("broken-forbid")
+        forbid (principal, action, resource)
+        when { principal.missing_attr == 1 };
+
+        @id("working-permit")
+        permit (principal == User::"alice", action, resource);
+    """
+    let ps = parse_policy_set(src)?
+    let store = EntityStore.new()
+    store.insert(Entity { uid: evt_uid("User", "alice"), attrs: [], parents: [] })
+    let resp = authorize(ps, store, evt_simple_req())
+    assert resp.decision == .Allow
+    assert resp.determining_policies == [1]
+    assert resp.errors.len() == 1
+    assert resp.errors[0].kind == .AttrNotFound
+    assert resp.traces.len() == 2
+    assert resp.traces[0].id == .Some("broken-forbid")
+    assert resp.traces[0].scope_matched
+    assert resp.traces[0].outcome == .Errored
+    assert resp.traces[0].error is .Some(_)
+    assert resp.traces[1].id == .Some("working-permit")
+    assert resp.traces[1].outcome == .Satisfied
+}
+
+test "authorize: when and unless clauses short-circuit cleanly" {
+    let src = """
+        @id("when-false-short-circuits")
+        permit (principal, action, resource)
+        when { false }
+        when { 9223372036854775807 + 1 == 0 };
+
+        @id("unless-true-short-circuits")
+        permit (principal, action, resource)
+        unless { true }
+        when { principal.nonexistent };
+
+        @id("when-and-unless-pass")
+        permit (principal, action, resource)
+        when { true }
+        unless { false };
+    """
+    let ps = parse_policy_set(src)?
+    let store = EntityStore.new()
+    let resp = authorize(ps, store, evt_simple_req())
+    assert resp.decision == .Allow
+    assert resp.determining_policies == [2]
+    assert resp.errors.is_empty()
+    assert resp.traces[0].scope_matched
+    assert resp.traces[0].outcome == .NotApplicable
+    assert resp.traces[1].scope_matched
+    assert resp.traces[1].outcome == .NotApplicable
+    assert resp.traces[2].outcome == .Satisfied
+}
+
+// -----------------------------------------------------------------------------
+// Entity store hierarchy, transitivity, replace, and cycle safety
+// -----------------------------------------------------------------------------
+
+test "entity store: multi-hop transitive parents and reflexivity" {
+    let store = EntityStore.new()
+    let alice = evt_uid("User", "alice")
+    let eng = evt_uid("Group", "eng")
+    let staff = evt_uid("Group", "staff")
+    let org = evt_uid("Org", "acme")
+    let ghost = evt_uid("User", "ghost")
+
+    store.insert(Entity { uid: alice.clone(), attrs: [], parents: [eng.clone()] })
+    store.insert(Entity { uid: eng.clone(), attrs: [], parents: [staff.clone()] })
+    store.insert(Entity { uid: staff.clone(), attrs: [], parents: [org.clone()] })
+    store.insert(Entity { uid: org.clone(), attrs: [], parents: [] })
+
+    assert store.is_in(alice, alice)
+    assert store.is_in(ghost, ghost)
+    assert !store.is_in(ghost, org)
+    assert store.is_in(alice, eng)
+    assert store.is_in(alice, staff)
+    assert store.is_in(alice, org)
+    assert !store.is_in(org, alice)
+}
+
+test "entity store: insert replaces existing entity with same uid" {
+    let store = EntityStore.new()
+    let alice = evt_uid("User", "alice")
+    store.insert(Entity {
+        uid: alice.clone(),
+        attrs: [ValueEntry { key: "role", value: .Str("intern") }],
+        parents: [],
+    })
+    store.insert(Entity {
+        uid: alice.clone(),
+        attrs: [ValueEntry { key: "role", value: .Str("admin") }],
+        parents: [],
+    })
+    assert store.entities.len() == 1
+    let .Some(ent) = store.get_view(alice) else {
+        assert false
+        return
+    }
+    assert value_record_get(ent.attrs, "role") == .Some(.Str("admin"))
+}
+
+test "entity store: cyclic parent hierarchy terminates cleanly" {
+    let store = EntityStore.new()
+    let a = evt_uid("Group", "a")
+    let b = evt_uid("Group", "b")
+    let c = evt_uid("Group", "c")
+    let d = evt_uid("Group", "d")
+
+    store.insert(Entity { uid: a.clone(), attrs: [], parents: [b.clone()] })
+    store.insert(Entity { uid: b.clone(), attrs: [], parents: [c.clone()] })
+    store.insert(Entity { uid: c.clone(), attrs: [], parents: [a.clone()] })
+
+    assert store.is_in(a, c)
+    assert store.is_in(b, a)
+    assert !store.is_in(a, d)
+}
+
+// -----------------------------------------------------------------------------
+// Scope constraint variants
+// -----------------------------------------------------------------------------
+
+test "authorize: all scope constraint variants" {
+    let store = EntityStore.new()
+    let alice = evt_ns_uid("App", "User", "alice")
+    let admins = evt_ns_uid("App", "Group", "admins")
+    let view_act = evt_uid("Action", "view")
+    let edit_act = evt_uid("Action", "edit")
+    let read_acts = evt_uid("Action", "read_group")
+    let photo = evt_ns_uid("App", "Photo", "p1")
+    let album = evt_ns_uid("App", "Album", "vac")
+
+    store.insert(Entity { uid: alice.clone(), attrs: [], parents: [admins.clone()] })
+    store.insert(Entity { uid: view_act.clone(), attrs: [], parents: [read_acts.clone()] })
+    store.insert(Entity { uid: photo.clone(), attrs: [], parents: [album.clone()] })
+
+    let req = evt_req(alice, view_act, photo, [])
+
+    let src = """
+        @id("any")
+        permit (principal, action, resource);
+
+        @id("eq")
+        permit (
+            principal == App::User::"alice",
+            action == Action::"view",
+            resource == App::Photo::"p1"
+        );
+
+        @id("in-hierarchy")
+        permit (
+            principal in App::Group::"admins",
+            action in Action::"read_group",
+            resource in App::Album::"vac"
+        );
+
+        @id("is-type")
+        permit (
+            principal is App::User,
+            action in [Action::"edit", Action::"read_group"],
+            resource is App::Photo
+        );
+
+        @id("is-in")
+        permit (
+            principal is App::User in App::Group::"admins",
+            action in [Action::"view"],
+            resource is App::Photo in App::Album::"vac"
+        );
+
+        @id("wrong-type")
+        permit (
+            principal is App::Admin,
+            action,
+            resource
+        );
+
+        @id("wrong-action-set")
+        permit (
+            principal,
+            action in [Action::"edit"],
+            resource
+        );
+    """
+    let ps = parse_policy_set(src)?
+    let resp = authorize(ps, store, req)
+    assert resp.decision == .Allow
+    assert resp.determining_policies == [0, 1, 2, 3, 4]
+    assert !resp.traces[5].scope_matched
+    assert resp.traces[5].outcome == .NotApplicable
+    assert !resp.traces[6].scope_matched
+    assert resp.traces[6].outcome == .NotApplicable
+    let _ = edit_act
+}
+
+test "authorize: unbound template slot reports error" {
+    let src = """
+        permit (
+            principal == ?principal,
+            action,
+            resource
+        );
+    """
+    let ps = parse_policy_set(src)?
+    let resp = authorize(ps, EntityStore.new(), evt_simple_req())
+    assert resp.decision == .Deny
+    assert resp.errors.len() == 1
+    assert resp.errors[0].kind == .UnboundSlot
+    assert resp.traces[0].outcome == .Errored
+}
+
+// -----------------------------------------------------------------------------
+// Short-circuiting & checked integer overflow
+// -----------------------------------------------------------------------------
+
+test "eval: boolean and if short-circuiting prevents overflow evaluation" {
+    let store = EntityStore.new()
+    let req = evt_simple_req()
+
+    assert evt_eval("false && (1 + 9223372036854775807 == 0)", store, req)? == .Bool(false)
+    assert evt_eval("true || (1 + 9223372036854775807 == 0)", store, req)? == .Bool(true)
+    assert evt_eval("if true then 42 else (9223372036854775807 + 1)", store, req)? == .Long(42)
+    assert evt_eval("if false then (9223372036854775807 * 2) else -7", store, req)? == .Long(-7)
+}
+
+test "eval: checked integer overflow returns IntegerOverflow error" {
+    let store = EntityStore.new()
+    let req = evt_simple_req()
+
+    assert evt_eval_err("9223372036854775807 + 1", store, req)? == .IntegerOverflow
+    assert evt_eval_err("-9223372036854775808 - 1", store, req)? == .IntegerOverflow
+    assert evt_eval_err("-(-9223372036854775808)", store, req)? == .IntegerOverflow
+    assert evt_eval_err("9223372036854775807 * 2", store, req)? == .IntegerOverflow
+    assert evt_eval_err("-9223372036854775808 * -1", store, req)? == .IntegerOverflow
+
+    // Boundary values that do NOT overflow
+    assert evt_eval("9223372036854775807 + 0", store, req)? == .Long(std.i64.MAX)
+    assert evt_eval("-9223372036854775808 * 1", store, req)? == .Long(std.i64.MIN)
+    assert evt_eval("0 - 9223372036854775807", store, req)? == .Long(-9223372036854775807)
+}
+
+// -----------------------------------------------------------------------------
+// has, like, is, getAttr
+// -----------------------------------------------------------------------------
+
+test "eval: has single, nested path, and missing entity" {
+    let store = EntityStore.new()
+    let alice = evt_uid("User", "alice")
+    store.insert(Entity {
+        uid: alice.clone(),
+        attrs: [
+            ValueEntry { key: "age", value: .Long(30) },
+            ValueEntry {
+                key: "profile",
+                value: .Record([
+                    ValueEntry { key: "verified", value: .Bool(true) },
+                    ValueEntry {
+                        key: "meta",
+                        value: .Record([ValueEntry { key: "tier", value: .Str("gold") }]),
+                    },
+                ]),
+            },
+        ],
+        parents: [],
+    })
+    let req = evt_req(
+        alice,
+        evt_uid("Action", "view"),
+        evt_uid("Photo", "missing_photo"),
+        [ValueEntry { key: "ip_ok", value: .Bool(true) }],
+    )
+
+    assert evt_eval("principal has age", store, req)? == .Bool(true)
+    assert evt_eval("principal has missing", store, req)? == .Bool(false)
+    assert evt_eval("principal has profile.verified", store, req)? == .Bool(true)
+    assert evt_eval("principal has profile.meta.tier", store, req)? == .Bool(true)
+    assert evt_eval("principal has profile.meta.nope", store, req)? == .Bool(false)
+    assert evt_eval("principal has nope.meta.tier", store, req)? == .Bool(false)
+    assert evt_eval("principal has age.sub", store, req)? == .Bool(false)
+    // Missing entity in store -> `has` returns false cleanly
+    assert evt_eval("resource has owner", store, req)? == .Bool(false)
+    // Missing entity on attribute dereference -> EntityNotFound
+    assert evt_eval_err("resource.owner", store, req)? == .EntityNotFound
+    // Context record access
+    assert evt_eval("context has ip_ok && context.ip_ok", store, req)? == .Bool(true)
+    assert evt_eval("principal.profile.meta.tier == \"gold\"", store, req)? == .Bool(true)
+}
+
+test "eval: like wildcards, escaped star, and adversarial backtracking safety" {
+    let store = EntityStore.new()
+    let req = evt_simple_req()
+
+    assert evt_eval("\"hello.jpg\" like \"*.jpg\"", store, req)? == .Bool(true)
+    assert evt_eval("\"hello.png\" like \"*.jpg\"", store, req)? == .Bool(false)
+    assert evt_eval("\"a*b\" like \"a\\*b\"", store, req)? == .Bool(true)
+    assert evt_eval("\"axb\" like \"a\\*b\"", store, req)? == .Bool(false)
+    assert evt_eval("\"\" like \"*\"", store, req)? == .Bool(true)
+    assert evt_eval("\"\" like \"\"", store, req)? == .Bool(true)
+    assert evt_eval("\"a\" like \"a*a\"", store, req)? == .Bool(false)
+    assert evt_eval("\"aa\" like \"a*a\"", store, req)? == .Bool(true)
+    assert evt_eval("\"abracadabra\" like \"a*ra*da*ra\"", store, req)? == .Bool(true)
+
+    // Adversarial `*a*a*a*...*b` pattern against all-'a' text (no exponential blowup)
+    let text_b = std.bytes.Bytes.new()
+    for _ in 0..80 {
+        text_b.push_byte('a')
+    }
+    let long_a = text_b.to_str() ?? ""
+    let pat: Vec<PatternElem> = []
+    for _ in 0..30 {
+        pat.push(.Wildcard)
+        pat.push(.Literal("a"))
+    }
+    pat.push(.Wildcard)
+    pat.push(.Literal("b"))
+    assert !match_like(long_a, pat)
+}
+
+test "eval: is and is ... in expressions" {
+    let store = EntityStore.new()
+    let alice = evt_uid("User", "alice")
+    let admins = evt_uid("Group", "admins")
+    let guests = evt_uid("Group", "guests")
+    store.insert(Entity { uid: alice.clone(), attrs: [], parents: [admins.clone()] })
+    let req = evt_req(alice, evt_uid("Action", "view"), evt_uid("Photo", "p1"), [])
+
+    assert evt_eval("principal is User", store, req)? == .Bool(true)
+    assert evt_eval("principal is Admin", store, req)? == .Bool(false)
+    assert evt_eval("principal is User in Group::\"admins\"", store, req)? == .Bool(true)
+    assert evt_eval("principal is User in Group::\"guests\"", store, req)? == .Bool(false)
+    assert evt_eval("principal is User in [Group::\"guests\", Group::\"admins\"]", store, req)? == .Bool(true)
+    assert evt_eval("principal is Admin in Group::\"admins\"", store, req)? == .Bool(false)
+    // `in` with non-entity inside set must TypeError even if earlier element matched
+    assert evt_eval_err("principal in [Group::\"admins\", 42]", store, req)? == .TypeError
+    let _ = guests
+}
+
+// -----------------------------------------------------------------------------
+// Set methods, order-independent set/record equality, unknown extensions
+// -----------------------------------------------------------------------------
+
+test "eval: set methods and order-independent set/record equality" {
+    let store = EntityStore.new()
+    let req = evt_simple_req()
+
+    assert evt_eval("[1, 2, 3].contains(2)", store, req)? == .Bool(true)
+    assert evt_eval("[1, 2, 3].contains(9)", store, req)? == .Bool(false)
+    assert evt_eval("[1, 2, 3].containsAll([3, 1])", store, req)? == .Bool(true)
+    assert evt_eval("[1, 2, 3].containsAll([3, 4])", store, req)? == .Bool(false)
+    assert evt_eval("[1, 2, 3].containsAny([9, 2])", store, req)? == .Bool(true)
+    assert evt_eval("[1, 2, 3].containsAny([8, 9])", store, req)? == .Bool(false)
+    assert evt_eval("[].isEmpty()", store, req)? == .Bool(true)
+    assert evt_eval("[1].isEmpty()", store, req)? == .Bool(false)
+
+    // Order-independent & deduplicated set equality
+    assert evt_eval("[1, 2, 2, 3] == [3, 1, 2]", store, req)? == .Bool(true)
+    assert evt_eval("[1, 2] != [1, 2, 3]", store, req)? == .Bool(true)
+
+    // Key-order-independent record equality (including nested sets)
+    assert evt_eval("{ a: 1, b: [2, 3] } == { b: [3, 2, 2], a: 1 }", store, req)? == .Bool(true)
+    assert evt_eval("{ a: 1, b: 2 } != { a: 1, b: 3 }", store, req)? == .Bool(true)
+
+    // Cross-type equality never type-errors
+    assert evt_eval("1 == \"1\"", store, req)? == .Bool(false)
+    assert evt_eval("1 != true", store, req)? == .Bool(true)
+
+    // Unknown extension function, invalid extension argument, and method arity mismatch
+    assert evt_eval_err("bogus_ext(\"10.0.0.1\")", store, req)? == .UnknownExtension
+    assert evt_eval_err("ip(\"not-an-ip\")", store, req)? == .ExtensionError
+    assert evt_eval_err("decimal(\"123\")", store, req)? == .ExtensionError
+    assert evt_eval_err("[1, 2].contains(1, 2)", store, req)? == .ArityMismatch
+    assert evt_eval_err("[1, 2].isEmpty(1)", store, req)? == .ArityMismatch
+    assert evt_eval_err("[1, 2].bogus()", store, req)? == .UnknownExtension
+
+    // Empty set edge cases for containsAll / containsAny
+    assert evt_eval("[1, 2].containsAll([])", store, req)? == .Bool(true)
+    assert evt_eval("[].containsAll([])", store, req)? == .Bool(true)
+    assert evt_eval("[1, 2].containsAny([])", store, req)? == .Bool(false)
+    assert evt_eval("[].containsAny([])", store, req)? == .Bool(false)
+}
+
+test "eval: signed overflow edge cases, type errors, and nested entity has" {
+    let store = EntityStore.new()
+    let bob = evt_uid("User", "bob")
+    let alice = evt_uid("User", "alice")
+    store.insert(Entity {
+        uid: bob.clone(),
+        attrs: [ValueEntry { key: "dept", value: .Str("security") }],
+        parents: [],
+    })
+    store.insert(Entity {
+        uid: alice.clone(),
+        attrs: [ValueEntry { key: "manager", value: .Entity(bob.clone()) }],
+        parents: [],
+    })
+    let req = evt_req(alice, evt_uid("Action", "view"), evt_uid("Photo", "p1"), [])
+
+    // Overflow boundaries across signs
+    assert evt_eval_err("-9223372036854775808 + -1", store, req)? == .IntegerOverflow
+    assert evt_eval_err("9223372036854775807 - -1", store, req)? == .IntegerOverflow
+    assert evt_eval_err("0 - -9223372036854775808", store, req)? == .IntegerOverflow
+    assert evt_eval("-1 - -9223372036854775808", store, req)? == .Long(std.i64.MAX)
+    assert evt_eval("-9223372036854775808 - -9223372036854775808", store, req)? == .Long(0)
+    assert evt_eval_err("-9223372036854775808 * 2", store, req)? == .IntegerOverflow
+    assert evt_eval_err("-4611686018427387904 * -2", store, req)? == .IntegerOverflow
+    assert evt_eval("-4611686018427387903 * -2", store, req)? == .Long(9223372036854775806)
+
+    // Nested entity-to-entity has and deref
+    assert evt_eval("principal has manager.dept", store, req)? == .Bool(true)
+    assert evt_eval("principal has manager.nope", store, req)? == .Bool(false)
+    assert evt_eval("principal.manager.dept == \"security\"", store, req)? == .Bool(true)
+
+    // Type errors
+    assert evt_eval_err("1 + \"a\"", store, req)? == .TypeError
+    assert evt_eval_err("1 < \"a\"", store, req)? == .TypeError
+    assert evt_eval_err("!1", store, req)? == .TypeError
+    assert evt_eval_err("-\"a\"", store, req)? == .TypeError
+    assert evt_eval_err("1 has a", store, req)? == .TypeError
+    assert evt_eval_err("1 like \"*\"", store, req)? == .TypeError
+    assert evt_eval_err("if 1 then true else false", store, req)? == .TypeError
+    assert evt_eval_err("?principal", store, req)? == .UnboundSlot
+
+    // Non-bool condition in policy produces TypeError trace and does not block forbid
+    let src = """
+        @id("bad-cond-permit")
+        permit (principal, action, resource)
+        when { 42 };
+
+        @id("explicit-forbid")
+        forbid (principal, action, resource);
+    """
+    let ps = parse_policy_set(src)?
+    let resp = authorize(ps, store, req)
+    assert resp.decision == .Deny
+    assert resp.determining_policies == [1]
+    assert resp.errors.len() == 1
+    assert resp.errors[0].kind == .TypeError
+    assert resp.traces[0].outcome == .Errored
+    assert resp.traces[1].outcome == .Satisfied
+}
+
+
+
+test "eval ip and decimal extensions end-to-end" {
+    let src = r#"
+@id("allow-corp-small-spend")
+permit (
+    principal == User::"alice",
+    action == Action::"purchase",
+    resource == Account::"main"
+)
+when {
+    context.ip.isIpv4() &&
+    context.ip.isInRange(ip("10.0.0.0/8")) &&
+    !context.ip.isLoopback() &&
+    context.amount.lessThanOrEqual(decimal("500.00"))
+};
+
+@id("forbid-loopback-or-large")
+forbid (
+    principal,
+    action == Action::"purchase",
+    resource
+)
+when {
+    context.ip.isLoopback() || context.amount.greaterThan(decimal("1000.00"))
+};
+"#
+    let set = parse_policy_set(src)?
+    let store = EntityStore.new()
+    let ip_ok = IpAddr.parse("10.24.0.5")?
+    let dec_ok = Decimal.parse("249.99")?
+    let req_ok = Request {
+        principal: EntityUid { entity_type: Path.single("User"), id: "alice" },
+        action: EntityUid { entity_type: Path.single("Action"), id: "purchase" },
+        resource: EntityUid { entity_type: Path.single("Account"), id: "main" },
+        context: [
+            ValueEntry { key: "ip", value: .Ip(ip_ok) },
+            ValueEntry { key: "amount", value: .Dec(dec_ok) },
+        ],
+    }
+    let res_ok = authorize(set, store, req_ok)
+    assert res_ok.decision == .Allow
+    assert res_ok.determining_policies == [0]
+    assert res_ok.errors.is_empty()
+
+    let dec_high = Decimal.parse("1500.50")?
+    let req_forbid = Request {
+        principal: EntityUid { entity_type: Path.single("User"), id: "alice" },
+        action: EntityUid { entity_type: Path.single("Action"), id: "purchase" },
+        resource: EntityUid { entity_type: Path.single("Account"), id: "main" },
+        context: [
+            ValueEntry { key: "ip", value: .Ip(ip_ok) },
+            ValueEntry { key: "amount", value: .Dec(dec_high) },
+        ],
+    }
+    let res_forbid = authorize(set, store, req_forbid)
+    assert res_forbid.decision == .Deny
+    assert res_forbid.determining_policies == [1]
+    assert res_forbid.errors.is_empty()
+}

@@ -1,0 +1,321 @@
+namespace cedar
+
+priv fn extt_parse_ip_fails(s: str) -> bool {
+    let r = try IpAddr.parse(s)
+    r.is_err()
+}
+
+priv fn extt_parse_dec_fails(s: str) -> bool {
+    let r = try Decimal.parse(s)
+    r.is_err()
+}
+
+priv fn extt_draw_ipv4(mut t: std.Tape) -> IpAddr {
+    let lo = t.uint_span(0, 0xFFFF_FFFF)
+    let prefix = t.uint_span(0, 32).to_u8()
+    IpAddr { is_v6: false, hi: 0, lo, prefix }
+}
+
+priv fn extt_draw_ipv6(mut t: std.Tape) -> IpAddr {
+    let mode = t.pick(4)
+    let hi: u64 = if mode == 0 {
+        0
+    } else if mode == 1 {
+        t.pick_any() & 0xFFFF_0000_0000_FFFF
+    } else {
+        t.pick_any()
+    }
+    let lo: u64 = if mode == 0 {
+        t.uint_span(0, 2)
+    } else if mode == 1 {
+        t.pick_any() & 0x0000_FFFF_FFFF_0000
+    } else {
+        t.pick_any()
+    }
+    let prefix = t.uint_span(0, 128).to_u8()
+    IpAddr { is_v6: true, hi, lo, prefix }
+}
+
+test "ipv4 parse valid and canonical" {
+    let a = IpAddr.parse("192.168.1.42")?
+    assert a.is_ipv4()
+    assert !a.is_ipv6()
+    assert a.hi == 0
+    assert a.lo == 0xC0A8_012A
+    assert a.prefix == 32
+    assert a.to_canonical() == "192.168.1.42"
+
+    let b = IpAddr.parse("10.0.0.0/8")?
+    assert b.prefix == 8
+    assert b.to_canonical() == "10.0.0.0/8"
+
+    let z = IpAddr.parse("0.0.0.0/0")?
+    assert z.lo == 0
+    assert z.prefix == 0
+    assert z.to_canonical() == "0.0.0.0/0"
+
+    let max4 = IpAddr.parse("255.255.255.255/32")?
+    assert max4.lo == 0xFFFF_FFFF
+    assert max4.prefix == 32
+    assert max4.to_canonical() == "255.255.255.255"
+}
+
+test "ipv4 parse rejects invalid" {
+    assert extt_parse_ip_fails("")
+    assert extt_parse_ip_fails("1.2.3")
+    assert extt_parse_ip_fails("1.2.3.4.5")
+    assert extt_parse_ip_fails("256.0.0.1")
+    assert extt_parse_ip_fails("01.2.3.4")
+    assert extt_parse_ip_fails("1.02.3.4")
+    assert extt_parse_ip_fails("00.0.0.0")
+    assert extt_parse_ip_fails("1.2.3.")
+    assert extt_parse_ip_fails(".1.2.3")
+    assert extt_parse_ip_fails("1.2..4")
+    assert extt_parse_ip_fails("1.2.3.4/")
+    assert extt_parse_ip_fails("1.2.3.4/33")
+    assert extt_parse_ip_fails("1.2.3.4/08")
+    assert extt_parse_ip_fails("1.2.3.4/00")
+    assert extt_parse_ip_fails("1.2.3.4/-1")
+    assert extt_parse_ip_fails("1.2.3.4/8/8")
+    assert extt_parse_ip_fails(" 1.2.3.4")
+    assert extt_parse_ip_fails("1.2.3.4 ")
+    assert extt_parse_ip_fails("1.2.3.99999999999999999999")
+    assert extt_parse_ip_fails("1.2.3.é")
+}
+
+test "ipv6 parse valid and canonical" {
+    let z = IpAddr.parse("::")?
+    assert z.is_ipv6()
+    assert !z.is_ipv4()
+    assert z.hi == 0 && z.lo == 0 && z.prefix == 128
+    assert z.to_canonical() == "::"
+
+    let z0 = IpAddr.parse("::/0")?
+    assert z0.prefix == 0
+    assert z0.to_canonical() == "::/0"
+
+    let lb = IpAddr.parse("::1")?
+    assert lb.hi == 0 && lb.lo == 1 && lb.prefix == 128
+    assert lb.to_canonical() == "::1"
+
+    let full = IpAddr.parse("2001:0db8:0000:0000:0000:0000:0000:0001")?
+    assert full.hi == 0x2001_0DB8_0000_0000
+    assert full.lo == 1
+    assert full.to_canonical() == "2001:db8::1"
+
+    let single_zero = IpAddr.parse("2001:db8:0:1:1:1:1:1")?
+    assert single_zero.to_canonical() == "2001:db8:0:1:1:1:1:1"
+
+    let tie = IpAddr.parse("1:0:0:1:0:0:1:1")?
+    assert tie.to_canonical() == "1::1:0:0:1:1"
+
+    let second_longer = IpAddr.parse("1:0:0:1:0:0:0:1")?
+    assert second_longer.to_canonical() == "1:0:0:1::1"
+
+    let mapped = IpAddr.parse("::ffff:192.0.2.1")?
+    assert mapped.hi == 0
+    assert mapped.lo == 0x0000_FFFF_C000_0201
+    assert mapped.to_canonical() == "::ffff:c000:201"
+    assert IpAddr.parse(mapped.to_canonical())? == mapped
+
+    let emb_full = IpAddr.parse("0:0:0:0:0:ffff:192.0.2.1/96")?
+    assert emb_full.hi == 0
+    assert emb_full.lo == 0x0000_FFFF_C000_0201
+    assert emb_full.prefix == 96
+    assert emb_full.to_canonical() == "::ffff:c000:201/96"
+
+    let p64 = IpAddr.parse("2001:db8::/64")?
+    assert p64.prefix == 64
+    assert p64.to_canonical() == "2001:db8::/64"
+
+    let upper = IpAddr.parse("FE80::ABCD:EF01/128")?
+    assert upper.to_canonical() == "fe80::abcd:ef01"
+}
+
+test "ipv6 parse rejects invalid" {
+    assert extt_parse_ip_fails(":")
+    assert extt_parse_ip_fails(":::")
+    assert extt_parse_ip_fails(":1")
+    assert extt_parse_ip_fails("1:")
+    assert extt_parse_ip_fails("1::2::3")
+    assert extt_parse_ip_fails("::1::")
+    assert extt_parse_ip_fails("1:2:3:4:5:6:7")
+    assert extt_parse_ip_fails("1:2:3:4:5:6:7:8:9")
+    assert extt_parse_ip_fails("1:2:3:4:5:6:7:8::")
+    assert extt_parse_ip_fails("1:2:3:4::5:6:7:8")
+    assert extt_parse_ip_fails("00001::1")
+    assert extt_parse_ip_fails("1::g")
+    assert extt_parse_ip_fails("::/129")
+    assert extt_parse_ip_fails("::/01")
+    assert extt_parse_ip_fails("::ffff:192.0.2.1:1")
+    assert extt_parse_ip_fails("192.0.2.1::")
+    assert extt_parse_ip_fails("1:2:3:4:5:6::192.0.2.1")
+    assert extt_parse_ip_fails("::ffff:01.0.2.1")
+    assert extt_parse_ip_fails("::1/64/64")
+}
+
+test "ipaddr range, loopback, and multicast semantics" {
+    let any4 = IpAddr.parse("0.0.0.0/0")?
+    let host4 = IpAddr.parse("192.168.1.5")?
+    let net24 = IpAddr.parse("192.168.1.0/24")?
+    let net24_alt = IpAddr.parse("192.168.1.99/24")?
+    let net16 = IpAddr.parse("192.168.0.0/16")?
+    let other4 = IpAddr.parse("192.168.2.5")?
+
+    assert host4.is_in_range(any4)
+    assert net24.is_in_range(any4)
+    assert host4.is_in_range(net24)
+    assert host4.is_in_range(net24_alt)
+    assert net24.is_in_range(net16)
+    assert !net16.is_in_range(net24)
+    assert !other4.is_in_range(net24)
+    assert other4.is_in_range(net16)
+
+    // IPv4 vs IPv6 mismatch is always false even against /0.
+    let any6 = IpAddr.parse("::/0")?
+    let host6 = IpAddr.parse("2001:db8::1")?
+    assert !host4.is_in_range(any6)
+    assert !host6.is_in_range(any4)
+
+    // IPv6 boundary prefixes: /0, /64, /65, /128.
+    let v6_64 = IpAddr.parse("2001:db8:1:2::/64")?
+    let v6_65_lo = IpAddr.parse("2001:db8:1:2::1/128")?
+    let v6_65_hi = IpAddr.parse("2001:db8:1:2:8000::1/128")?
+    let v6_65_net_lo = IpAddr.parse("2001:db8:1:2::/65")?
+    let v6_65_net_hi = IpAddr.parse("2001:db8:1:2:8000::/65")?
+    assert v6_65_lo.is_in_range(v6_64)
+    assert v6_65_hi.is_in_range(v6_64)
+    assert v6_65_lo.is_in_range(v6_65_net_lo)
+    assert !v6_65_hi.is_in_range(v6_65_net_lo)
+    assert v6_65_hi.is_in_range(v6_65_net_hi)
+    assert !v6_65_lo.is_in_range(v6_65_net_hi)
+    assert v6_65_lo.is_in_range(any6)
+    assert v6_65_lo.is_in_range(v6_65_lo)
+
+    // Loopback checks (entire range must be contained).
+    assert IpAddr.parse("127.0.0.1")?.is_loopback()
+    assert IpAddr.parse("127.0.0.0/8")?.is_loopback()
+    assert IpAddr.parse("127.255.255.0/24")?.is_loopback()
+    assert !IpAddr.parse("127.0.0.0/7")?.is_loopback()
+    assert !IpAddr.parse("126.255.255.255")?.is_loopback()
+    assert !IpAddr.parse("128.0.0.0")?.is_loopback()
+    assert IpAddr.parse("::1")?.is_loopback()
+    assert IpAddr.parse("::1/128")?.is_loopback()
+    assert !IpAddr.parse("::1/127")?.is_loopback()
+    assert !IpAddr.parse("::1/64")?.is_loopback()
+    assert !IpAddr.parse("::")?.is_loopback()
+
+    // Multicast checks (entire range must be contained).
+    assert IpAddr.parse("224.0.0.0/4")?.is_multicast()
+    assert IpAddr.parse("224.0.0.1")?.is_multicast()
+    assert IpAddr.parse("239.255.255.255")?.is_multicast()
+    assert !IpAddr.parse("224.0.0.0/3")?.is_multicast()
+    assert !IpAddr.parse("223.255.255.255")?.is_multicast()
+    assert !IpAddr.parse("240.0.0.0")?.is_multicast()
+    assert IpAddr.parse("ff00::/8")?.is_multicast()
+    assert IpAddr.parse("ff02::1")?.is_multicast()
+    assert IpAddr.parse("ffff:ffff::/16")?.is_multicast()
+    assert !IpAddr.parse("ff00::/7")?.is_multicast()
+    assert !IpAddr.parse("fe80::1")?.is_multicast()
+}
+
+test "decimal parse valid, boundaries, and comparisons" {
+    let z = Decimal.parse("0.0")?
+    assert z.raw == 0
+    assert z.to_canonical() == "0.0000"
+
+    let neg_z = Decimal.parse("-0.0000")?
+    assert neg_z.raw == 0
+    assert neg_z == z
+    assert neg_z.to_canonical() == "0.0000"
+
+    let a = Decimal.parse("1.23")?
+    assert a.raw == 12_300
+    assert a.to_canonical() == "1.2300"
+
+    let tiny_neg = Decimal.parse("-0.0001")?
+    assert tiny_neg.raw == -1
+    assert tiny_neg.to_canonical() == "-0.0001"
+
+    let max_d = Decimal.parse("922337203685477.5807")?
+    assert max_d.raw == std.i64.MAX
+    assert max_d.to_canonical() == "922337203685477.5807"
+    assert Decimal.parse(max_d.to_canonical())? == max_d
+
+    let min_d = Decimal.parse("-922337203685477.5808")?
+    assert min_d.raw == std.i64.MIN
+    assert min_d.to_canonical() == "-922337203685477.5808"
+    assert Decimal.parse(min_d.to_canonical())? == min_d
+
+    assert min_d.less_than(tiny_neg)
+    assert tiny_neg.less_than(z)
+    assert z.less_than(a)
+    assert a.less_than(max_d)
+    assert !a.less_than(a)
+    assert a.less_than_or_equal(a)
+    assert a.greater_than_or_equal(a)
+    assert !a.greater_than(a)
+    assert max_d.greater_than(min_d)
+    assert max_d.greater_than_or_equal(min_d)
+}
+
+test "decimal parse rejects invalid and overflow" {
+    assert extt_parse_dec_fails("")
+    assert extt_parse_dec_fails("-")
+    assert extt_parse_dec_fails(".")
+    assert extt_parse_dec_fails("-.")
+    assert extt_parse_dec_fails("123")
+    assert extt_parse_dec_fails("-123")
+    assert extt_parse_dec_fails("1.")
+    assert extt_parse_dec_fails(".5")
+    assert extt_parse_dec_fails("-.5")
+    assert extt_parse_dec_fails("1.23456")
+    assert extt_parse_dec_fails("+1.0")
+    assert extt_parse_dec_fails(" 1.0")
+    assert extt_parse_dec_fails("1.0 ")
+    assert extt_parse_dec_fails("--1.0")
+    assert extt_parse_dec_fails("1.2.3")
+    assert extt_parse_dec_fails("1_000.0")
+    assert extt_parse_dec_fails("1e2")
+    assert extt_parse_dec_fails("922337203685477.5808")
+    assert extt_parse_dec_fails("-922337203685477.5809")
+    assert extt_parse_dec_fails("922337203685478.0")
+    assert extt_parse_dec_fails("-922337203685478.0")
+    assert extt_parse_dec_fails("999999999999999999999999.0")
+    assert extt_parse_dec_fails("1.é")
+}
+
+test "prop ipaddr canonical round-trip and reflexivity" (seed: u64, mut t: std.Tape) {
+    let a = if t.bool() { extt_draw_ipv4(mut t) } else { extt_draw_ipv6(mut t) }
+    let s = a.to_canonical()
+    let parsed = IpAddr.parse(s)?
+    assert parsed == a
+    assert a.is_in_range(a)
+}
+
+test "prop ipaddr range transitivity and /0 universal containment" (seed: u64, mut t: std.Tape) {
+    let is_v6 = t.bool()
+    let a = if is_v6 { extt_draw_ipv6(mut t) } else { extt_draw_ipv4(mut t) }
+    let p_b = t.uint_span(0, a.prefix.to_u64()).to_u8()
+    let p_c = t.uint_span(0, p_b.to_u64()).to_u8()
+    let b = IpAddr { is_v6: a.is_v6, hi: a.hi, lo: a.lo, prefix: p_b }
+    let c = IpAddr { is_v6: a.is_v6, hi: a.hi, lo: a.lo, prefix: p_c }
+    assert a.is_in_range(b)
+    assert b.is_in_range(c)
+    assert a.is_in_range(c)
+    let any = IpAddr { is_v6, hi: 0, lo: 0, prefix: 0 }
+    assert a.is_in_range(any)
+}
+
+test "prop decimal canonical round-trip and total order" (seed: u64, mut t: std.Tape) {
+    let raw_a = t.int_span(std.i64.MIN, std.i64.MAX)
+    let raw_b = t.int_span(std.i64.MIN, std.i64.MAX)
+    let a = Decimal { raw: raw_a }
+    let b = Decimal { raw: raw_b }
+    assert Decimal.parse(a.to_canonical())? == a
+    assert Decimal.parse(b.to_canonical())? == b
+    assert a.less_than(b) == b.greater_than(a)
+    assert a.less_than_or_equal(b) == b.greater_than_or_equal(a)
+    assert a.less_than_or_equal(b) == (a.less_than(b) || a == b)
+    assert a.less_than(b) || a == b || a.greater_than(b)
+}

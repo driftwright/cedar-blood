@@ -1,0 +1,72 @@
+// PhotoFlash Cedar 4.x human-readable schema matching `photoflash.cedar`.
+
+namespace PhotoFlash {
+    type RequestNetwork = {
+        source_ip: ipaddr,
+        authenticated: Bool,
+    };
+
+    entity Account = {
+        owner: User,
+        admins: Set<User>,
+        suspended: Bool,
+    };
+
+    entity UserGroup;
+
+    entity User in [UserGroup] = {
+        department: String,
+        jobLevel: Long,
+        suspended: Bool,
+    };
+
+    entity Album in [Account, Album] = {
+        account: Account,
+        owner: User,
+        private: Bool,
+    };
+
+    entity Photo in [Account, Album] = {
+        account: Account,
+        owner: User,
+        filename: String,
+        private: Bool,
+        labels: Set<String>,
+        sharedWith?: Set<User>,
+    };
+
+    action viewPhoto appliesTo {
+        principal: [User],
+        resource: [Photo],
+        context: {
+            network: RequestNetwork,
+            quality_score?: decimal,
+        }
+    };
+
+    action editPhoto, deletePhoto appliesTo {
+        principal: [User],
+        resource: [Photo],
+        context: {
+            network: RequestNetwork,
+        }
+    };
+
+    action listPhotos appliesTo {
+        principal: [User],
+        resource: [Album],
+        context: {
+            network: RequestNetwork,
+        }
+    };
+
+    action uploadPhoto appliesTo {
+        principal: [User],
+        resource: [Album],
+        context: {
+            network: RequestNetwork,
+            filetype: String,
+            filesize_mb: Long,
+        }
+    };
+}

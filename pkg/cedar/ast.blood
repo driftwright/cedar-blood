@@ -1,0 +1,179 @@
+namespace cedar
+
+/// Policy effect: `permit` or `forbid`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Effect {
+    Permit
+    Forbid
+}
+
+/// Condition clause kind: `when` or `unless`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ConditionKind {
+    When
+    Unless
+}
+
+/// Template slot kind: `?principal` or `?resource`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SlotId {
+    Principal
+    Resource
+}
+
+/// Built-in request variable.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Var {
+    Principal
+    Action
+    Resource
+    Context
+}
+
+/// Binary operator in Cedar expressions.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum BinaryOp {
+    Or
+    And
+    Eq
+    Neq
+    Lt
+    Lte
+    Gt
+    Gte
+    In
+    Add
+    Sub
+    Mul
+}
+
+/// Unary operator in Cedar expressions.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum UnaryOp {
+    Not
+    Neg
+}
+
+/// Qualified Cedar name path such as `User` or `App::Auth::Photo`.
+@derive(Eq, Show)
+pub struct Path {
+    pub namespaces: Vec<str>
+    pub basename: str
+}
+
+pub fn Path.single(name: str) -> Path {
+    Path { namespaces: [], basename: name.clone() }
+}
+
+/// Cedar entity identifier such as `User::"alice"` or `App::Photo::"vacation.jpg"`.
+@derive(Eq, Show)
+pub struct EntityUid {
+    pub entity_type: Path
+    pub id: str
+}
+
+/// Scope target: either a concrete `EntityUid` or a template slot (`?principal` / `?resource`).
+@derive(Eq, Show)
+pub enum EntityOrSlot {
+    Entity(EntityUid)
+    Slot(SlotId)
+}
+
+/// Principal scope constraint inside `permit(...)` / `forbid(...)`.
+@derive(Eq, Show)
+pub enum PrincipalConstraint {
+    Any
+    Eq(EntityOrSlot)
+    In(EntityOrSlot)
+    Is(Path)
+    IsIn { entity_type: Path, target: EntityOrSlot }
+}
+
+/// Action scope constraint inside `permit(...)` / `forbid(...)`.
+@derive(Eq, Show)
+pub enum ActionConstraint {
+    Any
+    Eq(EntityUid)
+    In(EntityUid)
+    InSet(Vec<EntityUid>)
+}
+
+/// Resource scope constraint inside `permit(...)` / `forbid(...)`.
+@derive(Eq, Show)
+pub enum ResourceConstraint {
+    Any
+    Eq(EntityOrSlot)
+    In(EntityOrSlot)
+    Is(Path)
+    IsIn { entity_type: Path, target: EntityOrSlot }
+}
+
+/// Policy annotation such as `@id("allow-read")` or `@advice`.
+@derive(Eq, Show)
+pub struct Annotation {
+    pub key: str
+    pub value: Option<str>
+    pub span: Span
+}
+
+/// Single element of a `like` pattern: literal text or `*` wildcard.
+@derive(Eq, Show)
+pub enum PatternElem {
+    Literal(str)
+    Wildcard
+}
+
+/// Key-value pair inside a record literal `{ k: expr }`.
+@derive(Eq, Show)
+pub struct RecordEntry {
+    pub key: str
+    pub value: Expr
+}
+
+/// Cedar expression AST node.
+@derive(Eq, Show)
+pub enum Expr {
+    BoolLit(bool)
+    IntLit(i64)
+    StrLit(str)
+    Var(Var)
+    Slot(SlotId)
+    EntityUid(EntityUid)
+    If { cond: Box<Expr>, then_expr: Box<Expr>, else_expr: Box<Expr> }
+    Binary { op: BinaryOp, lhs: Box<Expr>, rhs: Box<Expr> }
+    Unary { op: UnaryOp, expr: Box<Expr> }
+    Has { target: Box<Expr>, attrs: Vec<str> }
+    Like { target: Box<Expr>, pattern: Vec<PatternElem> }
+    Is { target: Box<Expr>, entity_type: Path, in_entity: Option<Box<Expr>> }
+    GetAttr { target: Box<Expr>, attr: str }
+    Call { func: Path, args: Vec<Expr> }
+    MethodCall { receiver: Box<Expr>, method: str, args: Vec<Expr> }
+    Set(Vec<Expr>)
+    Record(Vec<RecordEntry>)
+}
+
+/// A `when { ... }` or `unless { ... }` guard clause.
+@derive(Eq, Show)
+pub struct Condition {
+    pub kind: ConditionKind
+    pub body: Expr
+    pub span: Span
+}
+
+/// A single Cedar policy statement.
+@derive(Eq, Show)
+pub struct Policy {
+    pub annotations: Vec<Annotation>
+    pub effect: Effect
+    pub principal: PrincipalConstraint
+    pub action: ActionConstraint
+    pub resource: ResourceConstraint
+    pub conditions: Vec<Condition>
+    pub span: Span
+}
+
+/// A parsed collection of Cedar policies from a `.cedar` source file.
+@derive(Eq, Show)
+pub struct PolicySet {
+    pub policies: Vec<Policy>
+}

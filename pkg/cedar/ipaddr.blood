@@ -1,0 +1,403 @@
+namespace cedar
+
+/// Error raised when parsing or validating a Cedar extension value (`ip`, `decimal`).
+@derive(Eq, Show)
+pub struct ExtError {
+    pub message: str
+}
+
+pub fn ExtError.new(msg: str) -> ExtError {
+    ExtError { message: msg.clone() }
+}
+
+/// Cedar `ipaddr` extension value representing an IPv4 or IPv6 address or CIDR range.
+///
+/// For IPv4: `is_v6 = false`, `hi = 0`, `lo` holds the 32-bit address in its low 32 bits,
+/// and `prefix` is in `0..=32` (default `32`).
+/// For IPv6: `is_v6 = true`, `hi` holds the top 64 bits, `lo` holds the bottom 64 bits,
+/// and `prefix` is in `0..=128` (default `128`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct IpAddr {
+    pub is_v6: bool
+    pub hi: u64
+    pub lo: u64
+    pub prefix: u8
+}
+
+priv fn ip_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn ip_hex_val(b: u8) -> u64 fails { ExtError } {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u64()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_u64() + 10
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A').to_u64() + 10
+    } else {
+        fail ExtError.new("invalid hex digit in IPv6 address")
+    }
+}
+
+priv fn ip_parse_v4_span(s: str, start: u64, end: u64) -> u64 fails { ExtError } {
+    let pos: u64 = start
+    let out: u64 = 0
+    for part in 0..4 {
+        if part > 0 {
+            if pos >= end || s.byte(pos) != '.' {
+                fail ExtError.new("invalid IPv4 address")
+            }
+            pos += 1
+        }
+        if pos >= end {
+            fail ExtError.new("invalid IPv4 address")
+        }
+        let d_start = pos
+        let val: u64 = 0
+        while pos < end && ip_is_digit(s.byte(pos)) {
+            let d: u64 = (s.byte(pos) - '0').to_u64()
+            val = val * 10 + d
+            if val > 255 {
+                fail ExtError.new("IPv4 octet out of range")
+            }
+            pos += 1
+        }
+        let d_len = pos - d_start
+        if d_len == 0 {
+            fail ExtError.new("empty IPv4 octet")
+        }
+        if d_len > 1 && s.byte(d_start) == '0' {
+            fail ExtError.new("leading zero in IPv4 octet")
+        }
+        out = (out << 8) | val
+    }
+    if pos != end {
+        fail ExtError.new("trailing characters in IPv4 address")
+    }
+    out
+}
+
+priv fn ip_parse_hex_group(s: str, start: u64, end: u64) -> u16 fails { ExtError } {
+    let n = end - start
+    if n == 0 || n > 4 {
+        fail ExtError.new("invalid IPv6 hex group length")
+    }
+    let val: u64 = 0
+    for i in start..end {
+        let d = ip_hex_val(s.byte(i))?
+        val = (val << 4) | d
+    }
+    val.to_u16()
+}
+
+priv fn ip_parse_v6_side(s: str, start: u64, end: u64, allow_v4: bool) -> Vec<u16> fails { ExtError } {
+    let groups: Vec<u16> = []
+    if start == end {
+        return groups
+    }
+    if s.byte(start) == ':' || s.byte(end - 1) == ':' {
+        fail ExtError.new("invalid colon placement in IPv6 address")
+    }
+    let pos = start
+    while pos < end {
+        let tok_start = pos
+        let has_dot = false
+        while pos < end && s.byte(pos) != ':' {
+            if s.byte(pos) == '.' {
+                has_dot = true
+            }
+            pos += 1
+        }
+        let tok_end = pos
+        let is_last = pos == end
+        if has_dot {
+            if !allow_v4 || !is_last {
+                fail ExtError.new("embedded IPv4 must be the final segment of an IPv6 address")
+            }
+            let v4 = ip_parse_v4_span(s, tok_start, tok_end)?
+            groups.push(((v4 >> 16) & 0xFFFF).to_u16())
+            groups.push((v4 & 0xFFFF).to_u16())
+        } else {
+            let g = ip_parse_hex_group(s, tok_start, tok_end)?
+            groups.push(g)
+        }
+        if pos < end {
+            pos += 1
+        }
+    }
+    groups
+}
+
+priv fn ip_parse_v6_span(s: str, start: u64, end: u64) -> (u64, u64) fails { ExtError } {
+    let dc_pos: Option<u64> = .None
+    let i = start
+    while i + 1 < end {
+        if s.byte(i) == ':' && s.byte(i + 1) == ':' {
+            if dc_pos is .Some(_) {
+                fail ExtError.new("multiple '::' in IPv6 address")
+            }
+            if i + 2 < end && s.byte(i + 2) == ':' {
+                fail ExtError.new("invalid ':::' in IPv6 address")
+            }
+            dc_pos = .Some(i)
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let all: Vec<u16> = Vec.with_capacity<u16>(8)
+    if dc_pos is .Some(dp) {
+        let left = ip_parse_v6_side(s, start, dp, false)?
+        let right = ip_parse_v6_side(s, dp + 2, end, true)?
+        let total = left.len() + right.len()
+        if total >= 8 {
+            fail ExtError.new("too many groups in compressed IPv6 address")
+        }
+        let zeros = 8 - total
+        for g in left {
+            all.push(g)
+        }
+        for _ in 0..zeros {
+            all.push(0)
+        }
+        for g in right {
+            all.push(g)
+        }
+    } else {
+        let groups = ip_parse_v6_side(s, start, end, true)?
+        if groups.len() != 8 {
+            fail ExtError.new("expected 8 groups in IPv6 address")
+        }
+        for g in groups {
+            all.push(g)
+        }
+    }
+    let hi: u64 = (all[0].to_u64() << 48)
+        | (all[1].to_u64() << 32)
+        | (all[2].to_u64() << 16)
+        | all[3].to_u64()
+    let lo: u64 = (all[4].to_u64() << 48)
+        | (all[5].to_u64() << 32)
+        | (all[6].to_u64() << 16)
+        | all[7].to_u64()
+    (hi, lo)
+}
+
+priv fn ip_parse_prefix(s: str, start: u64, end: u64, max_prefix: u8) -> u8 fails { ExtError } {
+    let n = end - start
+    if n == 0 {
+        fail ExtError.new("empty CIDR prefix")
+    }
+    if n > 1 && s.byte(start) == '0' {
+        fail ExtError.new("leading zero in CIDR prefix")
+    }
+    let val: u64 = 0
+    for i in start..end {
+        let b = s.byte(i)
+        if !ip_is_digit(b) {
+            fail ExtError.new("invalid character in CIDR prefix")
+        }
+        val = val * 10 + (b - '0').to_u64()
+        if val > max_prefix.to_u64() {
+            fail ExtError.new("CIDR prefix out of range")
+        }
+    }
+    val.to_u8()
+}
+
+/// Parse an IPv4 or IPv6 address with optional `/prefix` CIDR suffix.
+pub fn IpAddr.parse(s: str) -> IpAddr fails { ExtError } {
+    if s.len() == 0 {
+        fail ExtError.new("empty IP address")
+    }
+    let slash_pos: Option<u64> = .None
+    let has_colon = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '/' {
+            if slash_pos is .Some(_) {
+                fail ExtError.new("multiple '/' in IP address")
+            }
+            slash_pos = .Some(i)
+        } else if b == ':' && slash_pos is .None {
+            has_colon = true
+        }
+    }
+    let addr_end = match slash_pos {
+        .Some(p) => p
+        .None => s.len()
+    }
+    if addr_end == 0 {
+        fail ExtError.new("empty IP address")
+    }
+    if has_colon {
+        let pair = ip_parse_v6_span(s, 0, addr_end)?
+        let prefix: u8 = match slash_pos {
+            .Some(p) => ip_parse_prefix(s, p + 1, s.len(), 128)?
+            .None => 128
+        }
+        IpAddr { is_v6: true, hi: pair.0, lo: pair.1, prefix }
+    } else {
+        let lo = ip_parse_v4_span(s, 0, addr_end)?
+        let prefix: u8 = match slash_pos {
+            .Some(p) => ip_parse_prefix(s, p + 1, s.len(), 32)?
+            .None => 32
+        }
+        IpAddr { is_v6: false, hi: 0, lo, prefix }
+    }
+}
+
+/// Returns `true` if `a` is an IPv4 address or range.
+pub fn IpAddr.is_ipv4(a: IpAddr) -> bool {
+    !a.is_v6
+}
+
+/// Returns `true` if `a` is an IPv6 address or range.
+pub fn IpAddr.is_ipv6(a: IpAddr) -> bool {
+    a.is_v6
+}
+
+/// Returns `true` if `a` is completely contained in the IP range `b`.
+pub fn IpAddr.is_in_range(a: IpAddr, b: IpAddr) -> bool {
+    if a.is_v6 != b.is_v6 {
+        return false
+    }
+    if a.prefix < b.prefix {
+        return false
+    }
+    if b.prefix == 0 {
+        return true
+    }
+    if !a.is_v6 {
+        if b.prefix > 32 {
+            return false
+        }
+        let shift: u64 = 32 - b.prefix.to_u64()
+        let mask_a: u64 = (a.lo & 0xFFFF_FFFF) >> shift
+        let mask_b: u64 = (b.lo & 0xFFFF_FFFF) >> shift
+        mask_a == mask_b
+    } else {
+        if b.prefix > 128 {
+            return false
+        }
+        if b.prefix <= 64 {
+            let shift: u64 = 64 - b.prefix.to_u64()
+            (a.hi >> shift) == (b.hi >> shift)
+        } else {
+            if a.hi != b.hi {
+                return false
+            }
+            let shift: u64 = 128 - b.prefix.to_u64()
+            (a.lo >> shift) == (b.lo >> shift)
+        }
+    }
+}
+
+/// Returns `true` if the entire address/range `a` is contained in the loopback range
+/// (`127.0.0.0/8` for IPv4, `::1/128` for IPv6).
+pub fn IpAddr.is_loopback(a: IpAddr) -> bool {
+    if a.is_v6 {
+        let lb = IpAddr { is_v6: true, hi: 0, lo: 1, prefix: 128 }
+        IpAddr.is_in_range(a, lb)
+    } else {
+        let lb = IpAddr { is_v6: false, hi: 0, lo: 0x7F00_0000, prefix: 8 }
+        IpAddr.is_in_range(a, lb)
+    }
+}
+
+/// Returns `true` if the entire address/range `a` is contained in the multicast range
+/// (`224.0.0.0/4` for IPv4, `ff00::/8` for IPv6).
+pub fn IpAddr.is_multicast(a: IpAddr) -> bool {
+    if a.is_v6 {
+        let mc = IpAddr { is_v6: true, hi: 0xFF00_0000_0000_0000, lo: 0, prefix: 8 }
+        IpAddr.is_in_range(a, mc)
+    } else {
+        let mc = IpAddr { is_v6: false, hi: 0, lo: 0xE000_0000, prefix: 4 }
+        IpAddr.is_in_range(a, mc)
+    }
+}
+
+priv fn ip_push_hex_u16(mut out: std.bytes.Bytes, v: u16) {
+    if v == 0 {
+        out.push_byte('0')
+        return
+    }
+    let started = false
+    for idx in 0..4 {
+        let shift: u64 = (3 - idx) * 4
+        let nib: u8 = ((v.to_u64() >> shift) & 0xF).to_u8()
+        if nib != 0 || started {
+            started = true
+            let ch: u8 = if nib < 10 { '0' + nib } else { 'a' + (nib - 10) }
+            out.push_byte(ch)
+        }
+    }
+}
+
+/// Format an `IpAddr` into canonical dotted-quad IPv4 or RFC 5952 compressed IPv6,
+/// omitting `/32` (IPv4) or `/128` (IPv6) host prefixes.
+pub fn IpAddr.to_canonical(a: IpAddr) -> str {
+    let out = std.bytes.Bytes.new()
+    if !a.is_v6 {
+        out.push_u64((a.lo >> 24) & 0xFF)
+        out.push_byte('.')
+        out.push_u64((a.lo >> 16) & 0xFF)
+        out.push_byte('.')
+        out.push_u64((a.lo >> 8) & 0xFF)
+        out.push_byte('.')
+        out.push_u64(a.lo & 0xFF)
+        if a.prefix != 32 {
+            out.push_byte('/')
+            out.push_u64(a.prefix.to_u64())
+        }
+        return out.to_str() ?? "0.0.0.0"
+    }
+    let groups: [u16; 8] = [
+        ((a.hi >> 48) & 0xFFFF).to_u16(),
+        ((a.hi >> 32) & 0xFFFF).to_u16(),
+        ((a.hi >> 16) & 0xFFFF).to_u16(),
+        (a.hi & 0xFFFF).to_u16(),
+        ((a.lo >> 48) & 0xFFFF).to_u16(),
+        ((a.lo >> 32) & 0xFFFF).to_u16(),
+        ((a.lo >> 16) & 0xFFFF).to_u16(),
+        (a.lo & 0xFFFF).to_u16()
+    ]
+    let best_start: u64 = 8
+    let best_len: u64 = 0
+    let cur_start: u64 = 0
+    let cur_len: u64 = 0
+    for i in 0..8 {
+        if groups[i] == 0 {
+            if cur_len == 0 {
+                cur_start = i
+            }
+            cur_len += 1
+            if cur_len > best_len {
+                best_start = cur_start
+                best_len = cur_len
+            }
+        } else {
+            cur_len = 0
+        }
+    }
+    let use_compress = best_len >= 2
+    let i: u64 = 0
+    while i < 8 {
+        if use_compress && i == best_start {
+            out.push_str("::")
+            i += best_len
+        } else {
+            if i > 0 && !(use_compress && i == best_start + best_len) {
+                out.push_byte(':')
+            }
+            ip_push_hex_u16(mut out, groups[i])
+            i += 1
+        }
+    }
+    if a.prefix != 128 {
+        out.push_byte('/')
+        out.push_u64(a.prefix.to_u64())
+    }
+    out.to_str() ?? "::"
+}

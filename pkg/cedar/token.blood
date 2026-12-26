@@ -1,0 +1,104 @@
+namespace cedar
+
+/// Lexical token kind for Cedar 4.x policy syntax.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TokenKind {
+    // Reserved keywords
+    KwTrue
+    KwFalse
+    KwIf
+    KwThen
+    KwElse
+    KwIn
+    KwIs
+    KwHas
+    KwLike
+
+    // Identifiers and literals
+    Ident
+    IntLit
+    StrLit
+
+    // Delimiters and punctuation
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Comma
+    Semi
+    Colon
+    ColonColon
+    Dot
+    At
+    Question
+
+    // Operators
+    EqEq
+    BangEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    AndAnd
+    OrOr
+    Bang
+    Plus
+    Minus
+    Star
+
+    Eof
+}
+
+/// A single lexical token with its byte span and source slice.
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub span: Span
+    pub text: str
+}
+
+/// Human-readable description of a token kind for diagnostics.
+pub fn TokenKind.describe(k: TokenKind) -> str {
+    match k {
+        .KwTrue => "`true`"
+        .KwFalse => "`false`"
+        .KwIf => "`if`"
+        .KwThen => "`then`"
+        .KwElse => "`else`"
+        .KwIn => "`in`"
+        .KwIs => "`is`"
+        .KwHas => "`has`"
+        .KwLike => "`like`"
+        .Ident => "identifier"
+        .IntLit => "integer literal"
+        .StrLit => "string literal"
+        .LParen => "`(`"
+        .RParen => "`)`"
+        .LBrace => "`{`"
+        .RBrace => "`}`"
+        .LBracket => "`[`"
+        .RBracket => "`]`"
+        .Comma => "`,`"
+        .Semi => "`;`"
+        .Colon => "`:`"
+        .ColonColon => "`::`"
+        .Dot => "`.`"
+        .At => "`@`"
+        .Question => "`?`"
+        .EqEq => "`==`"
+        .BangEq => "`!=`"
+        .Lt => "`<`"
+        .LtEq => "`<=`"
+        .Gt => "`>`"
+        .GtEq => "`>=`"
+        .AndAnd => "`&&`"
+        .OrOr => "`||`"
+        .Bang => "`!`"
+        .Plus => "`+`"
+        .Minus => "`-`"
+        .Star => "`*`"
+        .Eof => "end of input"
+    }
+}

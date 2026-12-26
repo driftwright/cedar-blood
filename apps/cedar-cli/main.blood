@@ -1,0 +1,116 @@
+namespace cedar.cli
+
+priv fn usage() -> str {
+    "cedar-blood CLI (v0.1.0)\n\nUsage:\n  cedar-cli check <file.cedar> [--schema <file.cedarschema>]\n  cedar-cli fmt <file.cedar>\n  cedar-cli ast <file.cedar>\n  cedar-cli schema <file.cedarschema>\n"
+}
+
+priv fn read_file_or_report(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: could not read `$path`")
+            return .None
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: `$path` is not valid UTF-8")
+            return .None
+        }
+    }
+    .Some(move text)
+}
+
+priv fn format_finding(src: str, f: cedar.LintFinding) -> str {
+    let lc = cedar.line_col(src, f.span.start)
+    let sev = if f.severity == .Error { "error" } else { "warning" }
+    "$sev[${std.text.show(f.code)}] at ${lc.line}:${lc.col} (policy #${f.policy_index}): ${f.message}"
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("error: failed to write to stdout")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        write_stdout(usage())
+        return if args.len() == 0 { 0 } else { 2 }
+    }
+    let cmd = args[0]
+    let path = args[1]
+
+    if cmd == "schema" {
+        let .Some(src) = read_file_or_report(path) else { return 1 }
+        let schema = cedar.parse_schema(src) catch {
+            err => {
+                std.sys.Stdio.eprintln(cedar.format_error(src, err))
+                return 1
+            }
+        }
+        let ent_count: u64 = 0
+        let act_count: u64 = 0
+        let typ_count: u64 = 0
+        for ns in schema.namespaces {
+            ent_count += ns.entity_types.len()
+            act_count += ns.actions.len()
+            typ_count += ns.common_types.len()
+        }
+        write_stdout(
+            "ok: schema parsed (${schema.namespaces.len()} namespace(s), $ent_count entity type(s), $act_count action(s), $typ_count common type(s))\n",
+        )
+        return 0
+    }
+
+    let .Some(src) = read_file_or_report(path) else { return 1 }
+    let set = cedar.parse_policy_set(src) catch {
+        err => {
+            std.sys.Stdio.eprintln(cedar.format_error(src, err))
+            return 1
+        }
+    }
+
+    if cmd == "check" {
+        let findings: Vec<cedar.LintFinding> = if args.len() >= 4 && args[2] == "--schema" {
+            let schema_path = args[3]
+            let .Some(schema_src) = read_file_or_report(schema_path) else { return 1 }
+            let schema = cedar.parse_schema(schema_src) catch {
+                err => {
+                    std.sys.Stdio.eprintln(cedar.format_error(schema_src, err))
+                    return 1
+                }
+            }
+            cedar.validate_policies(set, schema)
+        } else {
+            cedar.lint_policies(set)
+        }
+
+        let err_count: u64 = 0
+        let warn_count: u64 = 0
+        for f in findings {
+            std.sys.Stdio.eprintln(format_finding(src, f))
+            if f.severity == .Error { err_count += 1 } else { warn_count += 1 }
+        }
+        let count = set.policies.len()
+        if err_count > 0 {
+            std.sys.Stdio.eprintln("failed: $err_count error(s), $warn_count warning(s) in $count policy(s)")
+            return 1
+        }
+        write_stdout("ok: $count policy(s) checked ($warn_count warning(s)) in $path\n")
+        return 0
+    }
+
+    if cmd == "fmt" {
+        let formatted = cedar.format_policy_set(set)
+        write_stdout(formatted)
+        return 0
+    }
+
+    if cmd == "ast" {
+        write_stdout("${std.text.show(set)}\n")
+        return 0
+    }
+
+    std.sys.Stdio.eprintln("error: unknown command `$cmd`")
+    write_stdout(usage())
+    2
+}

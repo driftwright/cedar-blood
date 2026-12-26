@@ -1,0 +1,1042 @@
+namespace cedar
+
+/// A Cedar schema type expression.
+@derive(Eq, Show)
+pub enum SchemaType {
+    Bool
+    Long
+    String
+    Extension(str)
+    EntityRef(Path)
+    Set(Box<SchemaType>)
+    Record(Vec<AttrDecl>)
+    TypeRef(Path)
+}
+
+/// An attribute declaration inside a record type, entity shape, or action context.
+@derive(Eq, Show)
+pub struct AttrDecl {
+    pub name: str
+    pub optional: bool
+    pub ty: SchemaType
+}
+
+/// An entity type declaration in a Cedar schema.
+@derive(Eq, Show)
+pub struct EntityTypeDecl {
+    pub name: str
+    pub member_of: Vec<Path>
+    pub attrs: Vec<AttrDecl>
+    pub tags: Option<SchemaType>
+}
+
+/// Principal, resource, and context specification for an action.
+@derive(Eq, Show)
+pub struct AppliesTo {
+    pub principal_types: Vec<Path>
+    pub resource_types: Vec<Path>
+    pub context_attrs: Vec<AttrDecl>
+}
+
+/// An action declaration in a Cedar schema.
+@derive(Eq, Show)
+pub struct ActionDecl {
+    pub name: str
+    pub member_of: Vec<EntityUid>
+    pub applies_to: Option<AppliesTo>
+}
+
+/// A named common type alias (`type Name = ...;`) in a Cedar schema.
+@derive(Eq, Show)
+pub struct CommonTypeDecl {
+    pub name: str
+    pub ty: SchemaType
+}
+
+/// A namespace block (or empty root namespace) in a Cedar schema.
+@derive(Eq, Show)
+pub struct NamespaceDecl {
+    pub name: Vec<str>
+    pub entity_types: Vec<EntityTypeDecl>
+    pub actions: Vec<ActionDecl>
+    pub common_types: Vec<CommonTypeDecl>
+}
+
+/// A parsed Cedar 4.x human-readable `.cedarschema` document.
+@derive(Eq, Show)
+pub struct Schema {
+    pub namespaces: Vec<NamespaceDecl>
+}
+
+// ============================================================================
+// Private schema lexer (handles `=` and schema punctuation without modifying token.blood)
+// ============================================================================
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum SchTokKind {
+    Ident
+    StrLit
+    Eq
+    ColonColon
+    Colon
+    Comma
+    Semi
+    Question
+    Lt
+    Gt
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    LParen
+    RParen
+    At
+    Eof
+}
+
+@derive(Eq, Show)
+priv struct SchToken {
+    kind: SchTokKind
+    span: Span
+    text: str
+}
+
+priv fn sch_tok_describe(k: SchTokKind) -> str {
+    match k {
+        .Ident => "identifier"
+        .StrLit => "string literal"
+        .Eq => "`=`"
+        .ColonColon => "`::`"
+        .Colon => "`:`"
+        .Comma => "`,`"
+        .Semi => "`;`"
+        .Question => "`?`"
+        .Lt => "`<`"
+        .Gt => "`>`"
+        .LBrace => "`{`"
+        .RBrace => "`}`"
+        .LBracket => "`[`"
+        .RBracket => "`]`"
+        .LParen => "`(`"
+        .RParen => "`)`"
+        .At => "`@`"
+        .Eof => "end of input"
+    }
+}
+
+priv fn sch_is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12
+}
+
+priv fn sch_is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn sch_is_ident_cont(c: u8) -> bool {
+    sch_is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn sch_lex(src: str) -> Vec<SchToken> fails { ParseError } {
+    let tokens: Vec<SchToken> = []
+    let n = src.len()
+    let i: u64 = 0
+
+    while i < n {
+        let c = src.byte(i)
+
+        if sch_is_ws(c) {
+            i += 1
+            continue
+        }
+
+        // Line comment: // ... \n
+        if c == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+            }
+            continue
+        }
+
+        // Block comment check (not valid in Cedar)
+        if c == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            fail ParseError.new(
+                .UnexpectedChar,
+                Span.new(i, i + 2),
+                "Cedar schemas do not support `/* ... */` block comments; use `//` line comments",
+            )
+        }
+
+        // Identifiers
+        if sch_is_ident_start(c) {
+            let start = i
+            i += 1
+            while i < n && sch_is_ident_cont(src.byte(i)) {
+                i += 1
+            }
+            let slice: view str = src[start..i]
+            tokens.push(SchToken { kind: .Ident, span: Span.new(start, i), text: slice.to_owned() })
+            continue
+        }
+
+        // String literal
+        if c == '"' {
+            let start = i
+            i += 1
+            let closed = false
+            while i < n {
+                let b = src.byte(i)
+                if b == '\\' {
+                    if i + 1 >= n {
+                        fail ParseError.new(
+                            .UnterminatedString,
+                            Span.new(start, n),
+                            "unterminated string literal after escape in schema",
+                        )
+                    }
+                    i += 2
+                } else if b == '"' {
+                    let inner: view str = src[(start + 1)..i]
+                    i += 1
+                    tokens.push(SchToken {
+                        kind: .StrLit,
+                        span: Span.new(start, i),
+                        text: inner.to_owned(),
+                    })
+                    closed = true
+                    break
+                } else if b == '\n' || b == '\r' {
+                    fail ParseError.new(
+                        .UnterminatedString,
+                        Span.new(start, i),
+                        "unterminated string literal before newline in schema",
+                    )
+                } else {
+                    i += 1
+                }
+            }
+            if !closed {
+                fail ParseError.new(
+                    .UnterminatedString,
+                    Span.new(start, n),
+                    "unterminated string literal in schema",
+                )
+            }
+            continue
+        }
+
+        // `::`
+        if c == ':' && i + 1 < n && src.byte(i + 1) == ':' {
+            tokens.push(SchToken { kind: .ColonColon, span: Span.new(i, i + 2), text: "::" })
+            i += 2
+            continue
+        }
+
+        let start = i
+        i += 1
+        match c {
+            '=' => tokens.push(SchToken { kind: .Eq, span: Span.new(start, i), text: "=" })
+            ':' => tokens.push(SchToken { kind: .Colon, span: Span.new(start, i), text: ":" })
+            ',' => tokens.push(SchToken { kind: .Comma, span: Span.new(start, i), text: "," })
+            ';' => tokens.push(SchToken { kind: .Semi, span: Span.new(start, i), text: ";" })
+            '?' => tokens.push(SchToken { kind: .Question, span: Span.new(start, i), text: "?" })
+            '<' => tokens.push(SchToken { kind: .Lt, span: Span.new(start, i), text: "<" })
+            '>' => tokens.push(SchToken { kind: .Gt, span: Span.new(start, i), text: ">" })
+            '{' => tokens.push(SchToken { kind: .LBrace, span: Span.new(start, i), text: "{" })
+            '}' => tokens.push(SchToken { kind: .RBrace, span: Span.new(start, i), text: "}" })
+            '[' => tokens.push(SchToken { kind: .LBracket, span: Span.new(start, i), text: "[" })
+            ']' => tokens.push(SchToken { kind: .RBracket, span: Span.new(start, i), text: "]" })
+            '(' => tokens.push(SchToken { kind: .LParen, span: Span.new(start, i), text: "(" })
+            ')' => tokens.push(SchToken { kind: .RParen, span: Span.new(start, i), text: ")" })
+            '@' => tokens.push(SchToken { kind: .At, span: Span.new(start, i), text: "@" })
+            _ => {
+                fail ParseError.new(
+                    .UnexpectedChar,
+                    Span.new(start, i),
+                    "unexpected character in Cedar schema",
+                )
+            }
+        }
+    }
+
+    tokens.push(SchToken { kind: .Eof, span: Span.new(n, n), text: "" })
+    tokens
+}
+
+// ============================================================================
+// Private recursive-descent schema parser
+// ============================================================================
+
+priv struct SchPendingRef {
+    ns_idx: u64
+    item_idx: u64
+    target: Path
+}
+
+priv struct SchParser {
+    tokens: Vec<SchToken>
+    pos: u64
+    pending_entity_shapes: Vec<SchPendingRef>
+    pending_action_contexts: Vec<SchPendingRef>
+}
+
+priv fn sch_peek_kind(p: SchParser) -> SchTokKind {
+    p.tokens[p.pos].kind
+}
+
+priv fn sch_peek_kind_at(p: SchParser, offset: u64) -> SchTokKind {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() { p.tokens[idx].kind } else { .Eof }
+}
+
+priv fn sch_peek_span(p: SchParser) -> Span {
+    p.tokens[p.pos].span
+}
+
+priv fn sch_peek_text(p: SchParser) -> view str {
+    p.tokens[p.pos].text
+}
+
+priv fn sch_bump(mut p: SchParser) -> SchToken {
+    let tok = p.tokens[p.pos].clone()
+    if p.pos + 1 < p.tokens.len() {
+        p.pos += 1
+    }
+    tok
+}
+
+priv fn sch_expect(mut p: SchParser, kind: SchTokKind) -> SchToken fails { ParseError } {
+    if sch_peek_kind(p) == kind {
+        return sch_bump(mut p)
+    }
+    let got = sch_peek_kind(p)
+    let span = sch_peek_span(p)
+    let err_kind = if got == .Eof { ErrorKind.UnexpectedEof } else { ErrorKind.UnexpectedToken }
+    fail ParseError.new(
+        err_kind,
+        span,
+        "expected ${sch_tok_describe(kind)}, found ${sch_tok_describe(got)}",
+    )
+}
+
+priv fn sch_expect_ident(mut p: SchParser) -> SchToken fails { ParseError } {
+    if sch_peek_kind(p) == .Ident {
+        return sch_bump(mut p)
+    }
+    let got = sch_peek_kind(p)
+    let span = sch_peek_span(p)
+    fail ParseError.new(
+        if got == .Eof { ErrorKind.UnexpectedEof } else { ErrorKind.UnexpectedToken },
+        span,
+        "expected identifier, found ${sch_tok_describe(got)}",
+    )
+}
+
+priv fn sch_expect_string(mut p: SchParser) -> str fails { ParseError } {
+    let tok = sch_expect(mut p, .StrLit)?
+    decode_string(tok.text, tok.span)?
+}
+
+priv fn sch_skip_annotations(mut p: SchParser) fails { ParseError } {
+    while sch_peek_kind(p) == .At {
+        let _ = sch_bump(mut p)
+        let _ = sch_expect_ident(mut p)?
+        if sch_peek_kind(p) == .LParen {
+            let _ = sch_bump(mut p)
+            let _ = sch_expect_string(mut p)?
+            let _ = sch_expect(mut p, .RParen)?
+        }
+    }
+}
+
+/// Parse a `Path`: `Ident ("::" Ident)*`, stopping before `::"id"`.
+priv fn sch_parse_path(mut p: SchParser) -> Path fails { ParseError } {
+    let first = sch_expect_ident(mut p)?
+    let parts: Vec<str> = [first.text]
+    while sch_peek_kind(p) == .ColonColon && sch_peek_kind_at(p, 1) == .Ident {
+        let _ = sch_bump(mut p)
+        let seg = sch_expect_ident(mut p)?
+        parts.push(seg.text)
+    }
+    let last_idx = parts.len() - 1
+    let basename = parts[last_idx].clone()
+    parts.truncate(last_idx)
+    Path { namespaces: move parts, basename }
+}
+
+/// Parse a namespace path: `Ident ("::" Ident)*`.
+priv fn sch_parse_namespace_path(mut p: SchParser) -> Vec<str> fails { ParseError } {
+    let first = sch_expect_ident(mut p)?
+    let parts: Vec<str> = [first.text]
+    while sch_peek_kind(p) == .ColonColon {
+        let _ = sch_bump(mut p)
+        let seg = sch_expect_ident(mut p)?
+        parts.push(seg.text)
+    }
+    parts
+}
+
+/// Parse an attribute or record field name (`Ident` or `StrLit`).
+priv fn sch_parse_name_or_string(mut p: SchParser) -> str fails { ParseError } {
+    let k = sch_peek_kind(p)
+    if k == .StrLit {
+        return sch_expect_string(mut p)?
+    }
+    if k == .Ident {
+        return sch_bump(mut p).text
+    }
+    fail ParseError.new(
+        if k == .Eof { ErrorKind.UnexpectedEof } else { ErrorKind.UnexpectedToken },
+        sch_peek_span(p),
+        "expected identifier or string literal, found ${sch_tok_describe(k)}",
+    )
+}
+
+/// Parse `{ attr?: Type, ... }` record attribute declarations.
+priv fn sch_parse_record_attrs(mut p: SchParser) -> Vec<AttrDecl> fails { ParseError } {
+    let _ = sch_expect(mut p, .LBrace)?
+    let attrs: Vec<AttrDecl> = []
+    let seen: Set<str> = Set.new()
+    while sch_peek_kind(p) != .RBrace {
+        sch_skip_annotations(mut p)?
+        let attr_span = sch_peek_span(p)
+        let name = sch_parse_name_or_string(mut p)?
+        if seen.contains(name) {
+            fail ParseError.new(
+                .UnexpectedToken,
+                attr_span,
+                "duplicate attribute `$name` in record type",
+            )
+        }
+        let _ = seen.insert(name.clone())
+        let optional = if sch_peek_kind(p) == .Question {
+            let _ = sch_bump(mut p)
+            true
+        } else {
+            false
+        }
+        let _ = sch_expect(mut p, .Colon)?
+        let ty = sch_parse_type(mut p)?
+        attrs.push(AttrDecl { name, optional, ty: move ty })
+        if sch_peek_kind(p) == .Comma {
+            let _ = sch_bump(mut p)
+        } else {
+            break
+        }
+    }
+    let _ = sch_expect(mut p, .RBrace)?
+    attrs
+}
+
+priv fn sch_is_cedar_builtin_ns(ns: Vec<str>) -> bool {
+    ns.is_empty() || (ns.len() == 1 && ns[0] == "__cedar")
+}
+
+/// Parse a `SchemaType`.
+priv fn sch_parse_type(mut p: SchParser) -> SchemaType fails { ParseError } {
+    if sch_peek_kind(p) == .LBrace {
+        let attrs = sch_parse_record_attrs(mut p)?
+        return .Record(move attrs)
+    }
+
+    let path = sch_parse_path(mut p)?
+    if sch_is_cedar_builtin_ns(path.namespaces) {
+        if path.basename == "Set" {
+            let _ = sch_expect(mut p, .Lt)?
+            let elem = sch_parse_type(mut p)?
+            let _ = sch_expect(mut p, .Gt)?
+            return .Set(Box.new(move elem))
+        }
+        if path.basename == "Bool" {
+            return .Bool
+        }
+        if path.basename == "Long" {
+            return .Long
+        }
+        if path.basename == "String" {
+            return .String
+        }
+        if path.basename == "ipaddr"
+            || path.basename == "decimal"
+            || path.basename == "datetime"
+            || path.basename == "duration"
+        {
+            return .Extension(path.basename)
+        }
+    }
+
+    // Initially tagged as EntityRef; post-pass rewrites references to declared common types to TypeRef.
+    .EntityRef(move path)
+}
+
+/// Parse a bracketed list `[Path, ...]` of type paths.
+priv fn sch_parse_path_list(mut p: SchParser) -> Vec<Path> fails { ParseError } {
+    let _ = sch_expect(mut p, .LBracket)?
+    let paths: Vec<Path> = []
+    while sch_peek_kind(p) != .RBracket {
+        paths.push(sch_parse_path(mut p)?)
+        if sch_peek_kind(p) == .Comma {
+            let _ = sch_bump(mut p)
+        } else {
+            break
+        }
+    }
+    let _ = sch_expect(mut p, .RBracket)?
+    paths
+}
+
+/// Parse an action parent UID in `action ... in [...]`: either `Path::"id"` or shorthand `"id"`.
+priv fn sch_parse_action_uid(mut p: SchParser) -> EntityUid fails { ParseError } {
+    if sch_peek_kind(p) == .StrLit {
+        let id = sch_expect_string(mut p)?
+        return EntityUid { entity_type: Path.single("Action"), id }
+    }
+    let ty = sch_parse_path(mut p)?
+    let _ = sch_expect(mut p, .ColonColon)?
+    let id = sch_expect_string(mut p)?
+    EntityUid { entity_type: move ty, id }
+}
+
+/// Parse `entity Name1, Name2 [in ...] [[=] { ... } | = TypePath] [tags Type] ;`.
+priv fn sch_parse_entity_decl(
+    mut p: SchParser,
+    ns_idx: u64,
+    mut out_entities: Vec<EntityTypeDecl>,
+) fails { ParseError } {
+    let _ = sch_expect_ident(mut p)? // `entity`
+    let first_name = sch_expect_ident(mut p)?
+    let names: Vec<str> = [first_name.text]
+    while sch_peek_kind(p) == .Comma {
+        let _ = sch_bump(mut p)
+        let next_name = sch_expect_ident(mut p)?
+        names.push(next_name.text)
+    }
+
+    // Cedar 4.x enumerated entity: `entity Role enum ["admin", "user"];`
+    if sch_peek_kind(p) == .Ident && sch_peek_text(p) == "enum" {
+        let _ = sch_bump(mut p)
+        let _ = sch_expect(mut p, .LBracket)?
+        while sch_peek_kind(p) != .RBracket {
+            let _ = sch_expect_string(mut p)?
+            if sch_peek_kind(p) == .Comma {
+                let _ = sch_bump(mut p)
+            } else {
+                break
+            }
+        }
+        let _ = sch_expect(mut p, .RBracket)?
+        let _ = sch_expect(mut p, .Semi)?
+        for i in 0..names.len() {
+            out_entities.push(EntityTypeDecl {
+                name: names[i].clone(),
+                member_of: [],
+                attrs: [],
+                tags: .None,
+            })
+        }
+        return
+    }
+
+    // Optional `in [Parent1, Parent2]` or `in Parent`
+    let member_of: Vec<Path> = []
+    if sch_peek_kind(p) == .Ident && sch_peek_text(p) == "in" {
+        let _ = sch_bump(mut p)
+        if sch_peek_kind(p) == .LBracket {
+            member_of = sch_parse_path_list(mut p)?
+        } else {
+            member_of.push(sch_parse_path(mut p)?)
+        }
+    }
+
+    // Optional `= { ... }`, `= TypeName`, or `{ ... }`
+    let attrs: Vec<AttrDecl> = []
+    let shape_type_ref: Option<Path> = .None
+    if sch_peek_kind(p) == .Eq {
+        let _ = sch_bump(mut p)
+        if sch_peek_kind(p) == .LBrace {
+            attrs = sch_parse_record_attrs(mut p)?
+        } else {
+            shape_type_ref = .Some(sch_parse_path(mut p)?)
+        }
+    } else if sch_peek_kind(p) == .LBrace {
+        attrs = sch_parse_record_attrs(mut p)?
+    }
+
+    // Optional `tags Type`
+    let tags: Option<SchemaType> = .None
+    if sch_peek_kind(p) == .Ident && sch_peek_text(p) == "tags" {
+        let _ = sch_bump(mut p)
+        tags = .Some(sch_parse_type(mut p)?)
+    }
+
+    let _ = sch_expect(mut p, .Semi)?
+
+    for i in 0..names.len() {
+        let ent_idx = out_entities.len()
+        if shape_type_ref is .Some(ref_path) {
+            p.pending_entity_shapes.push(SchPendingRef {
+                ns_idx,
+                item_idx: ent_idx,
+                target: ref_path.clone(),
+            })
+        }
+        out_entities.push(EntityTypeDecl {
+            name: names[i].clone(),
+            member_of: member_of.clone(),
+            attrs: attrs.clone(),
+            tags: tags.clone(),
+        })
+    }
+}
+
+/// Parse `appliesTo { principal: [...], resource: [...], context?: ... }`.
+priv fn sch_parse_applies_to(
+    mut p: SchParser,
+    mut context_type_ref: Option<Path>,
+) -> AppliesTo fails { ParseError } {
+    let _ = sch_expect(mut p, .LBrace)?
+    let principal_types: Vec<Path> = []
+    let resource_types: Vec<Path> = []
+    let context_attrs: Vec<AttrDecl> = []
+    let seen_principal = false
+    let seen_resource = false
+    let seen_context = false
+
+    while sch_peek_kind(p) != .RBrace {
+        let key_tok = sch_expect_ident(mut p)?
+        let _ = sch_expect(mut p, .Colon)?
+        if key_tok.text == "principal" {
+            if seen_principal {
+                fail ParseError.new(.UnexpectedToken, key_tok.span, "duplicate `principal` in `appliesTo`")
+            }
+            seen_principal = true
+            principal_types = sch_parse_path_list(mut p)?
+        } else if key_tok.text == "resource" {
+            if seen_resource {
+                fail ParseError.new(.UnexpectedToken, key_tok.span, "duplicate `resource` in `appliesTo`")
+            }
+            seen_resource = true
+            resource_types = sch_parse_path_list(mut p)?
+        } else if key_tok.text == "context" {
+            if seen_context {
+                fail ParseError.new(.UnexpectedToken, key_tok.span, "duplicate `context` in `appliesTo`")
+            }
+            seen_context = true
+            if sch_peek_kind(p) == .LBrace {
+                context_attrs = sch_parse_record_attrs(mut p)?
+            } else {
+                context_type_ref = .Some(sch_parse_path(mut p)?)
+            }
+        } else {
+            fail ParseError.new(
+                .UnexpectedToken,
+                key_tok.span,
+                "unexpected key `${key_tok.text}` in `appliesTo`; expected `principal`, `resource`, or `context`",
+            )
+        }
+
+        if sch_peek_kind(p) == .Comma {
+            let _ = sch_bump(mut p)
+        } else {
+            break
+        }
+    }
+
+    let _ = sch_expect(mut p, .RBrace)?
+    AppliesTo {
+        principal_types: move principal_types,
+        resource_types: move resource_types,
+        context_attrs: move context_attrs,
+    }
+}
+
+/// Parse `action "view", edit [in [...]] [appliesTo { ... }] ;`.
+priv fn sch_parse_action_decl(
+    mut p: SchParser,
+    ns_idx: u64,
+    mut out_actions: Vec<ActionDecl>,
+) fails { ParseError } {
+    let _ = sch_expect_ident(mut p)? // `action`
+    let names: Vec<str> = [sch_parse_name_or_string(mut p)?]
+    while sch_peek_kind(p) == .Comma {
+        let _ = sch_bump(mut p)
+        names.push(sch_parse_name_or_string(mut p)?)
+    }
+
+    // Optional `in [...]` or `in Action::"parent"`
+    let member_of: Vec<EntityUid> = []
+    if sch_peek_kind(p) == .Ident && sch_peek_text(p) == "in" {
+        let _ = sch_bump(mut p)
+        if sch_peek_kind(p) == .LBracket {
+            let _ = sch_bump(mut p)
+            while sch_peek_kind(p) != .RBracket {
+                member_of.push(sch_parse_action_uid(mut p)?)
+                if sch_peek_kind(p) == .Comma {
+                    let _ = sch_bump(mut p)
+                } else {
+                    break
+                }
+            }
+            let _ = sch_expect(mut p, .RBracket)?
+        } else {
+            member_of.push(sch_parse_action_uid(mut p)?)
+        }
+    }
+
+    // Optional `appliesTo { ... }`
+    let applies_to: Option<AppliesTo> = .None
+    let context_type_ref: Option<Path> = .None
+    if sch_peek_kind(p) == .Ident && sch_peek_text(p) == "appliesTo" {
+        let _ = sch_bump(mut p)
+        applies_to = .Some(sch_parse_applies_to(mut p, mut context_type_ref)?)
+    }
+
+    let _ = sch_expect(mut p, .Semi)?
+
+    for i in 0..names.len() {
+        let act_idx = out_actions.len()
+        if context_type_ref is .Some(ref_path) {
+            p.pending_action_contexts.push(SchPendingRef {
+                ns_idx,
+                item_idx: act_idx,
+                target: ref_path.clone(),
+            })
+        }
+        out_actions.push(ActionDecl {
+            name: names[i].clone(),
+            member_of: member_of.clone(),
+            applies_to: applies_to.clone(),
+        })
+    }
+}
+
+/// Parse `type Name = SchemaType ;`.
+priv fn sch_parse_common_type_decl(
+    mut p: SchParser,
+    mut out_types: Vec<CommonTypeDecl>,
+) fails { ParseError } {
+    let _ = sch_expect_ident(mut p)? // `type`
+    let name_tok = sch_expect_ident(mut p)?
+    let name = name_tok.text
+    let _ = sch_expect(mut p, .Eq)?
+    let ty = sch_parse_type(mut p)?
+    let _ = sch_expect(mut p, .Semi)?
+    out_types.push(CommonTypeDecl { name, ty: move ty })
+}
+
+priv fn sch_parse_decl_into(
+    mut p: SchParser,
+    ns_idx: u64,
+    mut entities: Vec<EntityTypeDecl>,
+    mut actions: Vec<ActionDecl>,
+    mut common_types: Vec<CommonTypeDecl>,
+) fails { ParseError } {
+    if sch_peek_kind(p) != .Ident {
+        let got = sch_peek_kind(p)
+        fail ParseError.new(
+            if got == .Eof { ErrorKind.UnexpectedEof } else { ErrorKind.UnexpectedToken },
+            sch_peek_span(p),
+            "expected `entity`, `action`, or `type` declaration, found ${sch_tok_describe(got)}",
+        )
+    }
+    let kw = sch_peek_text(p)
+    if kw == "entity" {
+        sch_parse_entity_decl(mut p, ns_idx, mut entities)?
+    } else if kw == "action" {
+        sch_parse_action_decl(mut p, ns_idx, mut actions)?
+    } else if kw == "type" {
+        sch_parse_common_type_decl(mut p, mut common_types)?
+    } else {
+        fail ParseError.new(
+            .UnexpectedToken,
+            sch_peek_span(p),
+            "unexpected declaration keyword `$kw`; expected `entity`, `action`, or `type`",
+        )
+    }
+}
+
+// ============================================================================
+// Post-parse resolution pass (classify `TypeRef` vs `EntityRef`, expand type aliases)
+// ============================================================================
+
+priv fn sch_find_common_type_exact(schema: Schema, path: Path) -> Option<SchemaType> {
+    for i in 0..schema.namespaces.len() {
+        let ns = schema.namespaces[i]
+        if ns.name == path.namespaces {
+            for j in 0..ns.common_types.len() {
+                if ns.common_types[j].name == path.basename {
+                    return .Some(ns.common_types[j].ty.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn sch_lookup_common_type(schema: Schema, current_ns: Vec<str>, path: Path) -> Option<SchemaType> {
+    if path.namespaces.is_empty() && !current_ns.is_empty() {
+        let qualified = Path { namespaces: current_ns.clone(), basename: path.basename.clone() }
+        if sch_find_common_type_exact(schema, qualified) is .Some(ty) {
+            return .Some(ty)
+        }
+    }
+    sch_find_common_type_exact(schema, path)
+}
+
+priv fn sch_resolve_schema_type(schema: Schema, current_ns: Vec<str>, ty: SchemaType) -> SchemaType {
+    match ty {
+        .Bool => .Bool
+        .Long => .Long
+        .String => .String
+        .Extension(s) => .Extension(s.clone())
+        .EntityRef(p) => {
+            if sch_lookup_common_type(schema, current_ns, p) is .Some(_) {
+                .TypeRef(p.clone())
+            } else {
+                .EntityRef(p.clone())
+            }
+        }
+        .TypeRef(p) => .TypeRef(p.clone())
+        .Set(inner) => {
+            let resolved = sch_resolve_schema_type(schema, current_ns, inner.view())
+            .Set(Box.new(move resolved))
+        }
+        .Record(attrs) => {
+            let out: Vec<AttrDecl> = []
+            for i in 0..attrs.len() {
+                let resolved_ty = sch_resolve_schema_type(schema, current_ns, attrs[i].ty)
+                out.push(AttrDecl {
+                    name: attrs[i].name.clone(),
+                    optional: attrs[i].optional,
+                    ty: move resolved_ty,
+                })
+            }
+            .Record(move out)
+        }
+    }
+}
+
+priv fn sch_resolve_attrs(schema: Schema, current_ns: Vec<str>, attrs: Vec<AttrDecl>) -> Vec<AttrDecl> {
+    let out: Vec<AttrDecl> = []
+    for i in 0..attrs.len() {
+        let resolved_ty = sch_resolve_schema_type(schema, current_ns, attrs[i].ty)
+        out.push(AttrDecl {
+            name: attrs[i].name.clone(),
+            optional: attrs[i].optional,
+            ty: move resolved_ty,
+        })
+    }
+    out
+}
+
+priv fn sch_finalize_schema(
+    raw: Schema,
+    pending_entity_shapes: Vec<SchPendingRef>,
+    pending_action_contexts: Vec<SchPendingRef>,
+) -> Schema {
+    // Pass 1: resolve `EntityRef` vs `TypeRef` across all types in the schema.
+    let resolved_ns: Vec<NamespaceDecl> = []
+    for i in 0..raw.namespaces.len() {
+        let ns = raw.namespaces[i]
+        let new_common: Vec<CommonTypeDecl> = []
+        for j in 0..ns.common_types.len() {
+            let ct = ns.common_types[j]
+            new_common.push(CommonTypeDecl {
+                name: ct.name.clone(),
+                ty: sch_resolve_schema_type(raw, ns.name, ct.ty),
+            })
+        }
+
+        let new_entities: Vec<EntityTypeDecl> = []
+        for j in 0..ns.entity_types.len() {
+            let ent = ns.entity_types[j]
+            let new_tags: Option<SchemaType> = match ent.tags {
+                .Some(t) => .Some(sch_resolve_schema_type(raw, ns.name, t))
+                .None => .None
+            }
+            new_entities.push(EntityTypeDecl {
+                name: ent.name.clone(),
+                member_of: ent.member_of.clone(),
+                attrs: sch_resolve_attrs(raw, ns.name, ent.attrs),
+                tags: move new_tags,
+            })
+        }
+
+        let new_actions: Vec<ActionDecl> = []
+        for j in 0..ns.actions.len() {
+            let act = ns.actions[j]
+            let new_applies: Option<AppliesTo> = match act.applies_to {
+                .Some(at) => .Some(AppliesTo {
+                    principal_types: at.principal_types.clone(),
+                    resource_types: at.resource_types.clone(),
+                    context_attrs: sch_resolve_attrs(raw, ns.name, at.context_attrs),
+                })
+                .None => .None
+            }
+            new_actions.push(ActionDecl {
+                name: act.name.clone(),
+                member_of: act.member_of.clone(),
+                applies_to: move new_applies,
+            })
+        }
+
+        resolved_ns.push(NamespaceDecl {
+            name: ns.name.clone(),
+            entity_types: move new_entities,
+            actions: move new_actions,
+            common_types: move new_common,
+        })
+    }
+
+    let schema = Schema { namespaces: move resolved_ns }
+
+    // Pass 2: expand `entity Foo = CommonRecordType;` and `context: CommonRecordType` aliases.
+    for i in 0..pending_entity_shapes.len() {
+        let r = pending_entity_shapes[i]
+        if r.ns_idx < schema.namespaces.len() {
+            let ns_name = schema.namespaces[r.ns_idx].name.clone()
+            if sch_lookup_common_type(schema, ns_name, r.target) is .Some(ty) {
+                if ty is .Record(rec_attrs) {
+                    if r.item_idx < schema.namespaces[r.ns_idx].entity_types.len() {
+                        schema.namespaces[r.ns_idx].entity_types[r.item_idx].attrs = rec_attrs.clone()
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0..pending_action_contexts.len() {
+        let r = pending_action_contexts[i]
+        if r.ns_idx < schema.namespaces.len() {
+            let ns_name = schema.namespaces[r.ns_idx].name.clone()
+            if sch_lookup_common_type(schema, ns_name, r.target) is .Some(ty) {
+                if ty is .Record(rec_attrs) {
+                    if r.item_idx < schema.namespaces[r.ns_idx].actions.len() {
+                        if schema.namespaces[r.ns_idx].actions[r.item_idx].applies_to is .Some(at) {
+                            schema.namespaces[r.ns_idx].actions[r.item_idx].applies_to = .Some(AppliesTo {
+                                principal_types: at.principal_types.clone(),
+                                resource_types: at.resource_types.clone(),
+                                context_attrs: rec_attrs.clone(),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    schema
+}
+
+// ============================================================================
+// Public parser entrypoint and lookup helpers
+// ============================================================================
+
+/// Parse a Cedar 4.x human-readable `.cedarschema` source string.
+pub fn parse_schema(src: str) -> Schema fails { ParseError } {
+    let tokens = sch_lex(src)?
+    let p = SchParser {
+        tokens: move tokens,
+        pos: 0,
+        pending_entity_shapes: [],
+        pending_action_contexts: [],
+    }
+
+    let namespaces: Vec<NamespaceDecl> = []
+    let root_idx: Option<u64> = .None
+
+    while sch_peek_kind(p) != .Eof {
+        sch_skip_annotations(mut p)?
+        if sch_peek_kind(p) == .Eof {
+            break
+        }
+        if sch_peek_kind(p) == .Ident && sch_peek_text(p) == "namespace" {
+            let _ = sch_bump(mut p)
+            let ns_name = sch_parse_namespace_path(mut p)?
+            let _ = sch_expect(mut p, .LBrace)?
+            let ns_idx = namespaces.len()
+            let entities: Vec<EntityTypeDecl> = []
+            let actions: Vec<ActionDecl> = []
+            let common_types: Vec<CommonTypeDecl> = []
+            while sch_peek_kind(p) != .RBrace {
+                sch_skip_annotations(mut p)?
+                if sch_peek_kind(p) == .RBrace {
+                    break
+                }
+                if sch_peek_kind(p) == .Ident && sch_peek_text(p) == "namespace" {
+                    fail ParseError.new(
+                        .UnexpectedToken,
+                        sch_peek_span(p),
+                        "nested `namespace` declarations are not allowed in Cedar schemas",
+                    )
+                }
+                sch_parse_decl_into(mut p, ns_idx, mut entities, mut actions, mut common_types)?
+            }
+            let _ = sch_expect(mut p, .RBrace)?
+            namespaces.push(NamespaceDecl {
+                name: move ns_name,
+                entity_types: move entities,
+                actions: move actions,
+                common_types: move common_types,
+            })
+        } else {
+            let idx = match root_idx {
+                .Some(existing) => existing
+                .None => {
+                    let new_idx = namespaces.len()
+                    namespaces.push(NamespaceDecl {
+                        name: [],
+                        entity_types: [],
+                        actions: [],
+                        common_types: [],
+                    })
+                    root_idx = .Some(new_idx)
+                    new_idx
+                }
+            }
+            let entities = namespaces[idx].entity_types.clone()
+            let actions = namespaces[idx].actions.clone()
+            let common_types = namespaces[idx].common_types.clone()
+            sch_parse_decl_into(mut p, idx, mut entities, mut actions, mut common_types)?
+            namespaces[idx].entity_types = move entities
+            namespaces[idx].actions = move actions
+            namespaces[idx].common_types = move common_types
+        }
+    }
+
+    let raw = Schema { namespaces: move namespaces }
+    sch_finalize_schema(raw, p.pending_entity_shapes, p.pending_action_contexts)
+}
+
+/// Return `true` if `schema` declares an entity type matching `path`.
+pub fn Schema.has_entity_type(schema: Schema, path: Path) -> bool {
+    for i in 0..schema.namespaces.len() {
+        let ns = schema.namespaces[i]
+        if ns.name == path.namespaces {
+            for j in 0..ns.entity_types.len() {
+                if ns.entity_types[j].name == path.basename {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Return `true` if `schema` declares an action matching `uid` (whose type basename must be `Action`).
+pub fn Schema.has_action(schema: Schema, uid: EntityUid) -> bool {
+    if uid.entity_type.basename != "Action" {
+        return false
+    }
+    for i in 0..schema.namespaces.len() {
+        let ns = schema.namespaces[i]
+        if ns.name == uid.entity_type.namespaces {
+            for j in 0..ns.actions.len() {
+                if ns.actions[j].name == uid.id {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}

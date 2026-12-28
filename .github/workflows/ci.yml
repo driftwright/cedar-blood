@@ -1,0 +1,218 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.23"
+
+jobs:
+  build-and-test:
+    name: Check, Lint, Test & Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang and lld (wasm-ld)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld curl ca-certificates gzip
+          clang --version
+          wasm-ld --version
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          host="linux-x86_64"
+          archive="blood-${ver}-${host}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          dir="${HOME}/.local/blood"
+
+          rm -rf "${dir}"
+          mkdir -p "${HOME}/.local"
+          tmp="$(mktemp -d "${HOME}/.local/blood.XXXXXX")"
+          cleanup() {
+            rc=$?
+            if [ -d "${tmp}/install/std-store" ]; then
+              find -P "${tmp}/install/std-store" -type d -exec chmod u+w {} + || true
+            fi
+            rm -rf "${tmp}" || true
+            return "${rc}"
+          }
+          trap cleanup EXIT
+
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+
+          (
+            cd "${tmp}"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            sha256sum -c archive.sha256
+          )
+
+          mkdir -p "${tmp}/install"
+          tar -xzf "${tmp}/${archive}" -C "${tmp}/install"
+          if [ ! -x "${tmp}/install/blood" ] || [ ! -s "${tmp}/install/std-store/sysroot.k2" ]; then
+            echo "error: expected blood binary and std-store/sysroot.k2 in archive" >&2
+            exit 1
+          fi
+
+          mv "${tmp}/install" "${dir}"
+          echo "${dir}" >> "${GITHUB_PATH}"
+          "${dir}/blood" --version
+
+      - name: Type-check workspace
+        run: blood check
+
+      - name: Lint workspace
+        run: blood lint
+
+      - name: Run full test suite (native + VM property tests)
+        run: blood test
+
+      - name: Build and smoke-test cedar-cli
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          blood build cedar.cli.main -o target/cedar-cli
+
+          echo "--- CLI smoke: check --schema ---"
+          ./target/cedar-cli check examples/photoflash.cedar --schema examples/photoflash.cedarschema
+
+          echo "--- CLI smoke: eval --explain ---"
+          eval_out="$(./target/cedar-cli eval examples/photoflash.cedar \
+            --entities examples/photoflash.entities.json \
+            --request examples/photoflash.request.json \
+            --explain)"
+          printf '%s\n' "${eval_out}"
+          printf '%s\n' "${eval_out}" | grep -q "Decision: ALLOW"
+
+          echo "--- CLI smoke: diff ---"
+          ./target/cedar-cli diff examples/photoflash.cedar examples/photoflash.cedar \
+            --entities examples/photoflash.entities.json \
+            --action 'PhotoFlash::Action::"viewPhoto"'
+
+      - name: Build cedar.wasm, report size, and run Node.js smoke test
+        run: |
+          set -euo pipefail
+          blood build cedar.wasm --target wasm32-unknown-unknown --emit cdylib --opt z --lto full -o web/cedar.wasm
+
+          raw_bytes="$(wc -c < web/cedar.wasm)"
+          gzip_bytes="$(gzip -9 -c web/cedar.wasm | wc -c)"
+          awk -v raw="${raw_bytes}" -v gz="${gzip_bytes}" \
+            'BEGIN { printf "web/cedar.wasm size: %d bytes (%.1f KiB) raw | %d bytes (%.1f KiB) gzipped\n", raw, raw/1024, gz, gz/1024 }'
+
+          node - <<'EOF'
+          const assert = require("node:assert/strict");
+          const fs = require("node:fs");
+
+          (async () => {
+            const wasmBytes = fs.readFileSync("web/cedar.wasm");
+            const mod = await WebAssembly.compile(wasmBytes);
+            const modImports = WebAssembly.Module.imports(mod);
+            assert.equal(modImports.length, 0, `expected 0 host imports, got ${modImports.length}`);
+
+            const inst = await WebAssembly.instantiate(mod, {});
+            const e = inst.exports;
+            if (typeof e.__wasm_call_ctors === "function") {
+              e.__wasm_call_ctors();
+            }
+
+            const encoder = new TextEncoder();
+            const decoder = new TextDecoder("utf-8");
+
+            function callWasm(fnName, inputs) {
+              assert.equal(typeof e[fnName], "function", `missing export: ${fnName}`);
+              const encoded = inputs.map((s) => encoder.encode(s));
+              const ptrs = [];
+              let outCap = 128 * 1024;
+              const maxCap = 8 * 1024 * 1024;
+              try {
+                for (const bytes of encoded) {
+                  if (bytes.length === 0) {
+                    ptrs.push({ ptr: 0, len: 0 });
+                  } else {
+                    const ptr = e.blood_alloc(bytes.length, 16) >>> 0;
+                    assert.notEqual(ptr, 0, "blood_alloc failed for input");
+                    new Uint8Array(e.memory.buffer, ptr, bytes.length).set(bytes);
+                    ptrs.push({ ptr, len: bytes.length });
+                  }
+                }
+                while (outCap <= maxCap) {
+                  const outPtr = e.blood_alloc(outCap, 16) >>> 0;
+                  assert.notEqual(outPtr, 0, "blood_alloc failed for output");
+                  try {
+                    const args = [];
+                    for (const p of ptrs) args.push(p.ptr, p.len);
+                    args.push(outPtr, outCap);
+                    const rc = e[fnName](...args) | 0;
+                    if (rc === -1) {
+                      outCap *= 2;
+                      continue;
+                    }
+                    const ok = rc >= 0;
+                    const len = ok ? rc : -rc;
+                    const text = decoder.decode(new Uint8Array(e.memory.buffer, outPtr, len));
+                    return { ok, rc, text };
+                  } finally {
+                    e.blood_free(outPtr, outCap);
+                  }
+                }
+                throw new Error(`${fnName} exceeded 8 MiB output buffer`);
+              } finally {
+                for (const p of ptrs) {
+                  if (p.ptr !== 0) e.blood_free(p.ptr, p.len);
+                }
+              }
+            }
+
+            const pol = fs.readFileSync("examples/photoflash.cedar", "utf8");
+            const schema = fs.readFileSync("examples/photoflash.cedarschema", "utf8");
+            const entities = fs.readFileSync("examples/photoflash.entities.json", "utf8");
+            const request = fs.readFileSync("examples/photoflash.request.json", "utf8");
+
+            const fmtRes = callWasm("cedar_fmt", [pol]);
+            assert.equal(fmtRes.ok, true, `cedar_fmt failed: ${fmtRes.text}`);
+            assert.match(fmtRes.text, /permit\s*\(/);
+            assert.match(fmtRes.text, /forbid\s*\(/);
+
+            const checkRes = callWasm("cedar_check", [pol, schema]);
+            assert.equal(checkRes.ok, true, `cedar_check failed: ${checkRes.text}`);
+            assert.match(checkRes.text, /ok:.*0 error\(s\)/);
+
+            const evalRes = callWasm("cedar_eval", [pol, entities, request]);
+            assert.equal(evalRes.ok, true, `cedar_eval failed: ${evalRes.text}`);
+            assert.match(evalRes.text, /Decision: ALLOW/);
+
+            console.log("WASM smoke tests passed (cedar_fmt, cedar_check, cedar_eval).");
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
+
+      - name: Build cedar.mcp and cedar.ffi
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          blood build cedar.mcp.main -o target/cedar-mcp
+          test -x target/cedar-mcp
+
+          blood build cedar.ffi --emit cdylib --emit-header target/cedar_ffi.h -o target/libcedar_ffi.so
+          test -s target/libcedar_ffi.so
+          test -s target/cedar_ffi.h
+          ls -lh target/cedar-mcp target/libcedar_ffi.so target/cedar_ffi.h

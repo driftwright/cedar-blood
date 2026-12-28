@@ -1,0 +1,780 @@
+namespace cedar
+
+// Performance benchmarks and allocation regression guards for `cedar`.
+// All helpers are private and prefixed `bnch_` to avoid any name collisions.
+
+@derive(Copy)
+priv struct bnch_Metrics {
+    allocs: u64
+    bytes: u64
+    copies: u64
+    ns: u64
+}
+
+priv fn bnch_snap_start() -> bnch_Metrics {
+    bnch_Metrics {
+        allocs: std.perf.heap_allocs(),
+        bytes: std.perf.heap_bytes(),
+        copies: std.perf.buffer_copies(),
+        ns: std.perf.now_ns(),
+    }
+}
+
+priv fn bnch_snap_end(start: bnch_Metrics) -> bnch_Metrics {
+    let end_ns = std.perf.now_ns()
+    let end_allocs = std.perf.heap_allocs()
+    let end_bytes = std.perf.heap_bytes()
+    let end_copies = std.perf.buffer_copies()
+    bnch_Metrics {
+        allocs: if end_allocs >= start.allocs { end_allocs - start.allocs } else { 0 },
+        bytes: if end_bytes >= start.bytes { end_bytes - start.bytes } else { 0 },
+        copies: if end_copies >= start.copies { end_copies - start.copies } else { 0 },
+        ns: if end_ns >= start.ns { end_ns - start.ns } else { 0 },
+    }
+}
+
+priv fn bnch_assert_budget(m: bnch_Metrics, max_allocs: u64, max_bytes: u64, max_copies: u64) {
+    assert m.allocs <= max_allocs
+    assert m.bytes <= max_bytes
+    assert m.copies <= max_copies
+    // Sanity check elapsed timer counter is monotonic (delta >= 0, u64).
+    assert m.ns < 60_000_000_000
+}
+
+priv fn bnch_uid(ty: str, id: str) -> EntityUid {
+    EntityUid { entity_type: Path.single(ty), id: id.clone() }
+}
+
+priv fn bnch_ns_uid(ns: str, ty: str, id: str) -> EntityUid {
+    EntityUid {
+        entity_type: Path { namespaces: [ns.clone()], basename: ty.clone() },
+        id: id.clone(),
+    }
+}
+
+priv fn bnch_photoflash_policies() -> str {
+    """
+    @id("owner-full-access")
+    permit (
+        principal is PhotoFlash::User,
+        action in [
+            PhotoFlash::Action::"viewPhoto",
+            PhotoFlash::Action::"editPhoto",
+            PhotoFlash::Action::"deletePhoto",
+        ],
+        resource is PhotoFlash::Photo
+    )
+    when { resource.owner == principal };
+
+    @id("public-showcase-view")
+    @audit
+    permit (
+        principal is PhotoFlash::User in PhotoFlash::UserGroup::"photographers",
+        action == PhotoFlash::Action::"viewPhoto",
+        resource is PhotoFlash::Photo in PhotoFlash::Album::"public_showcase"
+    )
+    when {
+        (resource.filename like "*.jpg" || resource.filename like "*.png") &&
+        context has quality_score &&
+        context.quality_score.greaterThanOrEqual(decimal("0.80"))
+    };
+
+    @id("shared-photo-view")
+    permit (
+        principal is PhotoFlash::User,
+        action == PhotoFlash::Action::"viewPhoto",
+        resource is PhotoFlash::Photo
+    )
+    when {
+        resource has sharedWith &&
+        resource.sharedWith.contains(principal)
+    };
+
+    @id("corporate-upload")
+    permit (
+        principal is PhotoFlash::User,
+        action == PhotoFlash::Action::"uploadPhoto",
+        resource is PhotoFlash::Album
+    )
+    when {
+        context has network &&
+        context.network.source_ip.isInRange(ip("10.0.0.0/8"))
+    }
+    when {
+        (["JPEG", "PNG"].contains(context.filetype) && context.filesize_mb <= 10) ||
+        (context.filetype == "RAW" &&
+         context.filesize_mb <= 100 &&
+         principal in PhotoFlash::UserGroup::"AVTeam")
+    };
+
+    @id("private-photo-forbid")
+    @advice("Only the photo owner or account admins may access private photos.")
+    forbid (
+        principal,
+        action,
+        resource is PhotoFlash::Photo
+    )
+    when { resource.private }
+    unless {
+        resource.owner == principal ||
+        (resource has account.admins && resource.account.admins.contains(principal))
+    };
+
+    @id("require-auth-and-valid-source")
+    forbid (
+        principal is PhotoFlash::User,
+        action,
+        resource
+    )
+    unless {
+        context.network.authenticated &&
+        !principal.suspended &&
+        !(context.network.source_ip.isLoopback()) &&
+        !(context.network.source_ip.isMulticast())
+    };
+    """
+}
+
+priv fn bnch_photoflash_schema() -> str {
+    """
+    namespace PhotoFlash {
+        entity UserGroup;
+        entity Account = {
+            owner: User,
+            admins: Set<User>,
+            suspended: Bool,
+        };
+        entity User in [UserGroup] = UserAttrs;
+        entity Album in [Album, Account] = {
+            account: Account,
+            owner: User,
+            private: Bool,
+        };
+        entity Photo in [Album, Account] = {
+            account: Account,
+            owner: User,
+            filename: String,
+            private: Bool,
+            labels?: Set<String>,
+            sharedWith?: Set<User>,
+        } tags Set<String>;
+
+        type UserAttrs = {
+            department: String,
+            jobLevel: Long,
+            suspended: Bool,
+        };
+
+        type NetworkInfo = {
+            source_ip: ipaddr,
+            authenticated: Bool,
+        };
+
+        type ViewContext = {
+            network: NetworkInfo,
+            quality_score?: decimal,
+        };
+
+        type UploadContext = {
+            network: NetworkInfo,
+            filetype: String,
+            filesize_mb: Long,
+        };
+
+        action "viewPhoto" appliesTo {
+            principal: [User],
+            resource: [Photo],
+            context: ViewContext,
+        };
+
+        action "editPhoto" appliesTo {
+            principal: [User],
+            resource: [Photo],
+            context: ViewContext,
+        };
+
+        action "deletePhoto" appliesTo {
+            principal: [User],
+            resource: [Photo],
+            context: ViewContext,
+        };
+
+        action "uploadPhoto" appliesTo {
+            principal: [User],
+            resource: [Album],
+            context: UploadContext,
+        };
+    }
+    """
+}
+
+priv fn bnch_photoflash_entities_json() -> str {
+    """
+    [
+      {
+        "uid": { "type": "PhotoFlash::UserGroup", "id": "photographers" },
+        "attrs": {},
+        "parents": []
+      },
+      {
+        "uid": { "type": "PhotoFlash::UserGroup", "id": "AVTeam" },
+        "attrs": {},
+        "parents": []
+      },
+      {
+        "uid": { "type": "PhotoFlash::User", "id": "alice" },
+        "attrs": {
+          "department": "Photography",
+          "jobLevel": 4,
+          "suspended": false
+        },
+        "parents": [
+          { "type": "PhotoFlash::UserGroup", "id": "photographers" },
+          { "type": "PhotoFlash::UserGroup", "id": "AVTeam" }
+        ]
+      },
+      {
+        "uid": { "type": "PhotoFlash::User", "id": "bob" },
+        "attrs": {
+          "department": "Engineering",
+          "jobLevel": 6,
+          "suspended": false
+        },
+        "parents": [
+          { "type": "PhotoFlash::UserGroup", "id": "photographers" }
+        ]
+      },
+      {
+        "uid": { "type": "PhotoFlash::User", "id": "mallory" },
+        "attrs": {
+          "department": "External",
+          "jobLevel": 1,
+          "suspended": true
+        },
+        "parents": []
+      },
+      {
+        "uid": { "type": "PhotoFlash::Account", "id": "acme_media" },
+        "attrs": {
+          "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+          "admins": [
+            { "__entity": { "type": "PhotoFlash::User", "id": "bob" } }
+          ],
+          "suspended": false
+        },
+        "parents": []
+      },
+      {
+        "uid": { "type": "PhotoFlash::Album", "id": "public_showcase" },
+        "attrs": {
+          "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+          "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+          "private": false
+        },
+        "parents": [
+          { "type": "PhotoFlash::Account", "id": "acme_media" }
+        ]
+      },
+      {
+        "uid": { "type": "PhotoFlash::Album", "id": "summer_2026" },
+        "attrs": {
+          "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+          "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+          "private": false
+        },
+        "parents": [
+          { "type": "PhotoFlash::Album", "id": "public_showcase" }
+        ]
+      },
+      {
+        "uid": { "type": "PhotoFlash::Album", "id": "private_vault" },
+        "attrs": {
+          "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+          "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+          "private": true
+        },
+        "parents": [
+          { "type": "PhotoFlash::Account", "id": "acme_media" }
+        ]
+      },
+      {
+        "uid": { "type": "PhotoFlash::Photo", "id": "sunset.jpg" },
+        "attrs": {
+          "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+          "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+          "filename": "sunset.jpg",
+          "private": false,
+          "labels": ["landscape", "featured"]
+        },
+        "parents": [
+          { "type": "PhotoFlash::Album", "id": "summer_2026" }
+        ]
+      },
+      {
+        "uid": { "type": "PhotoFlash::Photo", "id": "secret.png" },
+        "attrs": {
+          "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+          "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+          "filename": "secret.png",
+          "private": true,
+          "labels": ["confidential"],
+          "sharedWith": [
+            { "__entity": { "type": "PhotoFlash::User", "id": "alice" } }
+          ]
+        },
+        "parents": [
+          { "type": "PhotoFlash::Album", "id": "private_vault" }
+        ]
+      }
+    ]
+    """
+}
+
+priv fn bnch_photoflash_request_json() -> str {
+    """
+    {
+      "principal": { "type": "PhotoFlash::User", "id": "alice" },
+      "action": { "type": "PhotoFlash::Action", "id": "viewPhoto" },
+      "resource": { "type": "PhotoFlash::Photo", "id": "sunset.jpg" },
+      "context": {
+        "network": {
+          "source_ip": { "__extn": { "fn": "ip", "arg": "10.24.0.15" } },
+          "authenticated": true
+        },
+        "quality_score": { "__extn": { "fn": "decimal", "arg": "0.95" } }
+      }
+    }
+    """
+}
+
+priv fn bnch_photoflash_upload_request_json() -> str {
+    """
+    {
+      "principal": "PhotoFlash::User::\\"alice\\"",
+      "action": "PhotoFlash::Action::\\"uploadPhoto\\"",
+      "resource": "PhotoFlash::Album::\\"public_showcase\\"",
+      "context": {
+        "network": {
+          "source_ip": { "__extn": { "fn": "ip", "arg": "10.24.0.15" } },
+          "authenticated": true
+        },
+        "filetype": "RAW",
+        "filesize_mb": 64
+      }
+    }
+    """
+}
+
+priv fn bnch_4x4_domain() -> AnalysisDomain {
+    let store = EntityStore.new()
+    let staff = bnch_uid("Group", "staff")
+    let guests = bnch_uid("Group", "guests")
+    store.insert(Entity { uid: staff.clone(), attrs: [], parents: [] })
+    store.insert(Entity { uid: guests.clone(), attrs: [], parents: [] })
+
+    let u1 = bnch_uid("User", "alice")
+    let u2 = bnch_uid("User", "bob")
+    let u3 = bnch_uid("User", "carol")
+    let u4 = bnch_uid("User", "dave")
+    store.insert(Entity {
+        uid: u1.clone(),
+        attrs: [ValueEntry { key: "role", value: .Str("admin") }],
+        parents: [staff.clone()],
+    })
+    store.insert(Entity {
+        uid: u2.clone(),
+        attrs: [ValueEntry { key: "role", value: .Str("member") }],
+        parents: [staff.clone()],
+    })
+    store.insert(Entity {
+        uid: u3.clone(),
+        attrs: [ValueEntry { key: "role", value: .Str("member") }],
+        parents: [staff.clone()],
+    })
+    store.insert(Entity {
+        uid: u4.clone(),
+        attrs: [ValueEntry { key: "role", value: .Str("guest") }],
+        parents: [guests.clone()],
+    })
+
+    let p1 = bnch_uid("Photo", "p1.jpg")
+    let p2 = bnch_uid("Photo", "p2.jpg")
+    let p3 = bnch_uid("Photo", "p3.png")
+    let p4 = bnch_uid("Photo", "p4.raw")
+    store.insert(Entity {
+        uid: p1.clone(),
+        attrs: [
+            ValueEntry { key: "owner", value: .Entity(u1.clone()) },
+            ValueEntry { key: "public", value: .Bool(true) },
+        ],
+        parents: [],
+    })
+    store.insert(Entity {
+        uid: p2.clone(),
+        attrs: [
+            ValueEntry { key: "owner", value: .Entity(u2.clone()) },
+            ValueEntry { key: "public", value: .Bool(false) },
+        ],
+        parents: [],
+    })
+    store.insert(Entity {
+        uid: p3.clone(),
+        attrs: [
+            ValueEntry { key: "owner", value: .Entity(u3.clone()) },
+            ValueEntry { key: "public", value: .Bool(true) },
+        ],
+        parents: [],
+    })
+    store.insert(Entity {
+        uid: p4.clone(),
+        attrs: [
+            ValueEntry { key: "owner", value: .Entity(u1.clone()) },
+            ValueEntry { key: "public", value: .Bool(false) },
+        ],
+        parents: [],
+    })
+
+    AnalysisDomain {
+        principals: [u1, u2, u3, u4],
+        actions: [bnch_uid("Action", "view"), bnch_uid("Action", "delete")],
+        resources: [p1, p2, p3, p4],
+        contexts: [[]],
+        store: move store,
+    }
+}
+
+// ============================================================================
+// Workload 1: Lex + parse PhotoFlash 6-policy set
+// ============================================================================
+
+test "bench: 1. lex and parse PhotoFlash 6-policy set" {
+    let src = bnch_photoflash_policies()
+
+    let s_lex = bnch_snap_start()
+    let toks = lex(src)?
+    let m_lex = bnch_snap_end(s_lex)
+    assert toks.len() > 100
+    bnch_assert_budget(m_lex, 6, 32768, 0)
+
+    let s_parse = bnch_snap_start()
+    let ps = parse_policy_set(src)?
+    let m_parse = bnch_snap_end(s_parse)
+    assert ps.policies.len() == 6
+    bnch_assert_budget(m_parse, 160, 36000, 0)
+
+    let expr_src = "((resource.filename like \"*.jpg\" || resource.filename like \"*.png\") && context has quality_score && context.quality_score.greaterThanOrEqual(decimal(\"0.80\"))) || (context.network.source_ip.isInRange(ip(\"10.0.0.0/8\")) && principal in PhotoFlash::UserGroup::\"AVTeam\")"
+    let s_expr = bnch_snap_start()
+    let expr = parse_expr(expr_src)?
+    let m_expr = bnch_snap_end(s_expr)
+    assert expr is .Binary { .. }
+    bnch_assert_budget(m_expr, 40, 6400, 0)
+}
+
+// ============================================================================
+// Workload 2: Format PhotoFlash 6-policy set
+// ============================================================================
+
+test "bench: 2. format PhotoFlash 6-policy set" {
+    let ps = parse_policy_set(bnch_photoflash_policies())?
+
+    let s_fmt = bnch_snap_start()
+    let formatted = format_policy_set(ps)
+    let m_fmt = bnch_snap_end(s_fmt)
+    assert formatted.len() > 500
+    bnch_assert_budget(m_fmt, 4, 6000, 0)
+}
+
+// ============================================================================
+// Workload 3: authorize on PhotoFlash (hierarchy + ip + decimal + like + has)
+// ============================================================================
+
+test "bench: 3. authorize PhotoFlash (hierarchy + ip + decimal + like + has)" {
+    let ps = parse_policy_set(bnch_photoflash_policies())?
+    let store = parse_entities_json(bnch_photoflash_entities_json())?
+    let req_view = parse_request_json(bnch_photoflash_request_json())?
+    let req_upload = parse_request_json(bnch_photoflash_upload_request_json())?
+
+    let s_view = bnch_snap_start()
+    let resp_view = authorize(ps, store, req_view)
+    let m_view = bnch_snap_end(s_view)
+    assert resp_view.decision == .Allow
+    assert resp_view.determining_policies == [1]
+    bnch_assert_budget(m_view, 6, 1200, 0)
+
+    let s_up = bnch_snap_start()
+    let resp_up = authorize(ps, store, req_upload)
+    let m_up = bnch_snap_end(s_up)
+    assert resp_up.decision == .Allow
+    assert resp_up.determining_policies == [3]
+    bnch_assert_budget(m_up, 8, 1600, 0)
+
+    // 10x repeated authorize to measure steady-state cost
+    let s_10 = bnch_snap_start()
+    for _ in 0..10 {
+        let r = authorize(ps, store, req_view)
+        assert r.decision == .Allow
+    }
+    let m_10 = bnch_snap_end(s_10)
+    bnch_assert_budget(m_10, 60, 12000, 0)
+
+    // Micro-benchmarks: EntityStore.is_in, IpAddr, Decimal, value_eq (all zero-alloc)
+    let photo_uid = bnch_ns_uid("PhotoFlash", "Photo", "sunset.jpg")
+    let acct_uid = bnch_ns_uid("PhotoFlash", "Account", "acme_media")
+    let showcase_uid = bnch_ns_uid("PhotoFlash", "Album", "public_showcase")
+    let s_isin = bnch_snap_start()
+    for _ in 0..100 {
+        assert store.is_in(photo_uid, acct_uid)
+        assert store.is_in(photo_uid, showcase_uid)
+    }
+    let m_isin = bnch_snap_end(s_isin)
+    bnch_assert_budget(m_isin, 0, 0, 0)
+
+    let s_ip = bnch_snap_start()
+    for _ in 0..100 {
+        let v4 = IpAddr.parse("10.24.0.15/24")?
+        let v6 = IpAddr.parse("2001:db8::1/64")?
+        let c4 = v4.to_canonical()
+        let c6 = v6.to_canonical()
+        assert c4.len() > 0 && c6.len() > 0
+    }
+    let m_ip = bnch_snap_end(s_ip)
+    bnch_assert_budget(m_ip, 0, 0, 0)
+
+    let s_dec = bnch_snap_start()
+    for _ in 0..100 {
+        let d1 = Decimal.parse("12345.6789")?
+        let d2 = Decimal.parse("-0.0050")?
+        let c1 = d1.to_canonical()
+        let c2 = d2.to_canonical()
+        assert c1.len() > 0 && c2.len() > 0
+    }
+    let m_dec = bnch_snap_end(s_dec)
+    bnch_assert_budget(m_dec, 0, 0, 0)
+
+    let rec_a = Value.Record([
+        ValueEntry { key: "k1", value: .Str("hello") },
+        ValueEntry {
+            key: "nested",
+            value: .Record([
+                ValueEntry { key: "x", value: .Long(42) },
+                ValueEntry { key: "tags", value: .Set([.Str("a"), .Str("b"), .Str("c")]) },
+            ]),
+        },
+    ])
+    let rec_b = Value.Record([
+        ValueEntry {
+            key: "nested",
+            value: .Record([
+                ValueEntry { key: "tags", value: .Set([.Str("c"), .Str("a"), .Str("b")]) },
+                ValueEntry { key: "x", value: .Long(42) },
+            ]),
+        },
+        ValueEntry { key: "k1", value: .Str("hello") },
+    ])
+    let s_veq = bnch_snap_start()
+    for _ in 0..100 {
+        assert value_eq(rec_a, rec_b)
+    }
+    let m_veq = bnch_snap_end(s_veq)
+    bnch_assert_budget(m_veq, 0, 0, 0)
+}
+
+// ============================================================================
+// Workload 4: match_like on wildcard patterns (including adversarial)
+// ============================================================================
+
+test "bench: 4. match_like wildcard patterns" {
+    let pat_jpg: Vec<PatternElem> = [.Wildcard, .Literal(".jpg")]
+    let pat_abc: Vec<PatternElem> = [
+        .Literal("a"),
+        .Wildcard,
+        .Literal("b"),
+        .Wildcard,
+        .Literal("c"),
+    ]
+    let pat_adv: Vec<PatternElem> = [
+        .Wildcard,
+        .Literal("a"),
+        .Wildcard,
+        .Literal("a"),
+        .Wildcard,
+        .Literal("a"),
+        .Wildcard,
+        .Literal("b"),
+    ]
+    let adv_text = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac"
+
+    let s_jpg = bnch_snap_start()
+    for _ in 0..100 {
+        assert match_like("vacation_sunset_photo_2026.jpg", pat_jpg)
+        assert !match_like("vacation_sunset_photo_2026.png", pat_jpg)
+    }
+    let m_jpg = bnch_snap_end(s_jpg)
+    bnch_assert_budget(m_jpg, 0, 0, 0)
+
+    let s_abc = bnch_snap_start()
+    for _ in 0..100 {
+        assert match_like("alpha_beta_middle_b_ending_c", pat_abc)
+        assert !match_like("alpha_beta_middle_x_ending_z", pat_abc)
+    }
+    let m_abc = bnch_snap_end(s_abc)
+    bnch_assert_budget(m_abc, 0, 0, 0)
+
+    let s_adv = bnch_snap_start()
+    for _ in 0..100 {
+        assert !match_like(adv_text, pat_adv)
+    }
+    let m_adv = bnch_snap_end(s_adv)
+    bnch_assert_budget(m_adv, 0, 0, 0)
+}
+
+// ============================================================================
+// Workload 5: parse_schema + validate_policies + lint_policies on PhotoFlash
+// ============================================================================
+
+test "bench: 5. parse_schema + validate_policies + lint_policies on PhotoFlash" {
+    let schema_src = bnch_photoflash_schema()
+    let ps = parse_policy_set(bnch_photoflash_policies())?
+
+    let s_sch = bnch_snap_start()
+    let schema = parse_schema(schema_src)?
+    let m_sch = bnch_snap_end(s_sch)
+    assert schema.namespaces.len() == 1
+    bnch_assert_budget(m_sch, 60, 28000, 10)
+
+    let s_lint = bnch_snap_start()
+    let lint_findings = lint_policies(ps)
+    let m_lint = bnch_snap_end(s_lint)
+    assert lint_findings.is_empty()
+    bnch_assert_budget(m_lint, 0, 0, 0)
+
+    let s_val = bnch_snap_start()
+    let val_findings = validate_policies(ps, schema)
+    let m_val = bnch_snap_end(s_val)
+    assert val_findings.is_empty()
+    bnch_assert_budget(m_val, 8, 1024, 0)
+}
+
+// ============================================================================
+// Workload 6: parse_entities_json + parse_request_json + format_response_*
+// ============================================================================
+
+test "bench: 6. parse_entities_json + parse_request_json + response formatting" {
+    let ent_json = bnch_photoflash_entities_json()
+    let req_json = bnch_photoflash_request_json()
+    let ps = parse_policy_set(bnch_photoflash_policies())?
+
+    let s_ent = bnch_snap_start()
+    let store = parse_entities_json(ent_json)?
+    let m_ent = bnch_snap_end(s_ent)
+    assert store.entities.len() == 11
+    bnch_assert_budget(m_ent, 260, 36000, 0)
+
+    let s_req = bnch_snap_start()
+    let req = parse_request_json(req_json)?
+    let m_req = bnch_snap_end(s_req)
+    assert req.principal == bnch_ns_uid("PhotoFlash", "User", "alice")
+    bnch_assert_budget(m_req, 16, 2600, 0)
+
+    let resp = authorize(ps, store, req)
+
+    let s_rjson = bnch_snap_start()
+    let rjson = format_response_json(resp)
+    let m_rjson = bnch_snap_end(s_rjson)
+    assert rjson.len() > 50
+    bnch_assert_budget(m_rjson, 2, 1536, 0)
+
+    let s_rexp = bnch_snap_start()
+    let rexp = format_response_explain(ps, resp)
+    let m_rexp = bnch_snap_end(s_rexp)
+    assert rexp.len() > 50
+    bnch_assert_budget(m_rexp, 5, 4096, 0)
+}
+
+// ============================================================================
+// Workload 7: partial_authorize + diff_policy_sets on 4-user x 4-photo domain
+// ============================================================================
+
+test "bench: 7. partial_authorize + diff_policy_sets on 4x4 domain" {
+    let domain = bnch_4x4_domain()
+    let old_src = """
+        @id("owner-manage")
+        permit (
+            principal is User,
+            action in [Action::"view", Action::"delete"],
+            resource is Photo
+        )
+        when { resource.owner == principal };
+
+        @id("staff-view-public")
+        permit (
+            principal in Group::"staff",
+            action == Action::"view",
+            resource is Photo
+        )
+        when { resource.public };
+
+        @id("forbid-guests-delete")
+        forbid (
+            principal in Group::"guests",
+            action == Action::"delete",
+            resource is Photo
+        );
+    """
+    let new_src = """
+        @id("owner-manage")
+        permit (
+            principal is User,
+            action in [Action::"view", Action::"delete"],
+            resource is Photo
+        )
+        when { resource.owner == principal };
+
+        @id("anyone-view-public")
+        permit (
+            principal is User,
+            action == Action::"view",
+            resource is Photo
+        )
+        when { resource.public };
+
+        @id("forbid-guests-delete")
+        forbid (
+            principal in Group::"guests",
+            action == Action::"delete",
+            resource is Photo
+        );
+    """
+    let old_set = parse_policy_set(old_src)?
+    let new_set = parse_policy_set(new_src)?
+
+    // Partial authorize: known principal & action, unknown resource
+    let preq = PartialRequest {
+        principal: .Some(bnch_uid("User", "alice")),
+        action: .Some(bnch_uid("Action", "view")),
+        resource: .None,
+        context: .Some([]),
+    }
+
+    let s_pe = bnch_snap_start()
+    let presp = partial_authorize(old_set, domain.store, preq)
+    let m_pe = bnch_snap_end(s_pe)
+    assert presp.decision == .Residual
+    bnch_assert_budget(m_pe, 14, 5000, 4)
+
+    // Exhaustive diff_policy_sets over 4 users x 2 actions x 4 photos = 32 requests
+    let s_diff = bnch_snap_start()
+    let report = diff_policy_sets(old_set, new_set, domain)
+    let m_diff = bnch_snap_end(s_diff)
+    assert report.total_checked == 32
+    assert report.newly_allowed.len() == 2
+    assert report.newly_denied.is_empty()
+    bnch_assert_budget(m_diff, 20, 6000, 0)
+
+    // Also benchmark find_shadowed_permits on the 4x4 domain
+    let s_shad = bnch_snap_start()
+    let shadowed = find_shadowed_permits(old_set, domain)
+    let m_shad = bnch_snap_end(s_shad)
+    assert shadowed.is_empty()
+    bnch_assert_budget(m_shad, 6, 512, 0)
+}

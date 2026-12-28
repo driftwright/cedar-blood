@@ -1,0 +1,656 @@
+namespace cedar.cli
+
+priv fn test_uid(ty: str, id: str) -> cedar.EntityUid {
+    cedar.EntityUid { entity_type: cedar.Path.single(ty), id: id.clone() }
+}
+
+priv fn parse_json_line(s: str) -> std.json.Value fails { std.json.Bad } {
+    assert s.ends_with("\n")
+    let trimmed: view str = s[0..(s.len() - 1)]
+    assert !trimmed.contains("\n")
+    std.json.Value.parse(trimmed.to_owned())?
+}
+
+priv fn json_field(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    if v is .Object { keys, values } {
+        let n = std.num.min<u64>(keys.len(), values.len())
+        for i in 0..n {
+            if keys.get(i) == name {
+                return .Some(values.get(i).clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn assert_envelope(v: std.json.Value, expected_ok: bool, expected_cmd: str, expected_exit: u64) {
+    let .Some(sv) = json_field(v, "schema_version") else { assert false }
+    assert sv.as_u64() == .Some(1)
+    let .Some(ok_v) = json_field(v, "ok") else { assert false }
+    assert ok_v == .Bool { value: expected_ok }
+    let .Some(cmd_v) = json_field(v, "command") else { assert false }
+    assert cmd_v == .Str { value: expected_cmd.clone() }
+    let .Some(exit_v) = json_field(v, "exit_code") else { assert false }
+    assert exit_v.as_u64() == .Some(expected_exit)
+}
+
+priv fn sample_entities() -> str {
+    """
+    [
+        {
+            "uid": {"type": "User", "id": "alice"},
+            "attrs": {"role": "admin"},
+            "parents": []
+        },
+        {
+            "uid": {"type": "User", "id": "bob"},
+            "attrs": {"role": "guest"},
+            "parents": []
+        },
+        {
+            "uid": {"type": "Doc", "id": "pub"},
+            "attrs": {"owner": {"__entity": {"type": "User", "id": "alice"}}, "public": true},
+            "parents": []
+        },
+        {
+            "uid": {"type": "Doc", "id": "secret"},
+            "attrs": {"owner": {"__entity": {"type": "User", "id": "alice"}}, "public": false},
+            "parents": []
+        }
+    ]
+    """
+}
+
+priv fn sample_schema() -> str {
+    """
+    entity User { role: String };
+    entity Doc { owner: User, public: Bool };
+    action "view", "delete" appliesTo {
+        principal: [User],
+        resource: [Doc],
+    };
+    """
+}
+
+// ============================================================================
+// Pure tests: check
+// ============================================================================
+
+test "cli check: valid policy with warning and schema returns exit 0 and JSON findings with fix_hint" {
+    let pol = """
+        @id("ok-view")
+        permit (
+            principal is User,
+            action == Action::"view",
+            resource is Doc
+        );
+
+        @id("dead-rule")
+        permit (
+            principal is User,
+            action == Action::"view",
+            resource is Doc
+        )
+        when { false };
+    """
+    let out = run_check_str(pol, "policy.cedar", .Some(sample_schema()), true)
+    assert out.exit_code == 0
+    assert out.stderr.is_empty()
+
+    let j = parse_json_line(out.stdout)?
+    assert_envelope(j, true, "check", 0)
+    let .Some(pc) = json_field(j, "policy_count") else { assert false }
+    assert pc.as_u64() == .Some(2)
+    let .Some(sv) = json_field(j, "schema_validated") else { assert false }
+    assert sv == .Bool { value: true }
+    let .Some(ec) = json_field(j, "error_count") else { assert false }
+    assert ec.as_u64() == .Some(0)
+    let .Some(wc) = json_field(j, "warning_count") else { assert false }
+    assert wc.as_u64() == .Some(1)
+
+    let .Some(.List { items }) = json_field(j, "findings") else { assert false }
+    assert items.len() == 1
+    let f0 = items.get(0)
+    assert json_field(f0, "severity") == .Some(.Str { value: "warning" })
+    assert json_field(f0, "code") == .Some(.Str { value: "AlwaysFalseCondition" })
+    let .Some(.Str { value: hint }) = json_field(f0, "fix_hint") else { assert false }
+    assert !hint.is_empty()
+}
+
+test "cli check: schema validation error returns exit 1 with fix_hint" {
+    let pol = """
+        permit (
+            principal is Ghost,
+            action == Action::"view",
+            resource is Doc
+        );
+    """
+    let out = run_check_str(pol, "bad.cedar", .Some(sample_schema()), true)
+    assert out.exit_code == 1
+    assert out.stderr.is_empty()
+
+    let j = parse_json_line(out.stdout)?
+    assert_envelope(j, false, "check", 1)
+    let .Some(ec) = json_field(j, "error_count") else { assert false }
+    assert ec.as_u64() == .Some(1)
+    let .Some(.List { items }) = json_field(j, "findings") else { assert false }
+    assert items.len() == 1
+    let f0 = items.get(0)
+    assert json_field(f0, "severity") == .Some(.Str { value: "error" })
+    assert json_field(f0, "code") == .Some(.Str { value: "UnknownEntityType" })
+    let .Some(.Str { value: hint }) = json_field(f0, "fix_hint") else { assert false }
+    assert hint.contains(".cedarschema")
+}
+
+test "cli check: parse error returns exit 1 with structured error span and fix_hint" {
+    let out = run_check_str("permit (principal == User::\"alice\";", "broken.cedar", .None, true)
+    assert out.exit_code == 1
+    assert out.stderr.is_empty()
+
+    let j = parse_json_line(out.stdout)?
+    assert_envelope(j, false, "check", 1)
+    let .Some(err_obj) = json_field(j, "error") else { assert false }
+    let .Some(.Str { value: kind }) = json_field(err_obj, "kind") else { assert false }
+    assert !kind.is_empty()
+    let .Some(line_v) = json_field(err_obj, "line") else { assert false }
+    assert line_v.as_u64() == .Some(1)
+    assert json_field(err_obj, "col") is .Some(_)
+    assert json_field(err_obj, "start") is .Some(_)
+    assert json_field(err_obj, "end") is .Some(_)
+    let .Some(.Str { value: hint }) = json_field(err_obj, "fix_hint") else { assert false }
+    assert !hint.is_empty()
+}
+
+// ============================================================================
+// Pure tests: eval
+// ============================================================================
+
+test "cli eval: Allow exits 0 and Deny exits 3 with universal JSON envelope" {
+    let pol = """
+        @id("owner-read")
+        permit (
+            principal is User,
+            action == Action::"view",
+            resource is Doc
+        )
+        when { resource.owner == principal };
+    """
+    let req_allow = """
+        {
+            "principal": {"type": "User", "id": "alice"},
+            "action": {"type": "Action", "id": "view"},
+            "resource": {"type": "Doc", "id": "secret"}
+        }
+    """
+    let req_deny = """
+        {
+            "principal": {"type": "User", "id": "bob"},
+            "action": {"type": "Action", "id": "view"},
+            "resource": {"type": "Doc", "id": "secret"}
+        }
+    """
+
+    let out_allow = run_eval_str(pol, sample_entities(), req_allow, true)
+    assert out_allow.exit_code == 0
+    let j_allow = parse_json_line(out_allow.stdout)?
+    assert_envelope(j_allow, true, "eval", 0)
+    assert json_field(j_allow, "decision") == .Some(.Str { value: "Allow" })
+    let .Some(.List { items: det }) = json_field(j_allow, "determining_policies") else { assert false }
+    assert det.len() == 1
+    assert det.get(0).as_u64() == .Some(0)
+
+    let out_deny = run_eval_str(pol, sample_entities(), req_deny, true)
+    assert out_deny.exit_code == 3
+    let j_deny = parse_json_line(out_deny.stdout)?
+    assert_envelope(j_deny, false, "eval", 3)
+    assert json_field(j_deny, "decision") == .Some(.Str { value: "Deny" })
+
+    let out_text = run_eval_str(pol, sample_entities(), req_deny, false)
+    assert out_text.exit_code == 3
+    assert out_text.stdout.contains("Decision: DENY")
+}
+
+// ============================================================================
+// Pure tests: diff
+// ============================================================================
+
+test "cli diff: equivalent, more_restrictive, regression, and changed statuses and exit codes" {
+    let p_owner = """
+        permit (
+            principal is User,
+            action == Action::"view",
+            resource is Doc
+        )
+        when { resource.owner == principal };
+    """
+    let p_alice_only = """
+        permit (
+            principal == User::"alice",
+            action == Action::"view",
+            resource == Doc::"pub"
+        );
+    """
+    let p_all = """
+        permit (
+            principal is User,
+            action == Action::"view",
+            resource is Doc
+        );
+    """
+    let p_bob_only = """
+        permit (
+            principal == User::"bob",
+            action == Action::"view",
+            resource == Doc::"pub"
+        );
+    """
+    let actions: Vec<cedar.EntityUid> = [test_uid("Action", "view")]
+
+    // 1. Equivalent -> exit 0
+    let eq_out = run_diff_str(p_owner, p_owner, sample_entities(), actions, true)
+    assert eq_out.exit_code == 0
+    let j_eq = parse_json_line(eq_out.stdout)?
+    assert_envelope(j_eq, true, "diff", 0)
+    assert json_field(j_eq, "status") == .Some(.Str { value: "equivalent" })
+    let .Some(eq_na) = json_field(j_eq, "newly_allowed_count") else { assert false }
+    assert eq_na.as_u64() == .Some(0)
+
+    // 2. Strictly more restrictive -> exit 0
+    let mr_out = run_diff_str(p_owner, p_alice_only, sample_entities(), actions, true)
+    assert mr_out.exit_code == 0
+    let j_mr = parse_json_line(mr_out.stdout)?
+    assert_envelope(j_mr, true, "diff", 0)
+    assert json_field(j_mr, "status") == .Some(.Str { value: "more_restrictive" })
+    let .Some(nd) = json_field(j_mr, "newly_denied_count") else { assert false }
+    assert nd.as_u64() == .Some(1)
+
+    // 3. Regression (newly_allowed > 0, newly_denied == 0) -> exit 4
+    let reg_out = run_diff_str(p_owner, p_all, sample_entities(), actions, true)
+    assert reg_out.exit_code == 4
+    let j_reg = parse_json_line(reg_out.stdout)?
+    assert_envelope(j_reg, false, "diff", 4)
+    assert json_field(j_reg, "status") == .Some(.Str { value: "regression" })
+    let .Some(.List { items: na_items }) = json_field(j_reg, "newly_allowed") else { assert false }
+    assert na_items.len() > 0
+    assert json_field(na_items.get(0), "principal") is .Some(_)
+    assert json_field(na_items.get(0), "action") is .Some(_)
+    assert json_field(na_items.get(0), "resource") is .Some(_)
+
+    // 4. Changed (both newly_allowed > 0 and newly_denied > 0) -> exit 4
+    let chg_out = run_diff_str(p_owner, p_bob_only, sample_entities(), actions, true)
+    assert chg_out.exit_code == 4
+    let j_chg = parse_json_line(chg_out.stdout)?
+    assert_envelope(j_chg, false, "diff", 4)
+    assert json_field(j_chg, "status") == .Some(.Str { value: "changed" })
+}
+
+// ============================================================================
+// Pure tests: partial
+// ============================================================================
+
+test "cli partial: Residual emits residual_cedar and exits 0; concrete Allow exits 0" {
+    let pol = """
+        permit (
+            principal is User,
+            action == Action::"view",
+            resource is Doc
+        )
+        when { resource.owner == principal };
+    """
+    let partial_req = cedar.PartialRequest {
+        principal: .Some(test_uid("User", "alice")),
+        action: .Some(test_uid("Action", "view")),
+        resource: .None,
+        context: .None,
+    }
+    let out = run_partial_str(pol, sample_entities(), partial_req, true)
+    assert out.exit_code == 0
+    let j = parse_json_line(out.stdout)?
+    assert_envelope(j, true, "partial", 0)
+    assert json_field(j, "decision") == .Some(.Str { value: "Residual" })
+    let .Some(rc) = json_field(j, "residual_count") else { assert false }
+    assert rc.as_u64() == .Some(1)
+    let .Some(.Str { value: res_cedar }) = json_field(j, "residual_cedar") else { assert false }
+    assert res_cedar.contains("resource.owner")
+    assert res_cedar.contains("User::\"alice\"")
+
+    let concrete_req = cedar.PartialRequest {
+        principal: .Some(test_uid("User", "alice")),
+        action: .Some(test_uid("Action", "view")),
+        resource: .Some(test_uid("Doc", "secret")),
+        context: .None,
+    }
+    let out2 = run_partial_str(pol, sample_entities(), concrete_req, true)
+    assert out2.exit_code == 0
+    let j2 = parse_json_line(out2.stdout)?
+    assert json_field(j2, "decision") == .Some(.Str { value: "Allow" })
+    let .Some(rc2) = json_field(j2, "residual_count") else { assert false }
+    assert rc2.as_u64() == .Some(0)
+}
+
+// ============================================================================
+// Pure tests: verify
+// ============================================================================
+
+test "cli verify: never-allow Proved exits 0 and Violated exits 4 with counterexample" {
+    let safe_pol = """
+        permit (
+            principal is User,
+            action == Action::"delete",
+            resource is Doc
+        )
+        when { resource.owner == principal };
+    """
+    let buggy_pol = """
+        permit (
+            principal is User,
+            action == Action::"delete",
+            resource is Doc
+        )
+        when { resource.public };
+    """
+    let actions: Vec<cedar.EntityUid> = [test_uid("Action", "delete")]
+    let filter = cedar.RequestFilter {
+        principal_type: .None,
+        principal_uid: .Some(test_uid("User", "bob")),
+        action_uid: .None,
+        resource_type: .Some(cedar.Path.single("Doc")),
+        resource_uid: .None,
+    }
+
+    let ok_out = run_verify_str(safe_pol, sample_entities(), actions, filter, .NeverAllow, true)
+    assert ok_out.exit_code == 0
+    let j_ok = parse_json_line(ok_out.stdout)?
+    assert_envelope(j_ok, true, "verify", 0)
+    assert json_field(j_ok, "property") == .Some(.Str { value: "never_allow" })
+    assert json_field(j_ok, "verdict") == .Some(.Str { value: "Proved" })
+    assert json_field(j_ok, "counterexample") == .Some(.Null)
+
+    let bad_out = run_verify_str(buggy_pol, sample_entities(), actions, filter, .NeverAllow, true)
+    assert bad_out.exit_code == 4
+    let j_bad = parse_json_line(bad_out.stdout)?
+    assert_envelope(j_bad, false, "verify", 4)
+    assert json_field(j_bad, "verdict") == .Some(.Str { value: "Violated" })
+    let .Some(cex) = json_field(j_bad, "counterexample") else { assert false }
+    assert json_field(cex, "principal") == .Some(.Str { value: "User::\"bob\"" })
+    assert json_field(cex, "action") == .Some(.Str { value: "Action::\"delete\"" })
+    assert json_field(cex, "resource") == .Some(.Str { value: "Doc::\"pub\"" })
+    let .Some(.List { items: det }) = json_field(j_bad, "determining_policies") else { assert false }
+    assert det.len() == 1
+    assert det.get(0).as_u64() == .Some(0)
+}
+
+test "cli verify: must-allow Proved exits 0 and Violated exits 4" {
+    let pol = """
+        permit (
+            principal == User::"alice",
+            action == Action::"view",
+            resource is Doc
+        )
+        when { resource.owner == principal };
+    """
+    let actions: Vec<cedar.EntityUid> = [test_uid("Action", "view")]
+    let alice_filter = cedar.RequestFilter {
+        principal_type: .None,
+        principal_uid: .Some(test_uid("User", "alice")),
+        action_uid: .None,
+        resource_type: .Some(cedar.Path.single("Doc")),
+        resource_uid: .None,
+    }
+    let out_ok = run_verify_str(pol, sample_entities(), actions, alice_filter, .MustAllow, true)
+    assert out_ok.exit_code == 0
+    let j_ok = parse_json_line(out_ok.stdout)?
+    assert_envelope(j_ok, true, "verify", 0)
+    assert json_field(j_ok, "property") == .Some(.Str { value: "must_allow" })
+    assert json_field(j_ok, "verdict") == .Some(.Str { value: "Proved" })
+
+    let bob_filter = cedar.RequestFilter {
+        principal_type: .None,
+        principal_uid: .Some(test_uid("User", "bob")),
+        action_uid: .None,
+        resource_type: .Some(cedar.Path.single("Doc")),
+        resource_uid: .None,
+    }
+    let out_viol = run_verify_str(pol, sample_entities(), actions, bob_filter, .MustAllow, true)
+    assert out_viol.exit_code == 4
+    let j_viol = parse_json_line(out_viol.stdout)?
+    assert_envelope(j_viol, false, "verify", 4)
+    assert json_field(j_viol, "verdict") == .Some(.Str { value: "Violated" })
+}
+
+// ============================================================================
+// Pure tests: fmt, schema, ast
+// ============================================================================
+
+test "cli fmt: --check exits 4 when unformatted and 0 when clean" {
+    let messy = "permit(principal,action,resource);"
+    let check_messy = run_fmt_str(messy, "messy.cedar", .Check, true)
+    assert check_messy.exit_code == 4
+    let j_messy = parse_json_line(check_messy.stdout)?
+    assert_envelope(j_messy, false, "fmt", 4)
+    assert json_field(j_messy, "changed") == .Some(.Bool { value: true })
+    let .Some(.Str { value: formatted }) = json_field(j_messy, "formatted") else { assert false }
+
+    let check_clean = run_fmt_str(formatted, "clean.cedar", .Check, true)
+    assert check_clean.exit_code == 0
+    let j_clean = parse_json_line(check_clean.stdout)?
+    assert_envelope(j_clean, true, "fmt", 0)
+    assert json_field(j_clean, "changed") == .Some(.Bool { value: false })
+}
+
+test "cli schema & ast: JSON outputs include counts and serialized fields" {
+    let s_out = run_schema_str(sample_schema(), true)
+    assert s_out.exit_code == 0
+    let js = parse_json_line(s_out.stdout)?
+    assert_envelope(js, true, "schema", 0)
+    let .Some(ns) = json_field(js, "namespaces") else { assert false }
+    assert ns.as_u64() == .Some(1)
+    let .Some(et) = json_field(js, "entity_types") else { assert false }
+    assert et.as_u64() == .Some(2)
+    let .Some(ac) = json_field(js, "actions") else { assert false }
+    assert ac.as_u64() == .Some(2)
+    let .Some(ct) = json_field(js, "common_types") else { assert false }
+    assert ct.as_u64() == .Some(0)
+
+    let a_out = run_ast_str("permit (principal, action, resource);", true)
+    assert a_out.exit_code == 0
+    let ja = parse_json_line(a_out.stdout)?
+    assert_envelope(ja, true, "ast", 0)
+    let .Some(pc) = json_field(ja, "policy_count") else { assert false }
+    assert pc.as_u64() == .Some(1)
+    let .Some(.Str { value: ast_s }) = json_field(ja, "ast") else { assert false }
+    assert ast_s.contains("PolicySet")
+}
+
+// ============================================================================
+// Pure dispatch tests: --json before/after subcommand, stdin `-`, exit codes 0/1/2/3/4
+// ============================================================================
+
+test "cli dispatch: --json works before and after subcommand, plus stdin `-` on check/fmt/ast/schema" {
+    let empty_files: Map<str, str> = Map.new()
+
+    // 1. Stdin `-` with `--json` BEFORE subcommand (`--json check -`)
+    let o1 = dispatch_in_memory(["--json", "check", "-"], empty_files, "permit (principal, action, resource);")
+    assert o1.exit_code == 0
+    let j1 = parse_json_line(o1.stdout)?
+    assert_envelope(j1, true, "check", 0)
+
+    // 2. Stdin `-` with `--json` AFTER subcommand (`fmt - --check --json`)
+    let o2 = dispatch_in_memory(["fmt", "-", "--check", "--json"], empty_files, "permit(principal,action,resource);")
+    assert o2.exit_code == 4
+    let j2 = parse_json_line(o2.stdout)?
+    assert_envelope(j2, false, "fmt", 4)
+    assert json_field(j2, "changed") == .Some(.Bool { value: true })
+
+    // 3. Stdin `-` on `ast`
+    let o3 = dispatch_in_memory(["ast", "-", "--json"], empty_files, "permit (principal, action, resource);")
+    assert o3.exit_code == 0
+    let j3 = parse_json_line(o3.stdout)?
+    assert_envelope(j3, true, "ast", 0)
+
+    // 4. Stdin `-` on `schema`
+    let o4 = dispatch_in_memory(["--json", "schema", "-"], empty_files, sample_schema())
+    assert o4.exit_code == 0
+    let j4 = parse_json_line(o4.stdout)?
+    assert_envelope(j4, true, "schema", 0)
+}
+
+test "cli dispatch: end-to-end eval, diff, partial, verify, I/O error (1), and usage errors (2)" {
+    let files: Map<str, str> = Map.new()
+    let pol_v1 = """
+        permit (
+            principal is User,
+            action == Action::"view",
+            resource is Doc
+        )
+        when { resource.owner == principal };
+    """
+    let pol_v2 = """
+        permit (
+            principal is User,
+            action == Action::"view",
+            resource is Doc
+        );
+    """
+    let req_deny = """
+        {
+            "principal": {"type": "User", "id": "bob"},
+            "action": {"type": "Action", "id": "view"},
+            "resource": {"type": "Doc", "id": "secret"}
+        }
+    """
+    files.insert("v1.cedar", pol_v1)
+    files.insert("v2.cedar", pol_v2)
+    files.insert("entities.json", sample_entities())
+    files.insert("req.json", req_deny)
+
+    // eval -> exit 3
+    let o_eval = dispatch_in_memory(["--json", "eval", "v1.cedar", "--entities", "entities.json", "--request", "req.json"], files, "")
+    assert o_eval.exit_code == 3
+    let j_eval = parse_json_line(o_eval.stdout)?
+    assert_envelope(j_eval, false, "eval", 3)
+    assert json_field(j_eval, "decision") == .Some(.Str { value: "Deny" })
+
+    // diff -> exit 4 regression
+    let o_diff = dispatch_in_memory(["diff", "v1.cedar", "v2.cedar", "--entities", "entities.json", "--action", "Action::\"view\"", "--json"], files, "")
+    assert o_diff.exit_code == 4
+    let j_diff = parse_json_line(o_diff.stdout)?
+    assert_envelope(j_diff, false, "diff", 4)
+    assert json_field(j_diff, "status") == .Some(.Str { value: "regression" })
+
+    // partial -> exit 0 Residual
+    let o_part = dispatch_in_memory(["partial", "v1.cedar", "--entities", "entities.json", "--principal", "User::\"alice\"", "--action", "Action::\"view\"", "--json"], files, "")
+    assert o_part.exit_code == 0
+    let j_part = parse_json_line(o_part.stdout)?
+    assert_envelope(j_part, true, "partial", 0)
+    assert json_field(j_part, "decision") == .Some(.Str { value: "Residual" })
+
+    // verify --never-allow -> exit 0 Proved on v1, exit 4 Violated on v2
+    let o_ver1 = dispatch_in_memory(
+        ["verify", "v1.cedar", "--entities", "entities.json", "--action", "Action::\"view\"", "--never-allow", "--principal", "User::\"bob\"", "--resource-type", "Doc", "--json"],
+        files,
+        "",
+    )
+    assert o_ver1.exit_code == 0
+    let j_ver1 = parse_json_line(o_ver1.stdout)?
+    assert_envelope(j_ver1, true, "verify", 0)
+    assert json_field(j_ver1, "verdict") == .Some(.Str { value: "Proved" })
+
+    let o_ver2 = dispatch_in_memory(
+        ["--json", "verify", "v2.cedar", "--entities", "entities.json", "--action", "Action::\"view\"", "--never-allow", "--principal", "User::\"bob\"", "--resource-type", "Doc"],
+        files,
+        "",
+    )
+    assert o_ver2.exit_code == 4
+    let j_ver2 = parse_json_line(o_ver2.stdout)?
+    assert_envelope(j_ver2, false, "verify", 4)
+    assert json_field(j_ver2, "verdict") == .Some(.Str { value: "Violated" })
+
+    // Missing file -> exit 1 IoError
+    let o_io = dispatch_in_memory(["check", "missing.cedar", "--json"], files, "")
+    assert o_io.exit_code == 1
+    let j_io = parse_json_line(o_io.stdout)?
+    assert_envelope(j_io, false, "check", 1)
+    let .Some(io_err) = json_field(j_io, "error") else { assert false }
+    assert json_field(io_err, "kind") == .Some(.Str { value: "IoError" })
+
+    // Usage errors -> exit 2
+    let o_unk = dispatch_in_memory(["--json", "nonexistent"], files, "")
+    assert o_unk.exit_code == 2
+    let j_unk = parse_json_line(o_unk.stdout)?
+    assert_envelope(j_unk, false, "nonexistent", 2)
+
+    let o_conflict = dispatch_in_memory(
+        ["verify", "v1.cedar", "--entities", "entities.json", "--action", "Action::\"view\"", "--never-allow", "--must-allow", "--json"],
+        files,
+        "",
+    )
+    assert o_conflict.exit_code == 2
+    let j_conflict = parse_json_line(o_conflict.stdout)?
+    assert_envelope(j_conflict, false, "verify", 2)
+
+    let o_no_cmd = dispatch_in_memory(["--json"], files, "")
+    assert o_no_cmd.exit_code == 2
+    let j_no_cmd = parse_json_line(o_no_cmd.stdout)?
+    assert_envelope(j_no_cmd, false, "cli", 2)
+
+    let o_help = dispatch_in_memory(["--help", "--json"], files, "")
+    assert o_help.exit_code == 0
+    let j_help = parse_json_line(o_help.stdout)?
+    assert_envelope(j_help, true, "help", 0)
+}
+
+test "cli check: duplicate policy id, empty action set, always true unless, and template slot emit fix_hints" {
+    let pol = """
+        @id("dup")
+        permit (
+            principal == ?principal,
+            action in [],
+            resource
+        )
+        unless { true };
+
+        @id("dup")
+        permit (
+            principal,
+            action,
+            resource
+        );
+    """
+    let out = run_check_str(pol, "lints.cedar", .None, true)
+    assert out.exit_code == 1
+    let j = parse_json_line(out.stdout)?
+    assert_envelope(j, false, "check", 1)
+    let .Some(ec) = json_field(j, "error_count") else { assert false }
+    assert ec.as_u64() == .Some(1)
+    let .Some(wc) = json_field(j, "warning_count") else { assert false }
+    assert wc.as_u64() == .Some(3)
+    let .Some(.List { items }) = json_field(j, "findings") else { assert false }
+    assert items.len() == 4
+    for i in 0..items.len() {
+        let f = items.get(i)
+        let .Some(.Str { value: hint }) = json_field(f, "fix_hint") else { assert false }
+        assert !hint.is_empty()
+    }
+}
+
+test "cli text mode & malformed JSON inputs return expected exit codes" {
+    let bad_ent = run_eval_str("permit (principal, action, resource);", "{not valid json", "{}", true)
+    assert bad_ent.exit_code == 1
+    let j_be = parse_json_line(bad_ent.stdout)?
+    assert_envelope(j_be, false, "eval", 1)
+    let .Some(be_err) = json_field(j_be, "error") else { assert false }
+    assert json_field(be_err, "kind") == .Some(.Str { value: "JsonError" })
+
+    let fmt_text = run_fmt_str("permit(principal,action,resource);", "a.cedar", .Check, false)
+    assert fmt_text.exit_code == 4
+    assert fmt_text.stderr.contains("needs formatting")
+
+    let sch_text = run_schema_str(sample_schema(), false)
+    assert sch_text.exit_code == 0
+    assert sch_text.stdout.contains("schema parsed")
+
+    let ast_text = run_ast_str("permit (principal, action, resource);", false)
+    assert ast_text.exit_code == 0
+    assert ast_text.stdout.contains("PolicySet")
+}

@@ -1,49 +1,501 @@
 namespace cedar.wasm
 
-priv fn copy_to_out(msg: str, mut out: [u8]) -> Option<u64> {
-    let n = msg.len()
-    if n > out.len() || n > 2_000_000_000 {
-        return .None
-    }
+@inline(never)
+priv fn push_s(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+}
+
+@inline(never)
+priv fn push_b(mut out: std.bytes.Bytes, c: u8) {
+    out.push_byte(c)
+}
+
+@inline(never)
+priv fn push_u(mut out: std.bytes.Bytes, n: u64) {
+    out.push_u64(n)
+}
+
+@inline(never)
+priv fn copy_str_at(s: str, mut out: [u8], off: u64) {
+    let bytes: [u8] = s
+    let n = bytes.len()
     for i in 0..n {
-        out[i] = msg.byte(i)
+        out[off + i] = bytes[i]
     }
-    .Some(n)
 }
 
-priv fn write_ok(msg: str, mut out: [u8]) -> i32 {
-    let .Some(n) = copy_to_out(msg, mut out) else {
-        return -1
-    }
-    n.to_i32()
-}
-
+@inline(never)
 priv fn write_err(msg: str, mut out: [u8]) -> i32 {
-    let .Some(n) = copy_to_out(msg, mut out) else {
+    let n = msg.len()
+    if n == 0 || n > out.len() || n > 2_000_000_000 {
         return -1
     }
-    if n == 0 {
-        return -1
-    }
+    copy_str_at(msg, mut out, 0)
     -(n.to_i32())
 }
 
-priv fn format_finding(src: str, f: cedar.LintFinding) -> str {
-    let lc = cedar.line_col(src, f.span.start)
-    let sev = if f.severity == .Error { "error" } else { "warning" }
-    "$sev[${std.text.show(f.code)}] at ${lc.line}:${lc.col} (policy #${f.policy_index}): ${f.message}"
+@inline(never)
+priv fn write_err2(a: str, b: str, mut out: [u8]) -> i32 {
+    let na = a.len()
+    let total = na + b.len()
+    if total == 0 || total > out.len() || total > 2_000_000_000 {
+        return -1
+    }
+    copy_str_at(a, mut out, 0)
+    copy_str_at(b, mut out, na)
+    -(total.to_i32())
 }
+
+@inline(never)
+priv fn write_utf8_err(subject: str, mut out: [u8]) -> i32 {
+    let a = "error: "
+    let c = " is not valid UTF-8"
+    let na = a.len()
+    let nb = subject.len()
+    let total = na + nb + c.len()
+    if total > out.len() || total > 2_000_000_000 {
+        return -1
+    }
+    copy_str_at(a, mut out, 0)
+    copy_str_at(subject, mut out, na)
+    copy_str_at(c, mut out, na + nb)
+    -(total.to_i32())
+}
+
+@inline(never)
+priv fn write_ok(msg: str, mut out: [u8]) -> i32 {
+    let n = msg.len()
+    if n > out.len() || n > 2_000_000_000 {
+        return -1
+    }
+    copy_str_at(msg, mut out, 0)
+    n.to_i32()
+}
+
+@inline(never)
+priv fn write_bytes(buf: std.bytes.Bytes, is_err: bool, mut out: [u8]) -> i32 {
+    let s = buf.view_of()
+    let n = s.len()
+    if n > out.len() || n > 2_000_000_000 {
+        return -1
+    }
+    if is_err && n == 0 {
+        return -1
+    }
+    for i in 0..n {
+        out[i] = s[i]
+    }
+    if is_err {
+        -(n.to_i32())
+    } else {
+        n.to_i32()
+    }
+}
+
+priv fn is_blank(s: str) -> bool {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    for i in 0..n {
+        let b = bytes[i]
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lint_code_name(code: cedar.LintCode) -> str {
+    match code {
+        .UnknownEntityType => "LintCode.UnknownEntityType"
+        .UnknownAction => "LintCode.UnknownAction"
+        .IncompatiblePrincipal => "LintCode.IncompatiblePrincipal"
+        .IncompatibleResource => "LintCode.IncompatibleResource"
+        .EmptyActionSet => "LintCode.EmptyActionSet"
+        .AlwaysFalseCondition => "LintCode.AlwaysFalseCondition"
+        .AlwaysTrueUnless => "LintCode.AlwaysTrueUnless"
+        .DuplicatePolicyId => "LintCode.DuplicatePolicyId"
+        .UnboundTemplateSlot => "LintCode.UnboundTemplateSlot"
+    }
+}
+
+@inline(never)
+priv fn push_finding(mut report: std.bytes.Bytes, src: str, f: cedar.LintFinding) {
+    let lc = cedar.line_col(src, f.span.start)
+    push_s(mut report, if f.severity == .Error { "error[" } else { "warning[" })
+    push_s(mut report, lint_code_name(f.code))
+    push_s(mut report, "] at ")
+    push_u(mut report, lc.line)
+    push_b(mut report, ':')
+    push_u(mut report, lc.col)
+    push_s(mut report, " (policy #")
+    push_u(mut report, f.policy_index)
+    push_s(mut report, "): ")
+    push_s(mut report, f.message)
+    push_b(mut report, '\n')
+}
+
+// ============================================================================
+// Compact single-buffer AST renderer (avoids pulling in derived `Show` tables)
+// ============================================================================
+
+@inline(never)
+priv fn ast_push_quoted(mut out: std.bytes.Bytes, s: str) {
+    push_b(mut out, '"')
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let start: u64 = 0
+    for i in 0..n {
+        let b = bytes[i]
+        if b == '"' || b == '\\' || b == '\n' || b == '\r' || b == '\t' {
+            if i > start {
+                out.push_bytes(bytes[start..i])
+            }
+            if b == '"' {
+                push_s(mut out, "\\\"")
+            } else if b == '\\' {
+                push_s(mut out, "\\\\")
+            } else if b == '\n' {
+                push_s(mut out, "\\n")
+            } else if b == '\r' {
+                push_s(mut out, "\\r")
+            } else {
+                push_s(mut out, "\\t")
+            }
+            start = i + 1
+        }
+    }
+    if start < n {
+        out.push_bytes(bytes[start..n])
+    }
+    push_b(mut out, '"')
+}
+
+@inline(never)
+priv fn ast_push_path(mut out: std.bytes.Bytes, p: cedar.Path) {
+    for i in 0..p.namespaces.len() {
+        push_s(mut out, p.namespaces[i])
+        push_s(mut out, "::")
+    }
+    push_s(mut out, p.basename)
+}
+
+@inline(never)
+priv fn ast_push_uid(mut out: std.bytes.Bytes, u: cedar.EntityUid) {
+    ast_push_path(mut out, u.entity_type)
+    push_s(mut out, "::")
+    ast_push_quoted(mut out, u.id)
+}
+
+@inline(never)
+priv fn ast_push_slot(mut out: std.bytes.Bytes, s: cedar.SlotId) {
+    push_s(mut out, if s == .Principal { "?principal" } else { "?resource" })
+}
+
+@inline(never)
+priv fn ast_push_target(mut out: std.bytes.Bytes, t: cedar.EntityOrSlot) {
+    match t {
+        .Entity(u) => ast_push_uid(mut out, u)
+        .Slot(s) => ast_push_slot(mut out, s)
+    }
+}
+
+@inline(never)
+priv fn ast_push_span(mut out: std.bytes.Bytes, sp: cedar.Span) {
+    push_u(mut out, sp.start)
+    push_s(mut out, "..")
+    push_u(mut out, sp.end)
+}
+
+@inline(never)
+priv fn ast_push_wrapped_target(mut out: std.bytes.Bytes, prefix: str, t: cedar.EntityOrSlot) {
+    push_s(mut out, prefix)
+    ast_push_target(mut out, t)
+    push_b(mut out, ')')
+}
+
+@inline(never)
+priv fn ast_push_wrapped_path(mut out: std.bytes.Bytes, prefix: str, p: cedar.Path) {
+    push_s(mut out, prefix)
+    ast_push_path(mut out, p)
+    push_b(mut out, ')')
+}
+
+@inline(never)
+priv fn ast_push_is_in(mut out: std.bytes.Bytes, ty: cedar.Path, target: cedar.EntityOrSlot) {
+    push_s(mut out, "IsIn(")
+    ast_push_path(mut out, ty)
+    push_s(mut out, ", ")
+    ast_push_target(mut out, target)
+    push_b(mut out, ')')
+}
+
+priv fn ast_binop_name(op: cedar.BinaryOp) -> str {
+    match op {
+        .Or => "||"
+        .And => "&&"
+        .Eq => "=="
+        .Neq => "!="
+        .Lt => "<"
+        .Lte => "<="
+        .Gt => ">"
+        .Gte => ">="
+        .In => "in"
+        .Add => "+"
+        .Sub => "-"
+        .Mul => "*"
+    }
+}
+
+@inline(never)
+priv fn ast_push_expr_list(mut out: std.bytes.Bytes, exprs: [cedar.Expr]) {
+    push_b(mut out, '[')
+    for i in 0..exprs.len() {
+        if i > 0 {
+            push_s(mut out, ", ")
+        }
+        ast_push_expr(mut out, exprs[i])
+    }
+    push_b(mut out, ']')
+}
+
+priv fn ast_push_expr(mut out: std.bytes.Bytes, e: cedar.Expr) {
+    match e {
+        .BoolLit(b) => push_s(mut out, if b { "Bool(true)" } else { "Bool(false)" })
+        .IntLit(n) => {
+            push_s(mut out, "Int(")
+            out.push_i64(n)
+            push_b(mut out, ')')
+        }
+        .StrLit(s) => {
+            push_s(mut out, "Str(")
+            ast_push_quoted(mut out, s)
+            push_b(mut out, ')')
+        }
+        .Var(v) => {
+            push_s(mut out, match v {
+                .Principal => "Var(principal)"
+                .Action => "Var(action)"
+                .Resource => "Var(resource)"
+                .Context => "Var(context)"
+            })
+        }
+        .Slot(s) => {
+            push_s(mut out, "Slot(")
+            ast_push_slot(mut out, s)
+            push_b(mut out, ')')
+        }
+        .EntityUid(u) => {
+            push_s(mut out, "EntityUid(")
+            ast_push_uid(mut out, u)
+            push_b(mut out, ')')
+        }
+        .If { cond, then_expr, else_expr } => {
+            push_s(mut out, "If { cond: ")
+            ast_push_expr(mut out, cond.view())
+            push_s(mut out, ", then: ")
+            ast_push_expr(mut out, then_expr.view())
+            push_s(mut out, ", else: ")
+            ast_push_expr(mut out, else_expr.view())
+            push_s(mut out, " }")
+        }
+        .Binary { op, lhs, rhs } => {
+            push_s(mut out, "Binary(")
+            push_s(mut out, ast_binop_name(op))
+            push_s(mut out, ", ")
+            ast_push_expr(mut out, lhs.view())
+            push_s(mut out, ", ")
+            ast_push_expr(mut out, rhs.view())
+            push_b(mut out, ')')
+        }
+        .Unary { op, expr } => {
+            push_s(mut out, if op == .Not { "Unary(!, " } else { "Unary(-, " })
+            ast_push_expr(mut out, expr.view())
+            push_b(mut out, ')')
+        }
+        .Has { target, attrs } => {
+            push_s(mut out, "Has(")
+            ast_push_expr(mut out, target.view())
+            push_s(mut out, ", [")
+            for i in 0..attrs.len() {
+                if i > 0 {
+                    push_s(mut out, ", ")
+                }
+                ast_push_quoted(mut out, attrs[i])
+            }
+            push_s(mut out, "])")
+        }
+        .Like { target, pattern } => {
+            push_s(mut out, "Like(")
+            ast_push_expr(mut out, target.view())
+            push_s(mut out, ", [")
+            for i in 0..pattern.len() {
+                if i > 0 {
+                    push_s(mut out, ", ")
+                }
+                match pattern[i] {
+                    .Literal(lit) => ast_push_quoted(mut out, lit)
+                    .Wildcard => push_b(mut out, '*')
+                }
+            }
+            push_s(mut out, "])")
+        }
+        .Is { target, entity_type, in_entity } => {
+            push_s(mut out, "Is(")
+            ast_push_expr(mut out, target.view())
+            push_s(mut out, ", ")
+            ast_push_path(mut out, entity_type)
+            if in_entity is .Some(in_e) {
+                push_s(mut out, ", in: ")
+                ast_push_expr(mut out, in_e.view())
+            }
+            push_b(mut out, ')')
+        }
+        .GetAttr { target, attr } => {
+            push_s(mut out, "GetAttr(")
+            ast_push_expr(mut out, target.view())
+            push_s(mut out, ", ")
+            ast_push_quoted(mut out, attr)
+            push_b(mut out, ')')
+        }
+        .Call { func, args } => {
+            push_s(mut out, "Call(")
+            ast_push_path(mut out, func)
+            push_s(mut out, ", ")
+            ast_push_expr_list(mut out, args.view_of())
+            push_b(mut out, ')')
+        }
+        .MethodCall { receiver, method, args } => {
+            push_s(mut out, "MethodCall(")
+            ast_push_expr(mut out, receiver.view())
+            push_s(mut out, ", ")
+            ast_push_quoted(mut out, method)
+            push_s(mut out, ", ")
+            ast_push_expr_list(mut out, args.view_of())
+            push_b(mut out, ')')
+        }
+        .Set(elems) => {
+            push_s(mut out, "Set(")
+            ast_push_expr_list(mut out, elems.view_of())
+            push_b(mut out, ')')
+        }
+        .Record(entries) => {
+            push_s(mut out, "Record({")
+            for i in 0..entries.len() {
+                if i > 0 {
+                    push_s(mut out, ", ")
+                }
+                ast_push_quoted(mut out, entries[i].key)
+                push_s(mut out, ": ")
+                ast_push_expr(mut out, entries[i].value)
+            }
+            push_s(mut out, "})")
+        }
+    }
+}
+
+@inline(never)
+priv fn ast_push_policy(mut out: std.bytes.Bytes, p: cedar.Policy) {
+    push_s(mut out, "Policy { annotations: [")
+    for i in 0..p.annotations.len() {
+        if i > 0 {
+            push_s(mut out, ", ")
+        }
+        let a = p.annotations[i]
+        push_s(mut out, "Annotation { key: ")
+        ast_push_quoted(mut out, a.key)
+        push_s(mut out, ", value: ")
+        match a.value {
+            .Some(v) => {
+                push_s(mut out, "Some(")
+                ast_push_quoted(mut out, v)
+                push_b(mut out, ')')
+            }
+            .None => push_s(mut out, "None")
+        }
+        push_s(mut out, ", span: ")
+        ast_push_span(mut out, a.span)
+        push_s(mut out, " }")
+    }
+    push_s(mut out, "], effect: ")
+    push_s(mut out, if p.effect == .Permit { "Permit" } else { "Forbid" })
+    push_s(mut out, ", principal: ")
+    match p.principal {
+        .Any => push_s(mut out, "Any")
+        .Eq(t) => ast_push_wrapped_target(mut out, "Eq(", t)
+        .In(t) => ast_push_wrapped_target(mut out, "In(", t)
+        .Is(ty) => ast_push_wrapped_path(mut out, "Is(", ty)
+        .IsIn { entity_type, target } => ast_push_is_in(mut out, entity_type, target)
+    }
+    push_s(mut out, ", action: ")
+    match p.action {
+        .Any => push_s(mut out, "Any")
+        .Eq(u) => {
+            push_s(mut out, "Eq(")
+            ast_push_uid(mut out, u)
+            push_b(mut out, ')')
+        }
+        .In(u) => {
+            push_s(mut out, "In(")
+            ast_push_uid(mut out, u)
+            push_b(mut out, ')')
+        }
+        .InSet(us) => {
+            push_s(mut out, "InSet([")
+            for i in 0..us.len() {
+                if i > 0 {
+                    push_s(mut out, ", ")
+                }
+                ast_push_uid(mut out, us[i])
+            }
+            push_s(mut out, "])")
+        }
+    }
+    push_s(mut out, ", resource: ")
+    match p.resource {
+        .Any => push_s(mut out, "Any")
+        .Eq(t) => ast_push_wrapped_target(mut out, "Eq(", t)
+        .In(t) => ast_push_wrapped_target(mut out, "In(", t)
+        .Is(ty) => ast_push_wrapped_path(mut out, "Is(", ty)
+        .IsIn { entity_type, target } => ast_push_is_in(mut out, entity_type, target)
+    }
+    push_s(mut out, ", conditions: [")
+    for i in 0..p.conditions.len() {
+        if i > 0 {
+            push_s(mut out, ", ")
+        }
+        let c = p.conditions[i]
+        push_s(mut out, if c.kind == .When { "When { body: " } else { "Unless { body: " })
+        ast_push_expr(mut out, c.body)
+        push_s(mut out, ", span: ")
+        ast_push_span(mut out, c.span)
+        push_s(mut out, " }")
+    }
+    push_s(mut out, "], span: ")
+    ast_push_span(mut out, p.span)
+    push_s(mut out, " }")
+}
+
+priv fn ast_push_policy_set(mut out: std.bytes.Bytes, set: cedar.PolicySet) {
+    push_s(mut out, "PolicySet { policies: [")
+    for i in 0..set.policies.len() {
+        if i > 0 {
+            push_s(mut out, ", ")
+        }
+        ast_push_policy(mut out, set.policies[i])
+    }
+    push_s(mut out, "] }")
+}
+
+// ============================================================================
+// Export implementations
+// ============================================================================
 
 priv fn fmt_inner(src: [u8], mut out: [u8]) -> i32 {
     let text = std.text.from_utf8_slice(src) catch {
-        std.Malformed { .. } => {
-            return write_err("error: input is not valid UTF-8", mut out)
-        }
+        std.Malformed { .. } => return write_utf8_err("input", mut out)
     }
     let set = cedar.parse_policy_set(text) catch {
-        err => {
-            return write_err(cedar.format_error(text, err), mut out)
-        }
+        err => return write_err(cedar.format_error(text, err), mut out)
     }
     let formatted = cedar.format_policy_set(set)
     write_ok(formatted, mut out)
@@ -51,14 +503,10 @@ priv fn fmt_inner(src: [u8], mut out: [u8]) -> i32 {
 
 priv fn check_inner(pol_src: [u8], schema_src: [u8], mut out: [u8]) -> i32 {
     let pol_text = std.text.from_utf8_slice(pol_src) catch {
-        std.Malformed { .. } => {
-            return write_err("error: policies input is not valid UTF-8", mut out)
-        }
+        std.Malformed { .. } => return write_utf8_err("policies input", mut out)
     }
     let set = cedar.parse_policy_set(pol_text) catch {
-        err => {
-            return write_err("policy ${cedar.format_error(pol_text, err)}", mut out)
-        }
+        err => return write_err2("policy ", cedar.format_error(pol_text, err), mut out)
     }
 
     let has_schema = false
@@ -68,15 +516,11 @@ priv fn check_inner(pol_src: [u8], schema_src: [u8], mut out: [u8]) -> i32 {
 
     let findings: Vec<cedar.LintFinding> = if schema_src.len() > 0 {
         let schema_text = std.text.from_utf8_slice(schema_src) catch {
-            std.Malformed { .. } => {
-                return write_err("error: schema input is not valid UTF-8", mut out)
-            }
+            std.Malformed { .. } => return write_utf8_err("schema input", mut out)
         }
-        if !schema_text.trim().is_empty() {
+        if !is_blank(schema_text) {
             let schema = cedar.parse_schema(schema_text) catch {
-                err => {
-                    return write_err("schema ${cedar.format_error(schema_text, err)}", mut out)
-                }
+                err => return write_err2("schema ", cedar.format_error(schema_text, err), mut out)
             }
             has_schema = true
             ns_count = schema.namespaces.len()
@@ -92,13 +536,12 @@ priv fn check_inner(pol_src: [u8], schema_src: [u8], mut out: [u8]) -> i32 {
         cedar.lint_policies(set)
     }
 
-    let report = std.bytes.Bytes.new()
+    let report = std.bytes.Bytes.with_capacity(256)
     let err_count: u64 = 0
     let warn_count: u64 = 0
 
     for f in findings {
-        report.push_str(format_finding(pol_text, f))
-        report.push_byte('\n')
+        push_finding(mut report, pol_text, f)
         if f.severity == .Error {
             err_count += 1
         } else {
@@ -108,38 +551,75 @@ priv fn check_inner(pol_src: [u8], schema_src: [u8], mut out: [u8]) -> i32 {
 
     let pol_count = set.policies.len()
     if !findings.is_empty() {
-        report.push_str("---\n")
-    }
-    let mode_summary = if has_schema {
-        "schema validated: $ns_count namespace(s), $ent_count entity type(s), $act_count action(s)"
-    } else {
-        "lint only (no schema)"
+        push_s(mut report, "---\n")
     }
 
     if err_count > 0 {
-        report.push_str("failed: $err_count error(s), $warn_count warning(s) in $pol_count policy(s) ($mode_summary)\n")
-        let s = report.to_str() ?? "failed: validation errors"
-        return write_err(s, mut out)
+        push_s(mut report, "failed: ")
+        push_u(mut report, err_count)
+        push_s(mut report, " error(s), ")
+        push_u(mut report, warn_count)
+        push_s(mut report, " warning(s) in ")
+        push_u(mut report, pol_count)
+        push_s(mut report, " policy(s) (")
+    } else {
+        push_s(mut report, "ok: ")
+        push_u(mut report, pol_count)
+        push_s(mut report, " policy(s) checked — 0 error(s), ")
+        push_u(mut report, warn_count)
+        push_s(mut report, " warning(s) (")
     }
 
-    report.push_str("ok: $pol_count policy(s) checked — 0 error(s), $warn_count warning(s) ($mode_summary)\n")
-    let s = report.to_str() ?? "ok"
-    write_ok(s, mut out)
+    if has_schema {
+        push_s(mut report, "schema validated: ")
+        push_u(mut report, ns_count)
+        push_s(mut report, " namespace(s), ")
+        push_u(mut report, ent_count)
+        push_s(mut report, " entity type(s), ")
+        push_u(mut report, act_count)
+        push_s(mut report, " action(s)")
+    } else {
+        push_s(mut report, "lint only (no schema)")
+    }
+    push_s(mut report, ")\n")
+
+    write_bytes(report, err_count > 0, mut out)
 }
 
 priv fn ast_inner(src: [u8], mut out: [u8]) -> i32 {
     let text = std.text.from_utf8_slice(src) catch {
-        std.Malformed { .. } => {
-            return write_err("error: input is not valid UTF-8", mut out)
-        }
+        std.Malformed { .. } => return write_utf8_err("input", mut out)
     }
     let set = cedar.parse_policy_set(text) catch {
-        err => {
-            return write_err(cedar.format_error(text, err), mut out)
-        }
+        err => return write_err(cedar.format_error(text, err), mut out)
     }
-    let rendered = std.text.show(set)
-    write_ok(rendered, mut out)
+    let buf = std.bytes.Bytes.with_capacity(512)
+    ast_push_policy_set(mut buf, set)
+    write_bytes(buf, false, mut out)
+}
+
+priv fn eval_inner(pol_src: [u8], ent_src: [u8], req_src: [u8], mut out: [u8]) -> i32 {
+    let pol_text = std.text.from_utf8_slice(pol_src) catch {
+        std.Malformed { .. } => return write_utf8_err("policies input", mut out)
+    }
+    let ent_text = std.text.from_utf8_slice(ent_src) catch {
+        std.Malformed { .. } => return write_utf8_err("entities input", mut out)
+    }
+    let req_text = std.text.from_utf8_slice(req_src) catch {
+        std.Malformed { .. } => return write_utf8_err("request input", mut out)
+    }
+    let set = cedar.parse_policy_set(pol_text) catch {
+        err => return write_err2("policy ", cedar.format_error(pol_text, err), mut out)
+    }
+    let store = cedar.parse_entities_json(ent_text) catch {
+        err => return write_err2("entities error: ", err.message, mut out)
+    }
+    let req = cedar.parse_request_json(req_text) catch {
+        err => return write_err2("request error: ", err.message, mut out)
+    }
+    let resp = cedar.authorize(set, store, req)
+    let explained = cedar.format_response_explain(set, resp)
+    write_ok(explained, mut out)
 }
 
 /// Parse and format a Cedar policy set into canonical Cedar syntax.
@@ -156,31 +636,7 @@ pub fn wasm_check(pol_src: [u8], schema_src: [u8], mut out: [u8]) -> i32 {
     check_inner(pol_src, schema_src, mut out)
 }
 
-priv fn eval_inner(pol_src: [u8], ent_src: [u8], req_src: [u8], mut out: [u8]) -> i32 {
-    let pol_text = std.text.from_utf8_slice(pol_src) catch {
-        std.Malformed { .. } => return write_err("error: policies input is not valid UTF-8", mut out)
-    }
-    let ent_text = std.text.from_utf8_slice(ent_src) catch {
-        std.Malformed { .. } => return write_err("error: entities input is not valid UTF-8", mut out)
-    }
-    let req_text = std.text.from_utf8_slice(req_src) catch {
-        std.Malformed { .. } => return write_err("error: request input is not valid UTF-8", mut out)
-    }
-    let set = cedar.parse_policy_set(pol_text) catch {
-        err => return write_err("policy ${cedar.format_error(pol_text, err)}", mut out)
-    }
-    let store = cedar.parse_entities_json(ent_text) catch {
-        err => return write_err("entities error: ${err.message}", mut out)
-    }
-    let req = cedar.parse_request_json(req_text) catch {
-        err => return write_err("request error: ${err.message}", mut out)
-    }
-    let resp = cedar.authorize(set, store, req)
-    let explained = cedar.format_response_explain(set, resp)
-    write_ok(explained, mut out)
-}
-
-/// Parse a Cedar policy set and write its structured AST (`std.text.show`).
+/// Parse a Cedar policy set and write its structured AST.
 /// Returns bytes written (>= 0) on success, -len on error message written, or -1 if `out` is too small.
 @export("cedar_ast")
 pub fn wasm_ast(src: [u8], mut out: [u8]) -> i32 {

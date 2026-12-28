@@ -35,27 +35,38 @@ priv fn jsn_is_valid_ident(s: str) -> bool {
     true
 }
 
+/// Zero-alloc byte-scanning Cedar type path parser (avoids `std.text.split`).
 priv fn jsn_parse_type_path(s: str) -> Path fails { JsonError } {
-    if s.is_empty() {
+    let n = s.len()
+    if n == 0 {
         fail JsonError.new("entity type cannot be empty")
-    }
-    let parts = s.split("::")
-    let count = parts.len()
-    if count == 0 {
-        fail JsonError.new("entity type cannot be empty")
-    }
-    for part in parts {
-        if !jsn_is_valid_ident(part) {
-            fail JsonError.new("invalid Cedar entity type `$s`")
-        }
     }
     let namespaces: Vec<str> = []
-    for i in 0..(count - 1) {
-        namespaces.push(parts[i].clone())
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == ':' {
+            if i + 1 >= n || s.byte(i + 1) != ':' {
+                fail JsonError.new("invalid Cedar entity type `$s`")
+            }
+            let seg: view str = s[start..i]
+            if !jsn_is_valid_ident(seg) {
+                fail JsonError.new("invalid Cedar entity type `$s`")
+            }
+            namespaces.push(seg.to_owned())
+            i += 2
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    let last: view str = s[start..n]
+    if !jsn_is_valid_ident(last) {
+        fail JsonError.new("invalid Cedar entity type `$s`")
     }
     Path {
         namespaces: move namespaces,
-        basename: parts[count - 1].clone(),
+        basename: last.to_owned(),
     }
 }
 
@@ -70,36 +81,279 @@ pub fn parse_entity_uid_str(s: str) -> EntityUid fails { JsonError } {
     }
 }
 
-priv fn jsn_parse_uid_obj(v: std.json.Value) -> EntityUid fails { JsonError } {
-    let .Object { keys, values } = v else {
-        fail JsonError.new("expected JSON object `{\"type\": ..., \"id\": ...}` for entity UID")
+// ============================================================================
+// Private zero-DOM RFC 8259 streaming JSON scanner
+// ============================================================================
+
+@derive(Copy)
+priv struct JsnScanner {
+    pos: u64
+    depth: u64
+}
+
+priv fn jsn_skip_ws(src: str, mut sc: JsnScanner) {
+    let n = src.len()
+    while sc.pos < n {
+        let b = src.byte(sc.pos)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            sc.pos += 1
+        } else {
+            break
+        }
     }
-    let n = std.num.min<u64>(keys.len(), values.len())
+}
+
+priv fn jsn_enter(mut sc: JsnScanner) fails { JsonError } {
+    if sc.depth >= 128 {
+        fail JsonError.new("invalid JSON: maximum nesting depth exceeded")
+    }
+    sc.depth += 1
+}
+
+priv fn jsn_expect_byte(src: str, mut sc: JsnScanner, want: u8, err: str) fails { JsonError } {
+    jsn_skip_ws(src, mut sc)
+    if sc.pos >= src.len() || src.byte(sc.pos) != want {
+        fail JsonError.new(err)
+    }
+    sc.pos += 1
+}
+
+priv fn jsn_hex4(src: str, mut sc: JsnScanner) -> u32 fails { JsonError } {
+    if sc.pos + 4 > src.len() {
+        fail JsonError.new("invalid JSON: incomplete `\\u` escape")
+    }
+    let val: u32 = 0
+    for _ in 0..4 {
+        let b = src.byte(sc.pos)
+        sc.pos += 1
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u32()
+        } else {
+            fail JsonError.new("invalid JSON: invalid hex digit in `\\u` escape")
+        }
+        val = (val << 4) | d
+    }
+    val
+}
+
+priv fn jsn_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7F {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn jsn_read_str(src: str, mut sc: JsnScanner, err_not_str: str) -> str fails { JsonError } {
+    jsn_skip_ws(src, mut sc)
+    let n = src.len()
+    if sc.pos >= n || src.byte(sc.pos) != '"' {
+        fail JsonError.new(err_not_str)
+    }
+    sc.pos += 1
+    let start = sc.pos
+
+    // Fast path: unescaped JSON string (zero `Bytes` buffer allocation; SSO inline for <= 23 bytes).
+    while sc.pos < n {
+        let b = src.byte(sc.pos)
+        if b == '"' {
+            let slice: view str = src[start..sc.pos]
+            sc.pos += 1
+            return slice.to_owned()
+        }
+        if b == '\\' {
+            break
+        }
+        if b < 0x20 {
+            fail JsonError.new("invalid JSON: unescaped control character in string")
+        }
+        sc.pos += 1
+    }
+
+    if sc.pos >= n {
+        fail JsonError.new("invalid JSON: unterminated string")
+    }
+
+    // Slow path: decode JSON escapes.
+    let out = std.bytes.Bytes.with_capacity((sc.pos - start) + 16)
+    if sc.pos > start {
+        let prefix: view str = src[start..sc.pos]
+        out.push_str(prefix)
+    }
+
+    while sc.pos < n {
+        let b = src.byte(sc.pos)
+        if b == '"' {
+            sc.pos += 1
+            return out.to_str() catch {
+                std.Malformed { .. } => fail JsonError.new("invalid JSON: invalid UTF-8 in string")
+            }
+        }
+        if b < 0x20 {
+            fail JsonError.new("invalid JSON: unescaped control character in string")
+        }
+        if b != '\\' {
+            out.push_byte(b)
+            sc.pos += 1
+            continue
+        }
+        sc.pos += 1
+        if sc.pos >= n {
+            fail JsonError.new("invalid JSON: unterminated escape in string")
+        }
+        let esc = src.byte(sc.pos)
+        sc.pos += 1
+        match esc {
+            '"' => out.push_byte('"')
+            '\\' => out.push_byte('\\')
+            '/' => out.push_byte('/')
+            'b' => out.push_byte(8)
+            'f' => out.push_byte(12)
+            'n' => out.push_byte('\n')
+            'r' => out.push_byte('\r')
+            't' => out.push_byte('\t')
+            'u' => {
+                let u1 = jsn_hex4(src, mut sc)?
+                if u1 >= 0xD800 && u1 <= 0xDBFF {
+                    if sc.pos + 2 <= n && src.byte(sc.pos) == '\\' && src.byte(sc.pos + 1) == 'u' {
+                        let saved = sc.pos
+                        sc.pos += 2
+                        let u2 = jsn_hex4(src, mut sc)?
+                        if u2 >= 0xDC00 && u2 <= 0xDFFF {
+                            let cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
+                            jsn_push_utf8(mut out, cp)
+                        } else {
+                            sc.pos = saved
+                            jsn_push_utf8(mut out, 0xFFFD)
+                        }
+                    } else {
+                        jsn_push_utf8(mut out, 0xFFFD)
+                    }
+                } else if u1 >= 0xDC00 && u1 <= 0xDFFF {
+                    jsn_push_utf8(mut out, 0xFFFD)
+                } else {
+                    jsn_push_utf8(mut out, u1)
+                }
+            }
+            _ => fail JsonError.new("invalid JSON: unknown escape sequence")
+        }
+    }
+    fail JsonError.new("invalid JSON: unterminated string")
+}
+
+priv fn jsn_read_i64(src: str, mut sc: JsnScanner) -> i64 fails { JsonError } {
+    let n = src.len()
+    let neg = false
+    if sc.pos < n && src.byte(sc.pos) == '-' {
+        neg = true
+        sc.pos += 1
+    }
+    if sc.pos >= n {
+        fail JsonError.new("invalid JSON: expected number")
+    }
+    let first = src.byte(sc.pos)
+    if first < '0' || first > '9' {
+        fail JsonError.new("invalid JSON: expected digit in number")
+    }
+    if first == '0' && sc.pos + 1 < n {
+        let next = src.byte(sc.pos + 1)
+        if next >= '0' && next <= '9' {
+            fail JsonError.new("invalid JSON: leading zero in number")
+        }
+    }
+    let max_mag: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let acc: u64 = 0
+    while sc.pos < n {
+        let b = src.byte(sc.pos)
+        if b < '0' || b > '9' {
+            break
+        }
+        let d = (b - '0').to_u64()
+        if acc > (max_mag - d) / 10 {
+            fail JsonError.new("Cedar Long requires an exact 64-bit integer")
+        }
+        acc = acc * 10 + d
+        sc.pos += 1
+    }
+    if sc.pos < n {
+        let trail = src.byte(sc.pos)
+        if trail == '.' || trail == 'e' || trail == 'E' {
+            fail JsonError.new("Cedar Long requires an exact 64-bit integer")
+        }
+    }
+    if neg {
+        if acc == 9223372036854775808u64 {
+            return std.i64.MIN
+        }
+        return -(acc.to_i64())
+    }
+    acc.to_i64()
+}
+
+priv fn jsn_matches_lit(src: str, pos: u64, lit: str) -> bool {
+    let l = lit.len()
+    if pos + l > src.len() {
+        return false
+    }
+    for i in 0..l {
+        if src.byte(pos + i) != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn jsn_finish_uid_obj(src: str, mut sc: JsnScanner, move first_key: str) -> EntityUid fails { JsonError } {
     let ty_opt: Option<str> = .None
     let id_opt: Option<str> = .None
-    for i in 0..n {
-        let k = keys.get(i)
-        let val = values.get(i)
+    let k = move first_key
+    let is_first = true
+
+    while true {
+        if !is_first {
+            k = jsn_read_str(src, mut sc, "invalid JSON: expected field name in entity UID object")?
+        }
+        is_first = false
+        jsn_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in entity UID object")?
         if k == "type" {
             if ty_opt is .Some(_) {
                 fail JsonError.new("duplicate `type` field in entity UID object")
             }
-            let .Str { value } = val else {
-                fail JsonError.new("entity UID `type` field must be a string")
-            }
-            ty_opt = .Some(value.clone())
+            ty_opt = .Some(jsn_read_str(src, mut sc, "entity UID `type` field must be a string")?)
         } else if k == "id" {
             if id_opt is .Some(_) {
                 fail JsonError.new("duplicate `id` field in entity UID object")
             }
-            let .Str { value } = val else {
-                fail JsonError.new("entity UID `id` field must be a string")
-            }
-            id_opt = .Some(value.clone())
+            id_opt = .Some(jsn_read_str(src, mut sc, "entity UID `id` field must be a string")?)
         } else {
             fail JsonError.new("unexpected field `$k` in entity UID object")
         }
+
+        jsn_skip_ws(src, mut sc)
+        if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+            sc.pos += 1
+            continue
+        }
+        break
     }
+
+    jsn_expect_byte(src, mut sc, '}', "invalid JSON: expected `}` after entity UID object")?
+    sc.depth -= 1
+
     let .Some(ty_str) = ty_opt else {
         fail JsonError.new("missing required `type` field in entity UID object")
     }
@@ -110,51 +364,86 @@ priv fn jsn_parse_uid_obj(v: std.json.Value) -> EntityUid fails { JsonError } {
     EntityUid { entity_type: move entity_type, id: move id_str }
 }
 
-priv fn jsn_parse_entity_uid(v: std.json.Value) -> EntityUid fails { JsonError } {
-    match v {
-        .Str { value } => parse_entity_uid_str(value)?
-        .Object { keys, values } => {
-            let n = std.num.min<u64>(keys.len(), values.len())
-            if n == 1 && keys.get(0) == "__entity" {
-                jsn_parse_uid_obj(values.get(0))?
-            } else {
-                jsn_parse_uid_obj(v)?
-            }
-        }
-        _ => fail JsonError.new("expected entity UID as string, `{\"type\", \"id\"}`, or `{\"__entity\": ...}`")
+priv fn jsn_parse_uid_obj(src: str, mut sc: JsnScanner) -> EntityUid fails { JsonError } {
+    jsn_expect_byte(src, mut sc, '{', "expected JSON object `{\"type\": ..., \"id\": ...}` for entity UID")?
+    jsn_enter(mut sc)?
+    jsn_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) == '}' {
+        sc.pos += 1
+        sc.depth -= 1
+        fail JsonError.new("missing required `type` field in entity UID object")
     }
+    let first_key = jsn_read_str(src, mut sc, "invalid JSON: expected field name in entity UID object")?
+    jsn_finish_uid_obj(src, mut sc, move first_key)?
 }
 
-priv fn jsn_parse_extn(v: std.json.Value) -> Value fails { JsonError } {
-    let .Object { keys, values } = v else {
-        fail JsonError.new("`__extn` value must be a JSON object `{\"fn\": ..., \"arg\": ...}`")
+priv fn jsn_parse_entity_uid(src: str, mut sc: JsnScanner) -> EntityUid fails { JsonError } {
+    jsn_skip_ws(src, mut sc)
+    if sc.pos >= src.len() {
+        fail JsonError.new("expected entity UID as string, `{\"type\", \"id\"}`, or `{\"__entity\": ...}`")
     }
-    let n = std.num.min<u64>(keys.len(), values.len())
+    let c = src.byte(sc.pos)
+    if c == '"' {
+        let s = jsn_read_str(src, mut sc, "expected string entity UID")?
+        return parse_entity_uid_str(s)?
+    }
+    if c == '{' {
+        sc.pos += 1
+        jsn_enter(mut sc)?
+        jsn_skip_ws(src, mut sc)
+        if sc.pos < src.len() && src.byte(sc.pos) == '}' {
+            sc.pos += 1
+            sc.depth -= 1
+            fail JsonError.new("missing required `type` field in entity UID object")
+        }
+        let first_key = jsn_read_str(src, mut sc, "invalid JSON: expected field name in entity UID object")?
+        if first_key == "__entity" {
+            jsn_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` after `__entity`")?
+            let uid = jsn_parse_uid_obj(src, mut sc)?
+            jsn_expect_byte(src, mut sc, '}', "unexpected extra field in `{\"__entity\": ...}` object")?
+            sc.depth -= 1
+            return uid
+        }
+        return jsn_finish_uid_obj(src, mut sc, move first_key)?
+    }
+    fail JsonError.new("expected entity UID as string, `{\"type\", \"id\"}`, or `{\"__entity\": ...}`")
+}
+
+priv fn jsn_parse_extn(src: str, mut sc: JsnScanner) -> Value fails { JsonError } {
+    jsn_expect_byte(src, mut sc, '{', "`__extn` value must be a JSON object `{\"fn\": ..., \"arg\": ...}`")?
+    jsn_enter(mut sc)?
     let fn_opt: Option<str> = .None
     let arg_opt: Option<str> = .None
-    for i in 0..n {
-        let k = keys.get(i)
-        let val = values.get(i)
-        if k == "fn" {
-            if fn_opt is .Some(_) {
-                fail JsonError.new("duplicate `fn` field in `__extn` object")
+
+    jsn_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            let k = jsn_read_str(src, mut sc, "invalid JSON: expected field name in `__extn` object")?
+            jsn_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in `__extn` object")?
+            if k == "fn" {
+                if fn_opt is .Some(_) {
+                    fail JsonError.new("duplicate `fn` field in `__extn` object")
+                }
+                fn_opt = .Some(jsn_read_str(src, mut sc, "`__extn` `fn` field must be a string")?)
+            } else if k == "arg" {
+                if arg_opt is .Some(_) {
+                    fail JsonError.new("duplicate `arg` field in `__extn` object")
+                }
+                arg_opt = .Some(jsn_read_str(src, mut sc, "`__extn` `arg` field must be a string")?)
+            } else {
+                fail JsonError.new("unexpected field `$k` in `__extn` object")
             }
-            let .Str { value } = val else {
-                fail JsonError.new("`__extn` `fn` field must be a string")
+            jsn_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
             }
-            fn_opt = .Some(value.clone())
-        } else if k == "arg" {
-            if arg_opt is .Some(_) {
-                fail JsonError.new("duplicate `arg` field in `__extn` object")
-            }
-            let .Str { value } = val else {
-                fail JsonError.new("`__extn` `arg` field must be a string")
-            }
-            arg_opt = .Some(value.clone())
-        } else {
-            fail JsonError.new("unexpected field `$k` in `__extn` object")
+            break
         }
     }
+    jsn_expect_byte(src, mut sc, '}', "invalid JSON: expected `}` after `__extn` object")?
+    sc.depth -= 1
+
     let .Some(fn_name) = fn_opt else {
         fail JsonError.new("missing required `fn` field in `__extn` object")
     }
@@ -185,63 +474,133 @@ priv fn jsn_entries_has_key(entries: Vec<ValueEntry>, key: str) -> bool {
     false
 }
 
-priv fn jsn_parse_record_entries(v: std.json.Value, label: str) -> Vec<ValueEntry> fails { JsonError } {
-    let .Object { keys, values } = v else {
-        fail JsonError.new("expected JSON object for $label")
-    }
-    let n = std.num.min<u64>(keys.len(), values.len())
-    let out: Vec<ValueEntry> = Vec.with_capacity<ValueEntry>(n)
-    for i in 0..n {
-        let k = keys.get(i)
-        if k == "__entity" || k == "__extn" {
-            fail JsonError.new("reserved key `$k` cannot appear as an attribute in $label")
+priv fn jsn_parse_record_entries(src: str, mut sc: JsnScanner, label: str) -> Vec<ValueEntry> fails { JsonError } {
+    jsn_expect_byte(src, mut sc, '{', "expected JSON object for $label")?
+    jsn_enter(mut sc)?
+    let out: Vec<ValueEntry> = []
+    jsn_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            let k = jsn_read_str(src, mut sc, "invalid JSON: expected string key in $label")?
+            if k == "__entity" || k == "__extn" {
+                fail JsonError.new("reserved key `$k` cannot appear as an attribute in $label")
+            }
+            if jsn_entries_has_key(out, k) {
+                fail JsonError.new("duplicate key `$k` in $label")
+            }
+            jsn_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in $label")?
+            let val = jsn_parse_value(src, mut sc)?
+            out.push(ValueEntry { key: move k, value: move val })
+            jsn_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
         }
-        if jsn_entries_has_key(out, k) {
-            fail JsonError.new("duplicate key `$k` in $label")
-        }
-        let val = jsn_parse_value(values.get(i))?
-        out.push(ValueEntry { key: k.clone(), value: move val })
     }
+    jsn_expect_byte(src, mut sc, '}', "invalid JSON: expected `}` after $label")?
+    sc.depth -= 1
     out
 }
 
-priv fn jsn_parse_value(v: std.json.Value) -> Value fails { JsonError } {
-    match v {
-        .Null => fail JsonError.new("Cedar values cannot be JSON null")
-        .Bool { value } => .Bool(value)
-        .Number { value } => {
-            let .Some(n) = v.as_i64() else {
-                fail JsonError.new("Cedar Long requires an exact 64-bit integer, got `${value.text}`")
-            }
-            .Long(n)
-        }
-        .Str { value } => .Str(value.clone())
-        .List { items } => {
-            let vals: Vec<Value> = Vec.with_capacity<Value>(items.len())
-            for i in 0..items.len() {
-                vals.push(jsn_parse_value(items.get(i))?)
-            }
-            value_set_from(vals)
-        }
-        .Object { keys, values } => {
-            let n = std.num.min<u64>(keys.len(), values.len())
-            if n == 1 && keys.get(0) == "__entity" {
-                let uid = jsn_parse_uid_obj(values.get(0))?
-                return .Entity(move uid)
-            }
-            if n == 1 && keys.get(0) == "__extn" {
-                return jsn_parse_extn(values.get(0))?
-            }
-            let entries = jsn_parse_record_entries(v, "Cedar record")?
-            .Record(move entries)
-        }
+priv fn jsn_parse_value(src: str, mut sc: JsnScanner) -> Value fails { JsonError } {
+    jsn_skip_ws(src, mut sc)
+    let n = src.len()
+    if sc.pos >= n {
+        fail JsonError.new("invalid JSON: unexpected end of input")
     }
+    let c = src.byte(sc.pos)
+    if c == 'n' && jsn_matches_lit(src, sc.pos, "null") {
+        sc.pos += 4
+        fail JsonError.new("Cedar values cannot be JSON null")
+    }
+    if c == 't' && jsn_matches_lit(src, sc.pos, "true") {
+        sc.pos += 4
+        return .Bool(true)
+    }
+    if c == 'f' && jsn_matches_lit(src, sc.pos, "false") {
+        sc.pos += 5
+        return .Bool(false)
+    }
+    if c == '"' {
+        let s = jsn_read_str(src, mut sc, "invalid JSON: expected string")?
+        return .Str(move s)
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        return .Long(jsn_read_i64(src, mut sc)?)
+    }
+    if c == '[' {
+        sc.pos += 1
+        jsn_enter(mut sc)?
+        let vals: Vec<Value> = []
+        jsn_skip_ws(src, mut sc)
+        if sc.pos < n && src.byte(sc.pos) != ']' {
+            while true {
+                vals.push(jsn_parse_value(src, mut sc)?)
+                jsn_skip_ws(src, mut sc)
+                if sc.pos < n && src.byte(sc.pos) == ',' {
+                    sc.pos += 1
+                    continue
+                }
+                break
+            }
+        }
+        jsn_expect_byte(src, mut sc, ']', "invalid JSON: expected `]` after array")?
+        sc.depth -= 1
+        return value_set_from_owned(move vals)
+    }
+    if c == '{' {
+        sc.pos += 1
+        jsn_enter(mut sc)?
+        jsn_skip_ws(src, mut sc)
+        if sc.pos < n && src.byte(sc.pos) == '}' {
+            sc.pos += 1
+            sc.depth -= 1
+            return .Record([])
+        }
+        let k0 = jsn_read_str(src, mut sc, "invalid JSON: expected string key in Cedar record")?
+        jsn_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in Cedar record")?
+        if k0 == "__entity" {
+            let uid = jsn_parse_uid_obj(src, mut sc)?
+            jsn_expect_byte(src, mut sc, '}', "reserved key `__entity` cannot appear as an attribute in Cedar record")?
+            sc.depth -= 1
+            return .Entity(move uid)
+        }
+        if k0 == "__extn" {
+            let ext = jsn_parse_extn(src, mut sc)?
+            jsn_expect_byte(src, mut sc, '}', "reserved key `__extn` cannot appear as an attribute in Cedar record")?
+            sc.depth -= 1
+            return ext
+        }
+        let v0 = jsn_parse_value(src, mut sc)?
+        let out: Vec<ValueEntry> = [ValueEntry { key: move k0, value: move v0 }]
+        jsn_skip_ws(src, mut sc)
+        while sc.pos < n && src.byte(sc.pos) == ',' {
+            sc.pos += 1
+            let k = jsn_read_str(src, mut sc, "invalid JSON: expected string key in Cedar record")?
+            if k == "__entity" || k == "__extn" {
+                fail JsonError.new("reserved key `$k` cannot appear as an attribute in Cedar record")
+            }
+            if jsn_entries_has_key(out, k) {
+                fail JsonError.new("duplicate key `$k` in Cedar record")
+            }
+            jsn_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in Cedar record")?
+            let val = jsn_parse_value(src, mut sc)?
+            out.push(ValueEntry { key: move k, value: move val })
+            jsn_skip_ws(src, mut sc)
+        }
+        jsn_expect_byte(src, mut sc, '}', "invalid JSON: expected `}` after Cedar record")?
+        sc.depth -= 1
+        return .Record(move out)
+    }
+    fail JsonError.new("invalid JSON: unexpected character in value")
 }
 
-priv fn jsn_parse_json_root(src: str) -> std.json.Value fails { JsonError } {
-    match try std.json.Value.parse(src) {
-        .Ok(v) => v
-        .Err(err) => fail JsonError.new("invalid JSON: ${err.format()}")
+priv fn jsn_expect_eof(src: str, mut sc: JsnScanner) fails { JsonError } {
+    jsn_skip_ws(src, mut sc)
+    if sc.pos != src.len() {
+        fail JsonError.new("invalid JSON: trailing characters after root value")
     }
 }
 
@@ -252,69 +611,105 @@ priv fn jsn_parse_json_root(src: str) -> std.json.Value fails { JsonError } {
 /// encodings inside `attrs` (bool, exact i64, string, sets, records, `__entity`, and
 /// `__extn` for `ip` and `decimal`).
 pub fn parse_entities_json(src: str) -> EntityStore fails { JsonError } {
-    let root = jsn_parse_json_root(src)?
-    let .List { items } = root else {
-        fail JsonError.new("entities JSON root must be a JSON array")
-    }
+    let sc = JsnScanner { pos: 0, depth: 0 }
+    jsn_expect_byte(src, mut sc, '[', "entities JSON root must be a JSON array")?
+    jsn_enter(mut sc)?
+
     let store = EntityStore.new()
-    for i in 0..items.len() {
-        let elem = items.get(i)
-        let .Object { keys, values } = elem else {
-            fail JsonError.new("entity entry at index $i must be a JSON object")
-        }
-        let n = std.num.min<u64>(keys.len(), values.len())
-        let uid_opt: Option<EntityUid> = .None
-        let attrs_opt: Option<Vec<ValueEntry>> = .None
-        let parents_opt: Option<Vec<EntityUid>> = .None
-        for j in 0..n {
-            let k = keys.get(j)
-            let val = values.get(j)
-            if k == "uid" {
-                if uid_opt is .Some(_) {
-                    fail JsonError.new("duplicate `uid` field in entity at index $i")
+    let idx: u64 = 0
+    jsn_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != ']' {
+        while true {
+            jsn_expect_byte(src, mut sc, '{', "entity entry at index $idx must be a JSON object")?
+            jsn_enter(mut sc)?
+            let uid_opt: Option<EntityUid> = .None
+            let attrs_opt: Option<Vec<ValueEntry>> = .None
+            let parents_opt: Option<Vec<EntityUid>> = .None
+
+            jsn_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+                while true {
+                    let k = jsn_read_str(src, mut sc, "invalid JSON: expected field name in entity at index $idx")?
+                    jsn_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in entity at index $idx")?
+                    if k == "uid" {
+                        if uid_opt is .Some(_) {
+                            fail JsonError.new("duplicate `uid` field in entity at index $idx")
+                        }
+                        uid_opt = .Some(jsn_parse_entity_uid(src, mut sc)?)
+                    } else if k == "attrs" {
+                        if attrs_opt is .Some(_) {
+                            fail JsonError.new("duplicate `attrs` field in entity at index $idx")
+                        }
+                        attrs_opt = .Some(jsn_parse_record_entries(src, mut sc, "entity `attrs`")?)
+                    } else if k == "parents" {
+                        if parents_opt is .Some(_) {
+                            fail JsonError.new("duplicate `parents` field in entity at index $idx")
+                        }
+                        jsn_expect_byte(src, mut sc, '[', "entity `parents` field at index $idx must be a JSON array")?
+                        jsn_enter(mut sc)?
+                        let ps: Vec<EntityUid> = []
+                        jsn_skip_ws(src, mut sc)
+                        if sc.pos < src.len() && src.byte(sc.pos) != ']' {
+                            while true {
+                                ps.push(jsn_parse_entity_uid(src, mut sc)?)
+                                jsn_skip_ws(src, mut sc)
+                                if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                                    sc.pos += 1
+                                    continue
+                                }
+                                break
+                            }
+                        }
+                        jsn_expect_byte(src, mut sc, ']', "invalid JSON: expected `]` after entity `parents`")?
+                        sc.depth -= 1
+                        parents_opt = .Some(move ps)
+                    } else {
+                        fail JsonError.new("unexpected field `$k` in entity at index $idx")
+                    }
+                    jsn_skip_ws(src, mut sc)
+                    if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                        sc.pos += 1
+                        continue
+                    }
+                    break
                 }
-                uid_opt = .Some(jsn_parse_entity_uid(val)?)
-            } else if k == "attrs" {
-                if attrs_opt is .Some(_) {
-                    fail JsonError.new("duplicate `attrs` field in entity at index $i")
-                }
-                attrs_opt = .Some(jsn_parse_record_entries(val, "entity `attrs`")?)
-            } else if k == "parents" {
-                if parents_opt is .Some(_) {
-                    fail JsonError.new("duplicate `parents` field in entity at index $i")
-                }
-                let .List { items: pitems } = val else {
-                    fail JsonError.new("entity `parents` field at index $i must be a JSON array")
-                }
-                let ps: Vec<EntityUid> = Vec.with_capacity<EntityUid>(pitems.len())
-                for pi in 0..pitems.len() {
-                    ps.push(jsn_parse_entity_uid(pitems.get(pi))?)
-                }
-                parents_opt = .Some(move ps)
-            } else {
-                fail JsonError.new("unexpected field `$k` in entity at index $i")
             }
+            jsn_expect_byte(src, mut sc, '}', "invalid JSON: expected `}` after entity at index $idx")?
+            sc.depth -= 1
+
+            let .Some(uid) = uid_opt else {
+                fail JsonError.new("missing required `uid` field in entity at index $idx")
+            }
+            if store.get_view(uid) is .Some(_) {
+                fail JsonError.new("duplicate entity UID `${uid.entity_type.basename}::\"${uid.id}\"` in entities JSON")
+            }
+            let attrs: Vec<ValueEntry> = match move attrs_opt {
+                .Some(a) => move a
+                .None => []
+            }
+            let parents: Vec<EntityUid> = match move parents_opt {
+                .Some(p) => move p
+                .None => []
+            }
+            store.entities.push(Entity {
+                uid: move uid,
+                attrs: move attrs,
+                parents: move parents,
+            })
+
+            idx += 1
+            jsn_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
         }
-        let .Some(uid) = uid_opt else {
-            fail JsonError.new("missing required `uid` field in entity at index $i")
-        }
-        if store.get_view(uid) is .Some(_) {
-            fail JsonError.new("duplicate entity UID `${uid.entity_type.basename}::\"${uid.id}\"` in entities JSON")
-        }
-        let attrs: Vec<ValueEntry> = match attrs_opt {
-            .Some(a) => move a
-            .None => []
-        }
-        let parents: Vec<EntityUid> = match parents_opt {
-            .Some(p) => move p
-            .None => []
-        }
-        store.insert(Entity {
-            uid: move uid,
-            attrs: move attrs,
-            parents: move parents,
-        })
     }
+
+    jsn_expect_byte(src, mut sc, ']', "invalid JSON: expected `]` after entities array")?
+    sc.depth -= 1
+    jsn_expect_eof(src, mut sc)?
     store
 }
 
@@ -322,43 +717,55 @@ pub fn parse_entities_json(src: str) -> EntityStore fails { JsonError } {
 /// `{"principal": ..., "action": ..., "resource": ..., "context": {...}}`.
 /// `context` defaults to an empty record if omitted.
 pub fn parse_request_json(src: str) -> Request fails { JsonError } {
-    let root = jsn_parse_json_root(src)?
-    let .Object { keys, values } = root else {
-        fail JsonError.new("request JSON root must be a JSON object")
-    }
-    let n = std.num.min<u64>(keys.len(), values.len())
+    let sc = JsnScanner { pos: 0, depth: 0 }
+    jsn_expect_byte(src, mut sc, '{', "request JSON root must be a JSON object")?
+    jsn_enter(mut sc)?
+
     let principal_opt: Option<EntityUid> = .None
     let action_opt: Option<EntityUid> = .None
     let resource_opt: Option<EntityUid> = .None
     let context_opt: Option<Vec<ValueEntry>> = .None
 
-    for i in 0..n {
-        let k = keys.get(i)
-        let val = values.get(i)
-        if k == "principal" {
-            if principal_opt is .Some(_) {
-                fail JsonError.new("duplicate `principal` field in request JSON")
+    jsn_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            let k = jsn_read_str(src, mut sc, "invalid JSON: expected field name in request JSON")?
+            jsn_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in request JSON")?
+            if k == "principal" {
+                if principal_opt is .Some(_) {
+                    fail JsonError.new("duplicate `principal` field in request JSON")
+                }
+                principal_opt = .Some(jsn_parse_entity_uid(src, mut sc)?)
+            } else if k == "action" {
+                if action_opt is .Some(_) {
+                    fail JsonError.new("duplicate `action` field in request JSON")
+                }
+                action_opt = .Some(jsn_parse_entity_uid(src, mut sc)?)
+            } else if k == "resource" {
+                if resource_opt is .Some(_) {
+                    fail JsonError.new("duplicate `resource` field in request JSON")
+                }
+                resource_opt = .Some(jsn_parse_entity_uid(src, mut sc)?)
+            } else if k == "context" {
+                if context_opt is .Some(_) {
+                    fail JsonError.new("duplicate `context` field in request JSON")
+                }
+                context_opt = .Some(jsn_parse_record_entries(src, mut sc, "request `context`")?)
+            } else {
+                fail JsonError.new("unexpected field `$k` in request JSON")
             }
-            principal_opt = .Some(jsn_parse_entity_uid(val)?)
-        } else if k == "action" {
-            if action_opt is .Some(_) {
-                fail JsonError.new("duplicate `action` field in request JSON")
+            jsn_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
             }
-            action_opt = .Some(jsn_parse_entity_uid(val)?)
-        } else if k == "resource" {
-            if resource_opt is .Some(_) {
-                fail JsonError.new("duplicate `resource` field in request JSON")
-            }
-            resource_opt = .Some(jsn_parse_entity_uid(val)?)
-        } else if k == "context" {
-            if context_opt is .Some(_) {
-                fail JsonError.new("duplicate `context` field in request JSON")
-            }
-            context_opt = .Some(jsn_parse_record_entries(val, "request `context`")?)
-        } else {
-            fail JsonError.new("unexpected field `$k` in request JSON")
+            break
         }
     }
+
+    jsn_expect_byte(src, mut sc, '}', "invalid JSON: expected `}` after request JSON")?
+    sc.depth -= 1
+    jsn_expect_eof(src, mut sc)?
 
     let .Some(principal) = principal_opt else {
         fail JsonError.new("missing required `principal` field in request JSON")
@@ -369,7 +776,7 @@ pub fn parse_request_json(src: str) -> Request fails { JsonError } {
     let .Some(resource) = resource_opt else {
         fail JsonError.new("missing required `resource` field in request JSON")
     }
-    let context: Vec<ValueEntry> = match context_opt {
+    let context: Vec<ValueEntry> = match move context_opt {
         .Some(c) => move c
         .None => []
     }
@@ -409,61 +816,65 @@ priv fn jsn_outcome_json_str(outcome: PolicyOutcome) -> str {
     }
 }
 
-priv fn jsn_find_annotation(policy: Policy, key: str) -> Option<str> {
-    for ann in policy.annotations {
+priv fn jsn_find_annotation_view(policy: Policy, key: str) -> Option<view str> {
+    for i in 0..policy.annotations.len() {
+        let ann = policy.annotations[i]
         if ann.key == key {
             if ann.value is .Some(v) {
-                return .Some(v.clone())
+                return .Some(v)
             }
         }
     }
     .None
 }
 
-priv fn jsn_policy_id_at(policies: PolicySet, index: u64, fallback_id: Option<str>) -> Option<str> {
-    if fallback_id is .Some(id) {
-        return .Some(id.clone())
-    }
-    if index < policies.policies.len() {
-        return jsn_find_annotation(policies.policies[index], "id")
-    }
-    .None
+@inline(never)
+priv fn jsn_push_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
 }
 
-priv fn jsn_push_policy_label(mut out: std.bytes.Bytes, policies: PolicySet, index: u64, trace_id: Option<str>) {
-    out.push_str("policy#")
+priv fn jsn_push_policy_label_str(mut out: std.bytes.Bytes, policies: PolicySet, index: u64, trace_id: Option<str>) {
+    jsn_push_str(mut out, "policy#")
     out.push_u64(index)
-    if jsn_policy_id_at(policies, index, trace_id) is .Some(id) {
-        out.push_str(" (@id=\"")
-        out.push_str(id)
-        out.push_str("\")")
+    if trace_id is .Some(id) {
+        jsn_push_str(mut out, " (@id=\"")
+        jsn_push_str(mut out, id)
+        jsn_push_str(mut out, "\")")
+        return
+    }
+    if index < policies.policies.len() {
+        if jsn_find_annotation_view(policies.policies[index], "id") is .Some(id) {
+            jsn_push_str(mut out, " (@id=\"")
+            jsn_push_str(mut out, id)
+            jsn_push_str(mut out, "\")")
+        }
     }
 }
 
 /// Format an `AuthResponse` and its `PolicySet` as a clean, multi-line human-readable explanation.
 pub fn format_response_explain(policies: PolicySet, resp: AuthResponse) -> str {
-    let out = std.bytes.Bytes.new()
+    let est = 128 + resp.traces.len() * 72 + resp.errors.len() * 64
+    let out = std.bytes.Bytes.with_capacity(est)
 
     match resp.decision {
-        .Allow => out.push_str("Decision: ALLOW\n")
-        .Deny => out.push_str("Decision: DENY\n")
+        .Allow => jsn_push_str(mut out, "Decision: ALLOW\n")
+        .Deny => jsn_push_str(mut out, "Decision: DENY\n")
     }
 
-    out.push_str("Determining policies: ")
+    jsn_push_str(mut out, "Determining policies: ")
     if resp.determining_policies.is_empty() {
-        out.push_str("none\n")
+        jsn_push_str(mut out, "none\n")
     } else {
         for i in 0..resp.determining_policies.len() {
             if i > 0 {
-                out.push_str(", ")
+                jsn_push_str(mut out, ", ")
             }
             let idx = resp.determining_policies[i]
-            let trace_id: Option<str> = if idx < resp.traces.len() && resp.traces[idx].index == idx {
-                resp.traces[idx].id.clone()
+            if idx < resp.traces.len() && resp.traces[idx].index == idx {
+                jsn_push_policy_label_str(mut out, policies, idx, resp.traces[idx].id)
             } else {
-                .None
+                jsn_push_policy_label_str(mut out, policies, idx, .None)
             }
-            jsn_push_policy_label(mut out, policies, idx, trace_id)
         }
         out.push_byte('\n')
     }
@@ -471,60 +882,60 @@ pub fn format_response_explain(policies: PolicySet, resp: AuthResponse) -> str {
     // Surface `@advice` annotations from determining policies when present.
     for idx in resp.determining_policies {
         if idx < policies.policies.len() {
-            if jsn_find_annotation(policies.policies[idx], "advice") is .Some(advice) {
-                out.push_str("Advice (")
-                jsn_push_policy_label(mut out, policies, idx, .None)
-                out.push_str("): ")
-                out.push_str(advice)
+            if jsn_find_annotation_view(policies.policies[idx], "advice") is .Some(advice) {
+                jsn_push_str(mut out, "Advice (")
+                jsn_push_policy_label_str(mut out, policies, idx, .None)
+                jsn_push_str(mut out, "): ")
+                jsn_push_str(mut out, advice)
                 out.push_byte('\n')
             }
         }
     }
 
     if !resp.errors.is_empty() {
-        out.push_str("Errors (")
+        jsn_push_str(mut out, "Errors (")
         out.push_u64(resp.errors.len())
-        out.push_str("):\n")
+        jsn_push_str(mut out, "):\n")
         for err in resp.errors {
-            out.push_str("  - ")
-            out.push_str(jsn_error_kind_str(err.kind))
-            out.push_str(": ")
-            out.push_str(err.message)
+            jsn_push_str(mut out, "  - ")
+            jsn_push_str(mut out, jsn_error_kind_str(err.kind))
+            jsn_push_str(mut out, ": ")
+            jsn_push_str(mut out, err.message)
             out.push_byte('\n')
         }
     }
 
-    out.push_str("Trace:\n")
+    jsn_push_str(mut out, "Trace:\n")
     if resp.traces.is_empty() {
-        out.push_str("  (no policies)\n")
+        jsn_push_str(mut out, "  (no policies)\n")
     } else {
         for trace in resp.traces {
-            out.push_str("  ")
+            jsn_push_str(mut out, "  ")
             match trace.outcome {
-                .Satisfied => out.push_str("[SATISFIED] ")
-                .NotApplicable => out.push_str("[NOT APPLICABLE] ")
-                .Errored => out.push_str("[ERROR] ")
+                .Satisfied => jsn_push_str(mut out, "[SATISFIED] ")
+                .NotApplicable => jsn_push_str(mut out, "[NOT APPLICABLE] ")
+                .Errored => jsn_push_str(mut out, "[ERROR] ")
             }
-            jsn_push_policy_label(mut out, policies, trace.index, trace.id)
+            jsn_push_policy_label_str(mut out, policies, trace.index, trace.id)
             out.push_byte(' ')
-            out.push_str(jsn_effect_str(trace.effect))
+            jsn_push_str(mut out, jsn_effect_str(trace.effect))
             match trace.outcome {
                 .Satisfied => {}
                 .NotApplicable => {
                     if trace.scope_matched {
-                        out.push_str(" (condition not satisfied)")
+                        jsn_push_str(mut out, " (condition not satisfied)")
                     } else {
-                        out.push_str(" (scope not matched)")
+                        jsn_push_str(mut out, " (scope not matched)")
                     }
                 }
                 .Errored => {
                     if trace.error is .Some(err) {
-                        out.push_str(" - ")
-                        out.push_str(jsn_error_kind_str(err.kind))
-                        out.push_str(": ")
-                        out.push_str(err.message)
+                        jsn_push_str(mut out, " - ")
+                        jsn_push_str(mut out, jsn_error_kind_str(err.kind))
+                        jsn_push_str(mut out, ": ")
+                        jsn_push_str(mut out, err.message)
                     } else {
-                        out.push_str(" (evaluation error)")
+                        jsn_push_str(mut out, " (evaluation error)")
                     }
                 }
             }
@@ -545,7 +956,8 @@ priv fn jsn_write_eval_error(mut w: std.json.Writer, err: EvalError) {
 /// Format an `AuthResponse` as a valid JSON string containing `decision`,
 /// `determining_policies`, `errors`, and `traces`.
 pub fn format_response_json(resp: AuthResponse) -> str {
-    let w = std.json.Writer.new()
+    let est = 128 + resp.traces.len() * 120 + resp.errors.len() * 64
+    let w = std.json.Writer.with_capacity(est)
     w.begin_object()
 
     let dec_str = match resp.decision {

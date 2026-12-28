@@ -1,0 +1,794 @@
+namespace cedar.mcp
+
+const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+const SERVER_NAME: str = "cedar-blood-mcp"
+const SERVER_VERSION: str = "0.1.0"
+
+const ERR_PARSE: i64 = -32700
+const ERR_INVALID_REQUEST: i64 = -32600
+const ERR_METHOD_NOT_FOUND: i64 = -32601
+const ERR_INVALID_PARAMS: i64 = -32602
+
+priv struct ToolOutcome {
+    text: str
+    is_error: bool
+}
+
+priv fn ToolOutcome.ok(text: str) -> ToolOutcome {
+    ToolOutcome { text: text.clone(), is_error: false }
+}
+
+priv fn ToolOutcome.err(text: str) -> ToolOutcome {
+    ToolOutcome { text: text.clone(), is_error: true }
+}
+
+// ============================================================================
+// JSON object helpers
+// ============================================================================
+
+priv fn mcp_obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = v else {
+        return .None
+    }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        if keys.get(i) == key {
+            return .Some(values.get(i).clone())
+        }
+    }
+    .None
+}
+
+priv fn mcp_arg_req_str(args: std.json.Value, key: str) -> Result<str, str> {
+    let .Some(val) = mcp_obj_get(args, key) else {
+        return .Err("missing required argument `$key`")
+    }
+    let .Str { value } = val else {
+        return .Err("argument `$key` must be a string")
+    }
+    .Ok(value.clone())
+}
+
+priv fn mcp_arg_opt_str(args: std.json.Value, key: str) -> Result<Option<str>, str> {
+    let .Some(val) = mcp_obj_get(args, key) else {
+        return .Ok(.None)
+    }
+    match val {
+        .Null => .Ok(.None)
+        .Str { value } => .Ok(.Some(value.clone()))
+        _ => .Err("argument `$key` must be a string")
+    }
+}
+
+priv fn mcp_arg_req_str_list(args: std.json.Value, key: str) -> Result<Vec<str>, str> {
+    let .Some(val) = mcp_obj_get(args, key) else {
+        return .Err("missing required argument `$key`")
+    }
+    let .List { items } = val else {
+        return .Err("argument `$key` must be an array of strings")
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(items.len())
+    for i in 0..items.len() {
+        let .Str { value } = items.get(i) else {
+            return .Err("element $i of `$key` must be a string")
+        }
+        out.push(value.clone())
+    }
+    .Ok(move out)
+}
+
+// ============================================================================
+// JSON-RPC 2.0 envelope writers
+// ============================================================================
+
+priv fn mcp_write_id(mut w: std.json.Writer, id_opt: Option<std.json.Value>) {
+    w.key("id")
+    match id_opt {
+        .Some(v) => match v {
+            .Str { value } => w.str(value)
+            .Number { value } => {
+                w.raw(value.text) catch {
+                    std.json.Bad { .. } => w.null()
+                }
+            }
+            .Null => w.null()
+            _ => w.null()
+        }
+        .None => w.null()
+    }
+}
+
+priv fn mcp_error_response(id_opt: Option<std.json.Value>, code: i64, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    mcp_write_id(mut w, id_opt)
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn mcp_initialize_response(id_opt: Option<std.json.Value>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    mcp_write_id(mut w, id_opt)
+    w.key("result")
+    w.begin_object()
+    w.field_str("protocolVersion", MCP_PROTOCOL_VERSION)
+    w.key("capabilities")
+    w.begin_object()
+    w.key("tools")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.key("serverInfo")
+    w.begin_object()
+    w.field_str("name", SERVER_NAME)
+    w.field_str("version", SERVER_VERSION)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn mcp_ping_response(id_opt: Option<std.json.Value>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    mcp_write_id(mut w, id_opt)
+    w.key("result")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn mcp_tool_result_response(id_opt: Option<std.json.Value>, outcome: ToolOutcome) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    mcp_write_id(mut w, id_opt)
+    w.key("result")
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", outcome.text)
+    w.end_object()
+    w.end_array()
+    w.field_bool("isError", outcome.is_error)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// MCP `tools/list` schema definitions
+// ============================================================================
+
+priv fn mcp_write_str_prop(mut w: std.json.Writer, name: str, description: str) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", description)
+    w.end_object()
+}
+
+priv fn mcp_write_str_enum_prop(mut w: std.json.Writer, name: str, description: str, values: Vec<str>) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("type", "string")
+    w.key("enum")
+    w.begin_array()
+    for val in values {
+        w.str(val)
+    }
+    w.end_array()
+    w.field_str("description", description)
+    w.end_object()
+}
+
+priv fn mcp_write_str_array_prop(mut w: std.json.Writer, name: str, description: str) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("type", "array")
+    w.key("items")
+    w.begin_object()
+    w.field_str("type", "string")
+    w.end_object()
+    w.field_str("description", description)
+    w.end_object()
+}
+
+priv fn mcp_write_required(mut w: std.json.Writer, fields: Vec<str>) {
+    w.key("required")
+    w.begin_array()
+    for f in fields {
+        w.str(f)
+    }
+    w.end_array()
+}
+
+priv fn mcp_tools_list_response(id_opt: Option<std.json.Value>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    mcp_write_id(mut w, id_opt)
+    w.key("result")
+    w.begin_object()
+    w.key("tools")
+    w.begin_array()
+
+    // 1. cedar_fmt
+    w.begin_object()
+    w.field_str("name", "cedar_fmt")
+    w.field_str("description", "Format a Cedar policy set into canonical Cedar syntax.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    mcp_write_str_prop(mut w, "policy", "Cedar policy set source text.")
+    w.end_object()
+    mcp_write_required(mut w, ["policy"])
+    w.end_object()
+    w.end_object()
+
+    // 2. cedar_check
+    w.begin_object()
+    w.field_str("name", "cedar_check")
+    w.field_str("description", "Parse, statically lint, and optionally schema-validate a Cedar policy set.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    mcp_write_str_prop(mut w, "policy", "Cedar policy set source text.")
+    mcp_write_str_prop(mut w, "schema", "Optional Cedar schema (.cedarschema) source text for type and scope validation.")
+    w.end_object()
+    mcp_write_required(mut w, ["policy"])
+    w.end_object()
+    w.end_object()
+
+    // 3. cedar_eval
+    w.begin_object()
+    w.field_str("name", "cedar_eval")
+    w.field_str("description", "Evaluate a Cedar authorization request against a policy set and entity store.")
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    mcp_write_str_prop(mut w, "policy", "Cedar policy set source text.")
+    mcp_write_str_prop(mut w, "entities", "Cedar entities JSON array string.")
+    mcp_write_str_prop(mut w, "request", "Cedar authorization request JSON object string.")
+    mcp_write_str_enum_prop(
+        mut w,
+        "format",
+        "Output format: 'explain' (human-readable trace, default) or 'json'.",
+        ["explain", "json"],
+    )
+    w.end_object()
+    mcp_write_required(mut w, ["policy", "entities", "request"])
+    w.end_object()
+    w.end_object()
+
+    // 4. cedar_partial_eval
+    w.begin_object()
+    w.field_str("name", "cedar_partial_eval")
+    w.field_str(
+        "description",
+        "Partially evaluate a Cedar policy set with some request fields unknown, returning a concrete decision or simplified residual policies.",
+    )
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    mcp_write_str_prop(mut w, "policy", "Cedar policy set source text.")
+    mcp_write_str_prop(mut w, "entities", "Cedar entities JSON array string.")
+    mcp_write_str_prop(mut w, "principal", "Optional known principal EntityUid (e.g. User::\"alice\").")
+    mcp_write_str_prop(mut w, "action", "Optional known action EntityUid (e.g. Action::\"view\").")
+    mcp_write_str_prop(mut w, "resource", "Optional known resource EntityUid (e.g. Photo::\"p1\").")
+    w.end_object()
+    mcp_write_required(mut w, ["policy", "entities"])
+    w.end_object()
+    w.end_object()
+
+    // 5. cedar_diff
+    w.begin_object()
+    w.field_str("name", "cedar_diff")
+    w.field_str(
+        "description",
+        "Exhaustively diff an old and new Cedar policy set over an entity store and action list to catch privilege escalations and revocations.",
+    )
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    mcp_write_str_prop(mut w, "old_policy", "Baseline (old) Cedar policy set source text.")
+    mcp_write_str_prop(mut w, "new_policy", "Candidate (new) Cedar policy set source text.")
+    mcp_write_str_prop(mut w, "entities", "Cedar entities JSON array string defining the analysis domain.")
+    mcp_write_str_array_prop(mut w, "actions", "List of action EntityUid strings (e.g. [\"Action::\\\"view\\\"\"]) to analyze.")
+    w.end_object()
+    mcp_write_required(mut w, ["old_policy", "new_policy", "entities", "actions"])
+    w.end_object()
+    w.end_object()
+
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// Tool implementations
+// ============================================================================
+
+priv fn tool_cedar_fmt(args: std.json.Value) -> ToolOutcome {
+    let policy_src = match mcp_arg_req_str(args, "policy") {
+        .Ok(s) => s
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
+    let set = cedar.parse_policy_set(policy_src) catch {
+        err => return ToolOutcome.err(cedar.format_error(policy_src, err))
+    }
+    ToolOutcome.ok(cedar.format_policy_set(set))
+}
+
+priv fn mcp_format_finding(src: str, f: cedar.LintFinding) -> str {
+    let lc = cedar.line_col(src, f.span.start)
+    let sev = if f.severity == .Error { "error" } else { "warning" }
+    "$sev[${std.text.show(f.code)}] at ${lc.line}:${lc.col} (policy #${f.policy_index}): ${f.message}"
+}
+
+priv fn tool_cedar_check(args: std.json.Value) -> ToolOutcome {
+    let policy_src = match mcp_arg_req_str(args, "policy") {
+        .Ok(s) => s
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
+    let schema_opt = match mcp_arg_opt_str(args, "schema") {
+        .Ok(opt) => opt
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
+
+    let set = cedar.parse_policy_set(policy_src) catch {
+        err => return ToolOutcome.err(cedar.format_error(policy_src, err))
+    }
+
+    let findings: Vec<cedar.LintFinding> = match schema_opt {
+        .Some(schema_src) => {
+            let schema = cedar.parse_schema(schema_src) catch {
+                err => return ToolOutcome.err("schema ${cedar.format_error(schema_src, err)}")
+            }
+            cedar.validate_policies(set, schema)
+        }
+        .None => cedar.lint_policies(set)
+    }
+
+    let err_count: u64 = 0
+    let warn_count: u64 = 0
+    let out = std.bytes.Bytes.new()
+    for f in findings {
+        if f.severity == .Error { err_count += 1 } else { warn_count += 1 }
+        out.push_str(mcp_format_finding(policy_src, f))
+        out.push_byte('\n')
+    }
+
+    let count = set.policies.len()
+    if err_count > 0 {
+        out.push_str("failed: ")
+        out.push_u64(err_count)
+        out.push_str(" error(s), ")
+        out.push_u64(warn_count)
+        out.push_str(" warning(s) in ")
+        out.push_u64(count)
+        out.push_str(" policy(s)")
+        return ToolOutcome.err(out.to_str() ?? "policy check failed")
+    }
+
+    out.push_str("ok: ")
+    out.push_u64(count)
+    out.push_str(" policy(s) checked (")
+    out.push_u64(warn_count)
+    out.push_str(" warning(s))")
+    ToolOutcome.ok(out.to_str() ?? "ok")
+}
+
+priv fn tool_cedar_eval(args: std.json.Value) -> ToolOutcome {
+    let policy_src = match mcp_arg_req_str(args, "policy") {
+        .Ok(s) => s
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
+    let entities_src = match mcp_arg_req_str(args, "entities") {
+        .Ok(s) => s
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
+    let request_src = match mcp_arg_req_str(args, "request") {
+        .Ok(s) => s
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
+    let fmt_opt = match mcp_arg_opt_str(args, "format") {
+        .Ok(opt) => opt
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
+
+    let as_json = match fmt_opt {
+        .None => false
+        .Some(f) => {
+            if f == "explain" {
+                false
+            } else if f == "json" {
+                true
+            } else {
+                return ToolOutcome.err("invalid `format` `$f`: expected \"explain\" or \"json\"")
+            }
+        }
+    }
+
+    let set = cedar.parse_policy_set(policy_src) catch {
+        err => return ToolOutcome.err(cedar.format_error(policy_src, err))
+    }
+    let store = cedar.parse_entities_json(entities_src) catch {
+        err => return ToolOutcome.err("entities error: ${err.message}")
+    }
+    let req = cedar.parse_request_json(request_src) catch {
+        err => return ToolOutcome.err("request error: ${err.message}")
+    }
+
+    let resp = cedar.authorize(set, store, req)
+    if as_json {
+        ToolOutcome.ok(cedar.format_response_json(resp))
+    } else {
+        ToolOutcome.ok(cedar.format_response_explain(set, resp))
+    }
+}
+
+priv fn mcp_parse_opt_uid(args: std.json.Value, key: str) -> Result<Option<cedar.EntityUid>, str> {
+    let str_opt = match mcp_arg_opt_str(args, key) {
+        .Ok(opt) => opt
+        .Err(msg) => return .Err(msg)
+    }
+    match str_opt {
+        .None => .Ok(.None)
+        .Some(s) => {
+            let uid = cedar.parse_entity_uid_str(s) catch {
+                err => return .Err("invalid `$key` EntityUid: ${err.message}")
+            }
+            .Ok(.Some(move uid))
+        }
+    }
+}
+
+priv fn mcp_push_u64_list(mut out: std.bytes.Bytes, xs: Vec<u64>) {
+    if xs.is_empty() {
+        out.push_str("none")
+        return
+    }
+    for i in 0..xs.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str("policy#")
+        out.push_u64(xs[i])
+    }
+}
+
+priv fn mcp_format_partial_response(resp: cedar.PartialResponse) -> str {
+    let out = std.bytes.Bytes.new()
+    match resp.decision {
+        .Allow => out.push_str("Decision: ALLOW\n")
+        .Deny => out.push_str("Decision: DENY\n")
+        .Residual => out.push_str("Decision: RESIDUAL\n")
+    }
+    out.push_str("Satisfied permits: ")
+    mcp_push_u64_list(mut out, resp.satisfied_permits)
+    out.push_str("\nSatisfied forbids: ")
+    mcp_push_u64_list(mut out, resp.satisfied_forbids)
+    out.push_byte('\n')
+
+    if !resp.errors.is_empty() {
+        out.push_str("Errors (")
+        out.push_u64(resp.errors.len())
+        out.push_str("):\n")
+        for err in resp.errors {
+            out.push_str("  - ")
+            out.push_str(std.text.show(err.kind))
+            out.push_str(": ")
+            out.push_str(err.message)
+            out.push_byte('\n')
+        }
+    }
+
+    if !resp.residual_policies.is_empty() {
+        out.push_str("Residual policies (")
+        out.push_u64(resp.residual_policies.len())
+        out.push_str("):\n")
+        let res_set = cedar.PolicySet { policies: resp.residual_policies.clone() }
+        out.push_str(cedar.format_policy_set(res_set))
+    }
+
+    out.to_str() ?? ""
+}
+
+priv fn tool_cedar_partial_eval(args: std.json.Value) -> ToolOutcome {
+    let policy_src = match mcp_arg_req_str(args, "policy") {
+        .Ok(s) => s
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
+    let entities_src = match mcp_arg_req_str(args, "entities") {
+        .Ok(s) => s
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
+    let principal = match mcp_parse_opt_uid(args, "principal") {
+        .Ok(opt) => opt
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
+    let action = match mcp_parse_opt_uid(args, "action") {
+        .Ok(opt) => opt
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
+    let resource = match mcp_parse_opt_uid(args, "resource") {
+        .Ok(opt) => opt
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
+
+    let set = cedar.parse_policy_set(policy_src) catch {
+        err => return ToolOutcome.err(cedar.format_error(policy_src, err))
+    }
+    let store = cedar.parse_entities_json(entities_src) catch {
+        err => return ToolOutcome.err("entities error: ${err.message}")
+    }
+
+    let req = cedar.PartialRequest {
+        principal: move principal,
+        action: move action,
+        resource: move resource,
+        context: .None,
+    }
+    let resp = cedar.partial_authorize(set, store, req)
+    ToolOutcome.ok(mcp_format_partial_response(resp))
+}
+
+priv fn tool_cedar_diff(args: std.json.Value) -> ToolOutcome {
+    let old_src = match mcp_arg_req_str(args, "old_policy") {
+        .Ok(s) => s
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
+    let new_src = match mcp_arg_req_str(args, "new_policy") {
+        .Ok(s) => s
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
+    let entities_src = match mcp_arg_req_str(args, "entities") {
+        .Ok(s) => s
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
+    let action_strs = match mcp_arg_req_str_list(args, "actions") {
+        .Ok(xs) => xs
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
+    if action_strs.is_empty() {
+        return ToolOutcome.err("argument `actions` must contain at least one action EntityUid")
+    }
+
+    let old_set = cedar.parse_policy_set(old_src) catch {
+        err => return ToolOutcome.err("old_policy ${cedar.format_error(old_src, err)}")
+    }
+    let new_set = cedar.parse_policy_set(new_src) catch {
+        err => return ToolOutcome.err("new_policy ${cedar.format_error(new_src, err)}")
+    }
+    let store = cedar.parse_entities_json(entities_src) catch {
+        err => return ToolOutcome.err("entities error: ${err.message}")
+    }
+
+    let actions: Vec<cedar.EntityUid> = Vec.with_capacity<cedar.EntityUid>(action_strs.len())
+    for a_str in action_strs {
+        let uid = cedar.parse_entity_uid_str(a_str) catch {
+            err => return ToolOutcome.err("invalid action EntityUid `$a_str`: ${err.message}")
+        }
+        actions.push(move uid)
+    }
+
+    let domain = cedar.AnalysisDomain.from_store(store, actions, [])
+    let report = cedar.diff_policy_sets(old_set, new_set, domain)
+    ToolOutcome.ok(cedar.format_diff_report(report))
+}
+
+priv fn mcp_handle_tools_call(id_opt: Option<std.json.Value>, params_opt: Option<std.json.Value>) -> str {
+    let .Some(params) = params_opt else {
+        return mcp_error_response(id_opt, ERR_INVALID_PARAMS, "Invalid params: missing `params` object")
+    }
+    if !(params is .Object { .. }) {
+        return mcp_error_response(id_opt, ERR_INVALID_PARAMS, "Invalid params: `params` must be an object")
+    }
+    let .Some(name_val) = mcp_obj_get(params, "name") else {
+        return mcp_error_response(id_opt, ERR_INVALID_PARAMS, "Invalid params: missing tool `name`")
+    }
+    let .Str { value: tool_name } = name_val else {
+        return mcp_error_response(id_opt, ERR_INVALID_PARAMS, "Invalid params: tool `name` must be a string")
+    }
+
+    let args: std.json.Value = match mcp_obj_get(params, "arguments") {
+        .Some(v) => {
+            if !(v is .Object { .. }) {
+                return mcp_error_response(id_opt, ERR_INVALID_PARAMS, "Invalid params: `arguments` must be an object")
+            }
+            move v
+        }
+        .None => std.json.Value.parse("{}") catch {
+            std.json.Bad { .. } => return mcp_error_response(id_opt, ERR_INVALID_PARAMS, "Invalid params")
+        }
+    }
+
+    let outcome: ToolOutcome = if tool_name == "cedar_fmt" {
+        tool_cedar_fmt(args)
+    } else if tool_name == "cedar_check" {
+        tool_cedar_check(args)
+    } else if tool_name == "cedar_eval" {
+        tool_cedar_eval(args)
+    } else if tool_name == "cedar_partial_eval" {
+        tool_cedar_partial_eval(args)
+    } else if tool_name == "cedar_diff" {
+        tool_cedar_diff(args)
+    } else {
+        return mcp_error_response(id_opt, ERR_INVALID_PARAMS, "Unknown tool: $tool_name")
+    }
+
+    mcp_tool_result_response(id_opt, outcome)
+}
+
+// ============================================================================
+// Pure JSON-RPC 2.0 / MCP message dispatcher
+// ============================================================================
+
+/// Pure JSON-RPC 2.0 / MCP request handler.
+///
+/// Parses one JSON-RPC line and returns `.Some(response_json)` for requests or
+/// errors, and `.None` for notifications (such as `notifications/initialized`)
+/// or blank lines.
+pub fn handle_message(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+
+    let root = std.json.Value.parse(trimmed) catch {
+        err => return .Some(mcp_error_response(.None, ERR_PARSE, "Parse error: ${err.format()}"))
+    }
+    if !(root is .Object { .. }) {
+        return .Some(mcp_error_response(.None, ERR_INVALID_REQUEST, "Invalid Request: expected JSON object"))
+    }
+
+    let id_opt = mcp_obj_get(root, "id")
+    if mcp_obj_get(root, "jsonrpc") is .Some(ver) {
+        let valid_ver = match ver {
+            .Str { value } => value == "2.0"
+            _ => false
+        }
+        if !valid_ver {
+            return .Some(mcp_error_response(id_opt, ERR_INVALID_REQUEST, "Invalid Request: `jsonrpc` must be \"2.0\""))
+        }
+    }
+
+    let .Some(method_val) = mcp_obj_get(root, "method") else {
+        return .Some(mcp_error_response(id_opt, ERR_INVALID_REQUEST, "Invalid Request: missing `method`"))
+    }
+    let .Str { value: method } = method_val else {
+        return .Some(mcp_error_response(id_opt, ERR_INVALID_REQUEST, "Invalid Request: `method` must be a string"))
+    }
+
+    if method == "notifications/initialized" || (id_opt is .None && method.starts_with("notifications/")) {
+        return .None
+    }
+
+    if method == "initialize" {
+        return .Some(mcp_initialize_response(id_opt))
+    }
+    if method == "ping" {
+        return .Some(mcp_ping_response(id_opt))
+    }
+    if method == "tools/list" {
+        return .Some(mcp_tools_list_response(id_opt))
+    }
+    if method == "tools/call" {
+        let params_opt = mcp_obj_get(root, "params")
+        return .Some(mcp_handle_tools_call(id_opt, params_opt))
+    }
+
+    if id_opt is .None {
+        return .None
+    }
+    .Some(mcp_error_response(id_opt, ERR_METHOD_NOT_FOUND, "Method not found: $method"))
+}
+
+// ============================================================================
+// Stdio JSON-RPC transport
+// ============================================================================
+
+priv fn mcp_find_newline(buf: std.bytes.Bytes) -> Option<u64> {
+    for i in 0..buf.len() {
+        if buf.byte(i) == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mcp_write_line(line: str) -> bool needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 1)
+    out.push_str(line)
+    out.push_byte('\n')
+    std.sys.Stdio.write_out(out) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("cedar-mcp: failed to write response to stdout")
+            return false
+        }
+    }
+    true
+}
+
+priv fn mcp_dispatch_slice(buf: std.bytes.Bytes, end: u64) -> Option<str> {
+    let line_res = try buf.to_str_range(0, end)
+    match line_res {
+        .Ok(line) => handle_message(line)
+        .Err(_) => .Some(mcp_error_response(.None, ERR_PARSE, "Parse error: invalid UTF-8 input"))
+    }
+}
+
+/// Drain all complete line-delimited JSON-RPC frames from `buf` (and any
+/// remaining partial line when `eof` is true), returning the JSON-RPC response
+/// lines to write to stdout.
+pub fn drain_buffer(mut buf: std.bytes.Bytes, eof: bool) -> Vec<str> {
+    let responses: Vec<str> = []
+    while mcp_find_newline(buf) is .Some(nl) {
+        let line_end = if nl > 0 && buf.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        if mcp_dispatch_slice(buf, line_end) is .Some(resp) {
+            responses.push(move resp)
+        }
+        buf.consume(nl + 1)
+    }
+    if eof && !buf.is_empty() {
+        let end = if buf.byte(buf.len() - 1) == '\r' { buf.len() - 1 } else { buf.len() }
+        if mcp_dispatch_slice(buf, end) is .Some(resp) {
+            responses.push(move resp)
+        }
+        buf.clear()
+    }
+    responses
+}
+
+/// Entrypoint for the `cedar-mcp` stdio JSON-RPC 2.0 / MCP server.
+///
+/// Requires only `std.sys.Stdio` — no filesystem, environment, or network access.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let responses = drain_buffer(mut buf, false)
+        for resp in responses {
+            if !mcp_write_line(resp) {
+                return 1
+            }
+        }
+
+        let n = std.sys.Stdio.read_in(mut buf) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("cedar-mcp: failed to read from stdin")
+                return 1
+            }
+        }
+        if n == 0 {
+            let tail = drain_buffer(mut buf, true)
+            for resp in tail {
+                if !mcp_write_line(resp) {
+                    return 1
+                }
+            }
+            return 0
+        }
+    }
+}

@@ -55,7 +55,7 @@
     justify-content: space-between;
     gap: 14px;
     flex-wrap: wrap;
-    padding: 12px 20px;
+    padding: 11px 20px;
     background: linear-gradient(180deg, #121826 0%, #0d111a 100%);
     border-bottom: 1px solid var(--border);
   }
@@ -78,6 +78,7 @@
     color: #fff;
     box-shadow: 0 4px 14px rgba(224, 82, 99, 0.3);
     letter-spacing: -0.04em;
+    flex-shrink: 0;
   }
 
   .brand-title {
@@ -154,6 +155,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-wrap: wrap;
   }
 
   .badge {
@@ -180,6 +182,7 @@
     height: 7px;
     border-radius: 50%;
     background: var(--text-dim);
+    flex-shrink: 0;
   }
 
   .badge.ok {
@@ -234,15 +237,15 @@
   main {
     flex: 1;
     display: grid;
-    grid-template-rows: minmax(280px, 1.15fr) minmax(220px, 0.85fr);
+    grid-template-rows: minmax(270px, 1.08fr) minmax(250px, 0.92fr);
     gap: 14px;
-    padding: 14px 20px 18px;
+    padding: 14px 20px 16px;
     min-height: 0;
   }
 
   .editors {
     display: grid;
-    grid-template-columns: 1.25fr 1fr;
+    grid-template-columns: 1.18fr 1fr;
     gap: 14px;
     min-height: 0;
   }
@@ -261,11 +264,12 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 9px 13px;
+    gap: 8px;
+    padding: 7px 12px;
     background: var(--bg-elev);
     border-bottom: 1px solid var(--border);
     min-height: 41px;
+    flex-wrap: wrap;
   }
 
   .pane-title {
@@ -290,7 +294,73 @@
   .pane-actions {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .context-body {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    background: var(--bg-input);
+  }
+
+  .sub-pane {
+    display: none;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .sub-pane.active {
+    display: flex;
+  }
+
+  .context-body.split-mode .sub-pane.split-visible {
+    display: flex;
+  }
+
+  .context-body.split-mode #reqSubPane {
+    flex: 0.92;
+  }
+
+  .context-body.split-mode #entSubPane {
+    flex: 1.08;
+    border-top: 1px solid var(--border);
+  }
+
+  .sub-pane-bar {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 12px;
+    background: #101522;
+    border-bottom: 1px solid #1c2436;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    letter-spacing: 0.02em;
+  }
+
+  .context-body.split-mode .sub-pane-bar {
+    display: flex;
+  }
+
+  .json-err-bar {
+    display: none;
+    padding: 6px 12px;
+    background: rgba(255, 107, 122, 0.11);
+    border-bottom: 1px solid rgba(255, 107, 122, 0.32);
+    color: #ff9ba6;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.35;
+    word-break: break-word;
+  }
+
+  .json-err-bar.visible {
+    display: block;
   }
 
   .editor-wrap {
@@ -301,14 +371,23 @@
     position: relative;
   }
 
+  .editor-wrap.flash {
+    animation: flashBorder 0.55s ease-out;
+  }
+
+  @keyframes flashBorder {
+    0% { box-shadow: inset 0 0 0 2px rgba(108, 140, 255, 0.75); }
+    100% { box-shadow: inset 0 0 0 2px rgba(108, 140, 255, 0); }
+  }
+
   .gutter {
-    width: 44px;
-    padding: 12px 8px 12px 4px;
+    width: 42px;
+    padding: 11px 8px 11px 4px;
     background: #0b0f18;
     border-right: 1px solid #1a2133;
     color: var(--text-dim);
     font-family: var(--mono);
-    font-size: 12.5px;
+    font-size: 12px;
     line-height: 1.55;
     text-align: right;
     user-select: none;
@@ -322,16 +401,16 @@
     width: 100%;
     height: 100%;
     margin: 0;
-    padding: 12px 14px;
+    padding: 11px 13px;
     background: transparent;
     color: var(--text);
     border: 0;
     outline: none;
     resize: none;
     font-family: var(--mono);
-    font-size: 12.5px;
+    font-size: 12px;
     line-height: 1.55;
-    tab-size: 4;
+    tab-size: 2;
     white-space: pre;
     overflow: auto;
   }
@@ -344,6 +423,7 @@
     display: flex;
     align-items: center;
     gap: 4px;
+    flex-wrap: wrap;
   }
 
   .tab-btn {
@@ -351,8 +431,8 @@
     color: var(--text-muted);
     border: 1px solid transparent;
     border-radius: 7px;
-    padding: 5px 11px;
-    font-size: 12.5px;
+    padding: 4px 10px;
+    font-size: 12px;
     font-weight: 600;
     font-family: var(--sans);
     cursor: pointer;
@@ -370,16 +450,18 @@
   .tab-btn.active {
     color: #fff;
     background: var(--accent-soft);
-    border-color: rgba(108, 140, 255, 0.4);
+    border-color: rgba(108, 140, 255, 0.42);
   }
 
   .tab-count {
     font-family: var(--mono);
-    font-size: 10.5px;
+    font-size: 10px;
+    font-weight: 700;
     padding: 1px 6px;
     border-radius: 999px;
     background: rgba(255, 255, 255, 0.08);
-    color: var(--text);
+    color: var(--text-muted);
+    letter-spacing: 0.02em;
   }
   .tab-count.err { background: var(--err-soft); color: var(--err); }
   .tab-count.warn { background: var(--warn-soft); color: var(--warn); }
@@ -390,8 +472,8 @@
     color: var(--text);
     border: 1px solid var(--border);
     border-radius: 7px;
-    padding: 5px 11px;
-    font-size: 12px;
+    padding: 4px 10px;
+    font-size: 11.5px;
     font-weight: 600;
     font-family: var(--sans);
     cursor: pointer;
@@ -399,11 +481,18 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
+    white-space: nowrap;
   }
 
   button.btn:hover:not(:disabled) {
     border-color: var(--accent);
     background: #222c44;
+  }
+
+  button.btn.active-toggle {
+    background: var(--accent-soft);
+    border-color: rgba(108, 140, 255, 0.45);
+    color: #c5d4ff;
   }
 
   button.btn:disabled {
@@ -426,7 +515,7 @@
     background: transparent;
     border-color: transparent;
     color: var(--text-muted);
-    padding: 4px 8px;
+    padding: 4px 7px;
   }
 
   button.btn-ghost:hover:not(:disabled) {
@@ -434,6 +523,68 @@
     background: rgba(255, 255, 255, 0.06);
     border-color: transparent;
   }
+
+  /* Quick-switch Scenario Bar */
+  .scenario-bar {
+    display: none;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    padding: 8px 14px;
+    background: #0f1421;
+    border-bottom: 1px solid #1d2538;
+  }
+
+  .scenario-bar.visible {
+    display: flex;
+  }
+
+  .scenario-label {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-dim);
+    margin-right: 2px;
+  }
+
+  .scenario-btn {
+    background: #151c2d;
+    color: var(--text-muted);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 4px 11px;
+    font-size: 11.5px;
+    font-weight: 600;
+    font-family: var(--sans);
+    cursor: pointer;
+    transition: all 0.14s ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .scenario-btn:hover {
+    color: var(--text);
+    border-color: var(--accent);
+    background: #1b2439;
+  }
+
+  .scenario-btn.active {
+    color: #fff;
+    background: var(--accent-soft);
+    border-color: rgba(108, 140, 255, 0.55);
+    box-shadow: 0 0 0 1px rgba(108, 140, 255, 0.22);
+  }
+
+  .scenario-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .scenario-dot.allow { background: var(--ok); }
+  .scenario-dot.deny { background: var(--err); }
 
   .output-body {
     flex: 1;
@@ -443,11 +594,335 @@
     min-height: 0;
   }
 
+  /* Evaluate Rich UI */
+  .eval-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .eval-hero {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    padding: 13px 16px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--bg-elev);
+  }
+
+  .eval-hero.allow {
+    border-color: rgba(61, 214, 140, 0.42);
+    background: linear-gradient(135deg, rgba(61, 214, 140, 0.14) 0%, rgba(17, 22, 34, 0.96) 60%);
+  }
+
+  .eval-hero.deny {
+    border-color: rgba(255, 107, 122, 0.42);
+    background: linear-gradient(135deg, rgba(255, 107, 122, 0.14) 0%, rgba(17, 22, 34, 0.96) 60%);
+  }
+
+  .eval-hero-left {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+
+  .decision-stamp {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 16px;
+    border-radius: 9px;
+    font-family: var(--mono);
+    font-size: 18px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    line-height: 1;
+  }
+
+  .decision-stamp.allow {
+    background: rgba(61, 214, 140, 0.18);
+    color: var(--ok);
+    border: 1px solid rgba(61, 214, 140, 0.48);
+    box-shadow: 0 0 18px rgba(61, 214, 140, 0.16);
+  }
+
+  .decision-stamp.deny {
+    background: rgba(255, 107, 122, 0.18);
+    color: var(--err);
+    border: 1px solid rgba(255, 107, 122, 0.48);
+    box-shadow: 0 0 18px rgba(255, 107, 122, 0.16);
+  }
+
+  .det-block {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .det-label {
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+  }
+
+  .det-pills {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .det-pill {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 3px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text);
+  }
+
+  .det-pill.allow {
+    border-color: rgba(61, 214, 140, 0.35);
+    background: rgba(61, 214, 140, 0.11);
+    color: #96f0c3;
+  }
+
+  .det-pill.deny {
+    border-color: rgba(255, 107, 122, 0.38);
+    background: rgba(255, 107, 122, 0.11);
+    color: #ffb2ba;
+  }
+
+  .det-pill.none {
+    color: var(--text-dim);
+    font-style: italic;
+  }
+
+  .eval-stats {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .stat-chip {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 4px 9px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.25);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+  }
+
+  .stat-chip strong { color: var(--text); }
+  .stat-chip.has-err {
+    border-color: rgba(245, 185, 66, 0.4);
+    color: var(--warn);
+  }
+
+  .advice-card {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 13px;
+    border-radius: 8px;
+    border: 1px solid rgba(245, 185, 66, 0.38);
+    background: rgba(245, 185, 66, 0.08);
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+
+  .advice-badge {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: var(--warn-soft);
+    color: var(--warn);
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+
+  .advice-src {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-bottom: 2px;
+  }
+
+  .trace-wrap {
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    overflow: hidden;
+    background: var(--bg-elev);
+  }
+
+  .trace-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 13px;
+    background: #101522;
+    border-bottom: 1px solid var(--border);
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+  }
+
+  table.trace-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+
+  table.trace-table th {
+    text-align: left;
+    padding: 7px 12px;
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-dim);
+    border-bottom: 1px solid #1d2538;
+    background: #0e1320;
+  }
+
+  table.trace-table td {
+    padding: 8px 12px;
+    border-bottom: 1px solid #192133;
+    vertical-align: middle;
+  }
+
+  table.trace-table tr:last-child td {
+    border-bottom: 0;
+  }
+
+  table.trace-table tr.row-satisfied {
+    background: rgba(61, 214, 140, 0.045);
+  }
+
+  table.trace-table tr.row-satisfied.effect-forbid {
+    background: rgba(255, 107, 122, 0.055);
+  }
+
+  table.trace-table tr.row-determining.effect-permit td:first-child {
+    box-shadow: inset 3px 0 0 var(--ok);
+  }
+
+  table.trace-table tr.row-determining.effect-forbid td:first-child {
+    box-shadow: inset 3px 0 0 var(--err);
+  }
+
+  table.trace-table tr.row-error {
+    background: rgba(245, 185, 66, 0.06);
+  }
+
+  table.trace-table tr.row-na {
+    color: var(--text-muted);
+  }
+
+  .mono {
+    font-family: var(--mono);
+  }
+
+  .effect-pill {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: lowercase;
+    padding: 2px 7px;
+    border-radius: 5px;
+  }
+
+  .effect-pill.permit {
+    background: rgba(61, 214, 140, 0.13);
+    color: var(--ok);
+    border: 1px solid rgba(61, 214, 140, 0.28);
+  }
+
+  .effect-pill.forbid {
+    background: var(--blood-soft);
+    color: #ff8e9c;
+    border: 1px solid rgba(224, 82, 99, 0.32);
+  }
+
+  .outcome-pill {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 5px;
+    white-space: nowrap;
+  }
+
+  .outcome-pill.satisfied {
+    background: var(--ok-soft);
+    color: var(--ok);
+    border: 1px solid rgba(61, 214, 140, 0.32);
+  }
+
+  .outcome-pill.satisfied-forbid {
+    background: var(--err-soft);
+    color: var(--err);
+    border: 1px solid rgba(255, 107, 122, 0.36);
+  }
+
+  .outcome-pill.na {
+    background: rgba(139, 151, 176, 0.1);
+    color: var(--text-muted);
+    border: 1px solid rgba(139, 151, 176, 0.2);
+  }
+
+  .outcome-pill.error {
+    background: var(--warn-soft);
+    color: var(--warn);
+    border: 1px solid rgba(245, 185, 66, 0.35);
+  }
+
+  .det-tag {
+    display: inline-block;
+    margin-left: 6px;
+    font-family: var(--mono);
+    font-size: 9.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: #b4c8ff;
+    border: 1px solid rgba(108, 140, 255, 0.35);
+  }
+
+  .trace-detail {
+    color: var(--text-muted);
+    font-size: 11.5px;
+  }
+
+  .trace-detail.err {
+    color: #ffc57a;
+    font-family: var(--mono);
+  }
+
   .findings-list {
     display: flex;
     flex-direction: column;
     gap: 8px;
-    margin-bottom: 12px;
+    margin-bottom: 8px;
   }
 
   .finding-card {
@@ -514,7 +989,7 @@
   pre.out-code {
     margin: 0;
     font-family: var(--mono);
-    font-size: 12.5px;
+    font-size: 12px;
     line-height: 1.55;
     color: var(--text);
     white-space: pre-wrap;
@@ -533,6 +1008,7 @@
     color: var(--text-muted);
     cursor: pointer;
     user-select: none;
+    white-space: nowrap;
   }
 
   .check-toggle input {
@@ -544,6 +1020,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
     padding: 7px 20px;
     font-size: 11.5px;
     color: var(--text-dim);
@@ -556,15 +1034,19 @@
     color: var(--text-muted);
   }
 
-  @media (max-width: 900px) {
+  @media (max-width: 960px) {
     .editors {
       grid-template-columns: 1fr;
     }
     main {
-      grid-template-rows: auto minmax(260px, 1fr);
+      grid-template-rows: auto minmax(280px, 1fr);
     }
     .pane {
-      min-height: 220px;
+      min-height: 240px;
+    }
+    table.trace-table th:nth-child(1),
+    table.trace-table td:nth-child(1) {
+      display: none;
     }
   }
 </style>
@@ -575,7 +1057,7 @@
     <div class="logo">CB</div>
     <div class="brand-title">
       <h1>cedar-blood <span class="tag">Pure Blood · WASM</span></h1>
-      <div class="brand-sub">Zero-dependency Cedar 4.x parser, formatter, linter &amp; schema validator compiled from Blood to WebAssembly</div>
+      <div class="brand-sub">Zero-dependency Cedar 4.x evaluator, parser, formatter, linter &amp; schema validator compiled from Blood to WebAssembly</div>
     </div>
   </div>
 
@@ -583,7 +1065,7 @@
     <div class="preset-wrap">
       <label for="presetSelect">Preset</label>
       <select id="presetSelect">
-        <option value="photoflash">PhotoFlash (Full Policy + Schema)</option>
+        <option value="photoflash">PhotoFlash (Full Policy + Schema + Entities)</option>
         <option value="rbac">RBAC + IP CIDR &amp; Decimal</option>
         <option value="templates">Template Slots (?principal / ?resource)</option>
         <option value="errors">Intentional Lint &amp; Schema Errors</option>
@@ -608,7 +1090,8 @@
           Policies <span class="pill">.cedar</span>
         </div>
         <div class="pane-actions">
-          <button id="btnCheck" class="btn btn-primary" disabled title="Validate &amp; lint policies (Ctrl+Enter)">Check &amp; Lint</button>
+          <button id="btnEval" class="btn btn-primary" disabled title="Evaluate authorization request (Ctrl+Enter)">Evaluate</button>
+          <button id="btnCheck" class="btn" disabled title="Validate &amp; lint policies">Check &amp; Lint</button>
           <button id="btnFmt" class="btn" disabled title="Format policies into canonical Cedar">Format</button>
           <button id="btnAst" class="btn" disabled title="Inspect parsed PolicySet AST">AST</button>
         </div>
@@ -621,19 +1104,58 @@
 
     <div class="pane">
       <div class="pane-header">
-        <div class="pane-title">
-          Schema <span class="pill">.cedarschema</span>
+        <div class="tabs" role="tablist">
+          <button class="tab-btn active" data-ctx="request" role="tab">
+            Request <span id="reqValidBadge" class="tab-count ok">JSON</span>
+          </button>
+          <button class="tab-btn" data-ctx="entities" role="tab">
+            Entities <span id="entValidBadge" class="tab-count ok">0</span>
+          </button>
+          <button class="tab-btn" data-ctx="schema" role="tab">
+            Schema <span class="pill">.cedarschema</span>
+          </button>
         </div>
         <div class="pane-actions">
-          <label class="check-toggle" title="Validate policies against schema when non-empty">
+          <button id="btnSplitJson" class="btn" title="Show Request JSON and Entities JSON stacked together">Split JSON</button>
+          <button id="btnPrettyJson" class="btn" title="Format active JSON editor">Pretty JSON</button>
+          <label id="useSchemaWrap" class="check-toggle" style="display:none;" title="Validate policies against schema when non-empty">
             <input id="useSchema" type="checkbox" checked> Validate schema
           </label>
-          <button id="btnClearSchema" class="btn btn-ghost" title="Clear schema editor">Clear</button>
+          <button id="btnClearSchema" class="btn btn-ghost" style="display:none;" title="Clear schema editor">Clear</button>
         </div>
       </div>
-      <div class="editor-wrap">
-        <div id="schemaGutter" class="gutter">1</div>
-        <textarea id="schemaEditor" class="code" spellcheck="false" placeholder="// Optional Cedar 4.x schema (leave empty for lint-only mode)..."></textarea>
+
+      <div id="contextBody" class="context-body">
+        <div id="reqSubPane" class="sub-pane active split-visible">
+          <div class="sub-pane-bar">
+            <span>Request JSON</span>
+            <span class="mono">principal · action · resource · context</span>
+          </div>
+          <div id="reqErrBar" class="json-err-bar"></div>
+          <div id="reqEditorWrap" class="editor-wrap">
+            <div id="reqGutter" class="gutter">1</div>
+            <textarea id="reqEditor" class="code" spellcheck="false" placeholder='{ "principal": ..., "action": ..., "resource": ..., "context": {} }'></textarea>
+          </div>
+        </div>
+
+        <div id="entSubPane" class="sub-pane split-visible">
+          <div class="sub-pane-bar">
+            <span>Entities JSON</span>
+            <span class="mono">entity store array</span>
+          </div>
+          <div id="entErrBar" class="json-err-bar"></div>
+          <div class="editor-wrap">
+            <div id="entGutter" class="gutter">1</div>
+            <textarea id="entEditor" class="code" spellcheck="false" placeholder='[ { "uid": ..., "attrs": {}, "parents": [] } ]'></textarea>
+          </div>
+        </div>
+
+        <div id="schemaSubPane" class="sub-pane">
+          <div class="editor-wrap">
+            <div id="schemaGutter" class="gutter">1</div>
+            <textarea id="schemaEditor" class="code" spellcheck="false" placeholder="// Optional Cedar 4.x schema (leave empty for lint-only mode)..."></textarea>
+          </div>
+        </div>
       </div>
     </div>
   </section>
@@ -641,7 +1163,10 @@
   <section class="pane">
     <div class="pane-header">
       <div class="tabs" role="tablist">
-        <button class="tab-btn active" data-tab="check" role="tab">
+        <button class="tab-btn active" data-tab="eval" role="tab">
+          Evaluate <span id="evalBadge" class="tab-count">—</span>
+        </button>
+        <button class="tab-btn" data-tab="check" role="tab">
           Check &amp; Lint <span id="checkCount" class="tab-count">—</span>
         </button>
         <button class="tab-btn" data-tab="fmt" role="tab">Format</button>
@@ -651,6 +1176,9 @@
         <label class="check-toggle" title="Automatically re-run active tab as you edit">
           <input id="liveMode" type="checkbox" checked> Live
         </label>
+        <label id="rawExplainWrap" class="check-toggle" title="Show raw text output from cedar_eval">
+          <input id="rawExplain" type="checkbox"> Raw explain
+        </label>
         <label id="prettyAstWrap" class="check-toggle" style="display:none;" title="Indent std.text.show output for readability">
           <input id="prettyAst" type="checkbox" checked> Pretty indent
         </label>
@@ -658,6 +1186,9 @@
         <button id="btnCopyOut" class="btn" disabled>Copy Output</button>
       </div>
     </div>
+
+    <div id="scenarioBar" class="scenario-bar visible"></div>
+
     <div id="outputBody" class="output-body">
       <pre class="out-code" style="color: var(--text-muted);">Loading cedar.wasm…</pre>
     </div>
@@ -665,7 +1196,7 @@
 </main>
 
 <footer>
-  <span>Exports: <code>cedar_check</code> · <code>cedar_fmt</code> · <code>cedar_ast</code> · <code>blood_alloc</code> · <code>blood_free</code></span>
+  <span>Exports: <code>cedar_eval</code> · <code>cedar_check</code> · <code>cedar_fmt</code> · <code>cedar_ast</code> · <code>blood_alloc</code> · <code>blood_free</code></span>
   <span>Shortcut: <code>Ctrl+Enter</code> to re-run</span>
 </footer>
 
@@ -833,7 +1364,205 @@ namespace PhotoFlash {
             filesize_mb: Long,
         }
     };
+}`,
+      entities: `[
+  {
+    "uid": { "type": "PhotoFlash::UserGroup", "id": "photographers" },
+    "attrs": {},
+    "parents": []
+  },
+  {
+    "uid": { "type": "PhotoFlash::UserGroup", "id": "AVTeam" },
+    "attrs": {},
+    "parents": []
+  },
+  {
+    "uid": { "type": "PhotoFlash::User", "id": "alice" },
+    "attrs": {
+      "department": "Photography",
+      "jobLevel": 4,
+      "suspended": false
+    },
+    "parents": [
+      { "type": "PhotoFlash::UserGroup", "id": "photographers" },
+      { "type": "PhotoFlash::UserGroup", "id": "AVTeam" }
+    ]
+  },
+  {
+    "uid": { "type": "PhotoFlash::User", "id": "bob" },
+    "attrs": {
+      "department": "Engineering",
+      "jobLevel": 6,
+      "suspended": false
+    },
+    "parents": [
+      { "type": "PhotoFlash::UserGroup", "id": "photographers" }
+    ]
+  },
+  {
+    "uid": { "type": "PhotoFlash::User", "id": "mallory" },
+    "attrs": {
+      "department": "External",
+      "jobLevel": 1,
+      "suspended": true
+    },
+    "parents": []
+  },
+  {
+    "uid": { "type": "PhotoFlash::Account", "id": "acme_media" },
+    "attrs": {
+      "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+      "admins": [
+        { "__entity": { "type": "PhotoFlash::User", "id": "bob" } }
+      ],
+      "suspended": false
+    },
+    "parents": []
+  },
+  {
+    "uid": { "type": "PhotoFlash::Album", "id": "public_showcase" },
+    "attrs": {
+      "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+      "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+      "private": false
+    },
+    "parents": [
+      { "type": "PhotoFlash::Account", "id": "acme_media" }
+    ]
+  },
+  {
+    "uid": { "type": "PhotoFlash::Album", "id": "summer_2026" },
+    "attrs": {
+      "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+      "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+      "private": false
+    },
+    "parents": [
+      { "type": "PhotoFlash::Album", "id": "public_showcase" }
+    ]
+  },
+  {
+    "uid": { "type": "PhotoFlash::Album", "id": "private_vault" },
+    "attrs": {
+      "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+      "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+      "private": true
+    },
+    "parents": [
+      { "type": "PhotoFlash::Account", "id": "acme_media" }
+    ]
+  },
+  {
+    "uid": { "type": "PhotoFlash::Photo", "id": "sunset.jpg" },
+    "attrs": {
+      "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+      "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+      "filename": "sunset.jpg",
+      "private": false,
+      "labels": ["landscape", "featured"]
+    },
+    "parents": [
+      { "type": "PhotoFlash::Album", "id": "summer_2026" }
+    ]
+  },
+  {
+    "uid": { "type": "PhotoFlash::Photo", "id": "secret.png" },
+    "attrs": {
+      "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+      "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+      "filename": "secret.png",
+      "private": true,
+      "labels": ["confidential"],
+      "sharedWith": [
+        { "__entity": { "type": "PhotoFlash::User", "id": "alice" } }
+      ]
+    },
+    "parents": [
+      { "type": "PhotoFlash::Album", "id": "private_vault" }
+    ]
+  }
+]`,
+      scenarios: [
+        {
+          label: "Public View (ALLOW)",
+          expected: "allow",
+          request: `{
+  "principal": { "type": "PhotoFlash::User", "id": "alice" },
+  "action": { "type": "PhotoFlash::Action", "id": "viewPhoto" },
+  "resource": { "type": "PhotoFlash::Photo", "id": "sunset.jpg" },
+  "context": {
+    "network": {
+      "source_ip": { "__extn": { "fn": "ip", "arg": "10.24.0.15" } },
+      "authenticated": true
+    },
+    "quality_score": { "__extn": { "fn": "decimal", "arg": "0.95" } }
+  }
 }`
+        },
+        {
+          label: "Owner Delete (ALLOW)",
+          expected: "allow",
+          request: `{
+  "principal": { "type": "PhotoFlash::User", "id": "bob" },
+  "action": { "type": "PhotoFlash::Action", "id": "deletePhoto" },
+  "resource": { "type": "PhotoFlash::Photo", "id": "sunset.jpg" },
+  "context": {
+    "network": {
+      "source_ip": { "__extn": { "fn": "ip", "arg": "10.24.0.15" } },
+      "authenticated": true
+    }
+  }
+}`
+        },
+        {
+          label: "Private Photo (DENY - Forbid)",
+          expected: "deny",
+          request: `{
+  "principal": { "type": "PhotoFlash::User", "id": "alice" },
+  "action": { "type": "PhotoFlash::Action", "id": "viewPhoto" },
+  "resource": { "type": "PhotoFlash::Photo", "id": "secret.png" },
+  "context": {
+    "network": {
+      "source_ip": { "__extn": { "fn": "ip", "arg": "10.24.0.15" } },
+      "authenticated": true
+    }
+  }
+}`
+        },
+        {
+          label: "Loopback Request (DENY - Forbid)",
+          expected: "deny",
+          request: `{
+  "principal": { "type": "PhotoFlash::User", "id": "alice" },
+  "action": { "type": "PhotoFlash::Action", "id": "viewPhoto" },
+  "resource": { "type": "PhotoFlash::Photo", "id": "sunset.jpg" },
+  "context": {
+    "network": {
+      "source_ip": { "__extn": { "fn": "ip", "arg": "127.0.0.1" } },
+      "authenticated": true
+    },
+    "quality_score": { "__extn": { "fn": "decimal", "arg": "0.95" } }
+  }
+}`
+        },
+        {
+          label: "AVTeam RAW Upload (ALLOW)",
+          expected: "allow",
+          request: `{
+  "principal": { "type": "PhotoFlash::User", "id": "alice" },
+  "action": { "type": "PhotoFlash::Action", "id": "uploadPhoto" },
+  "resource": { "type": "PhotoFlash::Album", "id": "public_showcase" },
+  "context": {
+    "network": {
+      "source_ip": { "__extn": { "fn": "ip", "arg": "10.42.8.10" } },
+      "authenticated": true
+    },
+    "filetype": "RAW",
+    "filesize_mb": 64
+  }
+}`
+        }
+      ]
     },
 
     rbac: {
@@ -861,6 +1590,7 @@ when {
 };
 
 @id("block-self-approval")
+@advice("Employees cannot approve invoices they submitted themselves.")
 forbid (
     principal is Finance::Employee,
     action == Finance::Action::"approveInvoice",
@@ -889,13 +1619,134 @@ when { resource.submitted_by == principal };`,
             mfa_verified: Bool,
         }
     };
+}`,
+      entities: `[
+  {
+    "uid": { "type": "Finance::Role", "id": "approver" },
+    "attrs": {},
+    "parents": []
+  },
+  {
+    "uid": { "type": "Finance::Role", "id": "cfo" },
+    "attrs": {},
+    "parents": []
+  },
+  {
+    "uid": { "type": "Finance::Employee", "id": "dana" },
+    "attrs": {
+      "cost_center": "OPS-100",
+      "active": true
+    },
+    "parents": [
+      { "type": "Finance::Role", "id": "approver" }
+    ]
+  },
+  {
+    "uid": { "type": "Finance::Employee", "id": "eve" },
+    "attrs": {
+      "cost_center": "EXEC-001",
+      "active": true
+    },
+    "parents": [
+      { "type": "Finance::Role", "id": "cfo" }
+    ]
+  },
+  {
+    "uid": { "type": "Finance::Employee", "id": "frank" },
+    "attrs": {
+      "cost_center": "ENG-204",
+      "active": true
+    },
+    "parents": []
+  },
+  {
+    "uid": { "type": "Finance::Invoice", "id": "inv-1001" },
+    "attrs": {
+      "submitted_by": { "__entity": { "type": "Finance::Employee", "id": "frank" } },
+      "amount": { "__extn": { "fn": "decimal", "arg": "12500.00" } },
+      "currency": "USD"
+    },
+    "parents": []
+  },
+  {
+    "uid": { "type": "Finance::Invoice", "id": "inv-self" },
+    "attrs": {
+      "submitted_by": { "__entity": { "type": "Finance::Employee", "id": "dana" } },
+      "amount": { "__extn": { "fn": "decimal", "arg": "4200.00" } },
+      "currency": "USD"
+    },
+    "parents": []
+  },
+  {
+    "uid": { "type": "Finance::Invoice", "id": "inv-9000" },
+    "attrs": {
+      "submitted_by": { "__entity": { "type": "Finance::Employee", "id": "frank" } },
+      "amount": { "__extn": { "fn": "decimal", "arg": "75000.00" } },
+      "currency": "USD"
+    },
+    "parents": []
+  }
+]`,
+      scenarios: [
+        {
+          label: "Standard Approval (ALLOW)",
+          expected: "allow",
+          request: `{
+  "principal": { "type": "Finance::Employee", "id": "dana" },
+  "action": { "type": "Finance::Action", "id": "approveInvoice" },
+  "resource": { "type": "Finance::Invoice", "id": "inv-1001" },
+  "context": {
+    "client_ip": { "__extn": { "fn": "ip", "arg": "10.20.4.12" } },
+    "mfa_verified": false
+  }
 }`
+        },
+        {
+          label: "CFO Wire Transfer (ALLOW)",
+          expected: "allow",
+          request: `{
+  "principal": { "type": "Finance::Employee", "id": "eve" },
+  "action": { "type": "Finance::Action", "id": "wireTransfer" },
+  "resource": { "type": "Finance::Invoice", "id": "inv-9000" },
+  "context": {
+    "client_ip": { "__extn": { "fn": "ip", "arg": "198.51.100.7" } },
+    "mfa_verified": true
+  }
+}`
+        },
+        {
+          label: "Self-Approval (DENY - Forbid)",
+          expected: "deny",
+          request: `{
+  "principal": { "type": "Finance::Employee", "id": "dana" },
+  "action": { "type": "Finance::Action", "id": "approveInvoice" },
+  "resource": { "type": "Finance::Invoice", "id": "inv-self" },
+  "context": {
+    "client_ip": { "__extn": { "fn": "ip", "arg": "10.20.4.12" } },
+    "mfa_verified": true
+  }
+}`
+        },
+        {
+          label: "External IP (DENY - Default)",
+          expected: "deny",
+          request: `{
+  "principal": { "type": "Finance::Employee", "id": "dana" },
+  "action": { "type": "Finance::Action", "id": "approveInvoice" },
+  "resource": { "type": "Finance::Invoice", "id": "inv-1001" },
+  "context": {
+    "client_ip": { "__extn": { "fn": "ip", "arg": "203.0.113.9" } },
+    "mfa_verified": true
+  }
+}`
+        }
+      ]
     },
 
     templates: {
       policies: `// Policy templates with ?principal and ?resource slots.
-// The linter flags unbound template slots as warnings so you never
-// accidentally deploy an uninstantiated template.
+// The linter flags unbound template slots as warnings, and the evaluator
+// reports [ERROR] UnboundSlot until slots are instantiated with concrete entities.
 
 @id("project-member-read-template")
 permit (
@@ -926,7 +1777,68 @@ unless { resource.archived };`,
         principal: [User],
         resource: [Document],
     };
+}`,
+      entities: `[
+  {
+    "uid": { "type": "Docs::Team", "id": "core" },
+    "attrs": {},
+    "parents": []
+  },
+  {
+    "uid": { "type": "Docs::Folder", "id": "specs" },
+    "attrs": {},
+    "parents": []
+  },
+  {
+    "uid": { "type": "Docs::User", "id": "grace" },
+    "attrs": {},
+    "parents": [
+      { "type": "Docs::Team", "id": "core" }
+    ]
+  },
+  {
+    "uid": { "type": "Docs::Document", "id": "rfc-01" },
+    "attrs": {
+      "archived": false,
+      "title": "Cedar WASM RFC"
+    },
+    "parents": [
+      { "type": "Docs::Folder", "id": "specs" }
+    ]
+  },
+  {
+    "uid": { "type": "Docs::Document", "id": "legacy-01" },
+    "attrs": {
+      "archived": true,
+      "title": "Archived Design Spec"
+    },
+    "parents": [
+      { "type": "Docs::Folder", "id": "specs" }
+    ]
+  }
+]`,
+      scenarios: [
+        {
+          label: "Read Active Doc (DENY - UnboundSlot)",
+          expected: "deny",
+          request: `{
+  "principal": { "type": "Docs::User", "id": "grace" },
+  "action": { "type": "Docs::Action", "id": "read" },
+  "resource": { "type": "Docs::Document", "id": "rfc-01" },
+  "context": {}
 }`
+        },
+        {
+          label: "Edit Archived Doc (DENY - UnboundSlot)",
+          expected: "deny",
+          request: `{
+  "principal": { "type": "Docs::User", "id": "grace" },
+  "action": { "type": "Docs::Action", "id": "edit" },
+  "resource": { "type": "Docs::Document", "id": "legacy-01" },
+  "context": {}
+}`
+        }
+      ]
     },
 
     errors: {
@@ -966,7 +1878,48 @@ unless { !false };`,
         principal: [User],
         resource: [Document],
     };
+}`,
+      entities: `[
+  {
+    "uid": { "type": "App::User", "id": "u1" },
+    "attrs": {},
+    "parents": []
+  },
+  {
+    "uid": { "type": "App::Folder", "id": "f1" },
+    "attrs": {},
+    "parents": []
+  },
+  {
+    "uid": { "type": "App::Document", "id": "d1" },
+    "attrs": {},
+    "parents": [
+      { "type": "App::Folder", "id": "f1" }
+    ]
+  }
+]`,
+      scenarios: [
+        {
+          label: "Read Document (DENY - Default)",
+          expected: "deny",
+          request: `{
+  "principal": { "type": "App::User", "id": "u1" },
+  "action": { "type": "App::Action", "id": "readDoc" },
+  "resource": { "type": "App::Document", "id": "d1" },
+  "context": {}
 }`
+        },
+        {
+          label: "Unvalidated Action (ALLOW - Needs Check!)",
+          expected: "allow",
+          request: `{
+  "principal": { "type": "App::User", "id": "u1" },
+  "action": { "type": "App::Action", "id": "deleteEverything" },
+  "resource": { "type": "App::Folder", "id": "f1" },
+  "context": {}
+}`
+        }
+      ]
     }
   };
 
@@ -977,30 +1930,59 @@ unless { !false };`,
     execTime: document.getElementById("execTime"),
     wasmSize: document.getElementById("wasmSize"),
     banner: document.getElementById("envBanner"),
+
     polEditor: document.getElementById("polEditor"),
-    schemaEditor: document.getElementById("schemaEditor"),
     polGutter: document.getElementById("polGutter"),
+    reqEditor: document.getElementById("reqEditor"),
+    reqGutter: document.getElementById("reqGutter"),
+    reqEditorWrap: document.getElementById("reqEditorWrap"),
+    reqErrBar: document.getElementById("reqErrBar"),
+    reqValidBadge: document.getElementById("reqValidBadge"),
+    entEditor: document.getElementById("entEditor"),
+    entGutter: document.getElementById("entGutter"),
+    entErrBar: document.getElementById("entErrBar"),
+    entValidBadge: document.getElementById("entValidBadge"),
+    schemaEditor: document.getElementById("schemaEditor"),
     schemaGutter: document.getElementById("schemaGutter"),
+
+    contextBody: document.getElementById("contextBody"),
+    reqSubPane: document.getElementById("reqSubPane"),
+    entSubPane: document.getElementById("entSubPane"),
+    schemaSubPane: document.getElementById("schemaSubPane"),
+    ctxTabBtns: Array.from(document.querySelectorAll("[data-ctx]")),
+    btnSplitJson: document.getElementById("btnSplitJson"),
+    btnPrettyJson: document.getElementById("btnPrettyJson"),
+    useSchemaWrap: document.getElementById("useSchemaWrap"),
     useSchema: document.getElementById("useSchema"),
     btnClearSchema: document.getElementById("btnClearSchema"),
+
+    btnEval: document.getElementById("btnEval"),
     btnCheck: document.getElementById("btnCheck"),
     btnFmt: document.getElementById("btnFmt"),
     btnAst: document.getElementById("btnAst"),
     btnApplyFmt: document.getElementById("btnApplyFmt"),
     btnCopyOut: document.getElementById("btnCopyOut"),
     liveMode: document.getElementById("liveMode"),
+    rawExplainWrap: document.getElementById("rawExplainWrap"),
+    rawExplain: document.getElementById("rawExplain"),
     prettyAstWrap: document.getElementById("prettyAstWrap"),
     prettyAst: document.getElementById("prettyAst"),
+    evalBadge: document.getElementById("evalBadge"),
     checkCount: document.getElementById("checkCount"),
+    scenarioBar: document.getElementById("scenarioBar"),
     outputBody: document.getElementById("outputBody"),
-    tabBtns: Array.from(document.querySelectorAll(".tab-btn")),
+    tabBtns: Array.from(document.querySelectorAll("[data-tab]")),
   };
 
   const encoder = new TextEncoder();
   const decoder = new TextDecoder("utf-8");
 
   let wasmExports = null;
-  let activeTab = "check";
+  let activeTab = "eval";
+  let activeCtx = "request";
+  let splitJson = false;
+  let activePresetKey = "photoflash";
+  let activeScenarioIdx = 0;
   let lastFormatted = null;
   let lastRawOutput = "";
   let liveTimer = null;
@@ -1036,11 +2018,75 @@ unless { !false };`,
   }
 
   function escapeHtml(s) {
-    return s
+    return String(s)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  function validateJsonEditor(kind) {
+    if (kind === "request") {
+      const raw = els.reqEditor.value.trim();
+      if (!raw) {
+        els.reqValidBadge.className = "tab-count err";
+        els.reqValidBadge.textContent = "empty";
+        els.reqErrBar.textContent = "Request JSON is empty.";
+        els.reqErrBar.classList.add("visible");
+        return false;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("Request must be a JSON object with principal, action, and resource.");
+        }
+        const missing = ["principal", "action", "resource"].filter((k) => !(k in parsed));
+        if (missing.length > 0) {
+          els.reqValidBadge.className = "tab-count warn";
+          els.reqValidBadge.textContent = "missing";
+          els.reqErrBar.textContent = `Missing required field(s): ${missing.join(", ")}`;
+          els.reqErrBar.classList.add("visible");
+          return false;
+        }
+        els.reqValidBadge.className = "tab-count ok";
+        els.reqValidBadge.textContent = "OK";
+        els.reqErrBar.textContent = "";
+        els.reqErrBar.classList.remove("visible");
+        return true;
+      } catch (err) {
+        els.reqValidBadge.className = "tab-count err";
+        els.reqValidBadge.textContent = "ERR";
+        els.reqErrBar.textContent = `JSON error: ${err.message}`;
+        els.reqErrBar.classList.add("visible");
+        return false;
+      }
+    } else {
+      const raw = els.entEditor.value.trim();
+      if (!raw) {
+        els.entValidBadge.className = "tab-count err";
+        els.entValidBadge.textContent = "empty";
+        els.entErrBar.textContent = "Entities JSON is empty (expected JSON array, e.g. []).";
+        els.entErrBar.classList.add("visible");
+        return false;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) {
+          throw new Error("Entities JSON must be a JSON array of entity objects.");
+        }
+        els.entValidBadge.className = "tab-count ok";
+        els.entValidBadge.textContent = String(parsed.length);
+        els.entErrBar.textContent = "";
+        els.entErrBar.classList.remove("visible");
+        return true;
+      } catch (err) {
+        els.entValidBadge.className = "tab-count err";
+        els.entValidBadge.textContent = "ERR";
+        els.entErrBar.textContent = `JSON error: ${err.message}`;
+        els.entErrBar.classList.add("visible");
+        return false;
+      }
+    }
   }
 
   function prettyIndentAst(raw) {
@@ -1087,10 +2133,14 @@ unless { !false };`,
     return out;
   }
 
-  // Call a WASM export taking 1 or 2 byte-slice inputs and 1 mutable output buffer.
-  // Automatically retries with a larger buffer if the export returns -1 (buffer too small).
+  // Call a WASM export taking 1..N byte-slice inputs and 1 mutable output buffer.
+  // Refreshes Uint8Array views after every blood_alloc/WASM call in case linear memory grows,
+  // frees every allocated buffer in try/finally, and doubles output capacity on rc === -1.
   function callWasm(fnName, inputs) {
     const e = wasmExports;
+    if (!e || typeof e[fnName] !== "function") {
+      throw new Error(`WASM export "${fnName}" is not available in cedar.wasm`);
+    }
     const encoded = inputs.map((s) => encoder.encode(s));
     const ptrs = [];
     let outCap = 128 * 1024;
@@ -1104,33 +2154,36 @@ unless { !false };`,
         } else {
           const ptr = e.blood_alloc(bytes.length, 16) >>> 0;
           if (ptr === 0) throw new Error("blood_alloc failed for input buffer");
+          // Re-acquire view from e.memory.buffer after allocation in case memory grew
           new Uint8Array(e.memory.buffer, ptr, bytes.length).set(bytes);
           ptrs.push({ ptr, len: bytes.length });
         }
       }
 
       while (outCap <= maxCap) {
-        const outPtr = e.blood_alloc(outCap, 16) >>> 0;
+        const cap = outCap;
+        const outPtr = e.blood_alloc(cap, 16) >>> 0;
         if (outPtr === 0) throw new Error("blood_alloc failed for output buffer");
         try {
           const args = [];
           for (const p of ptrs) {
             args.push(p.ptr, p.len);
           }
-          args.push(outPtr, outCap);
+          args.push(outPtr, cap);
           const rc = e[fnName](...args) | 0;
           if (rc === -1) {
-            outCap *= 2;
+            outCap = cap * 2;
             continue;
           }
           const ok = rc >= 0;
           const len = ok ? rc : -rc;
+          // Re-acquire view from e.memory.buffer after WASM call in case memory grew
           const view = new Uint8Array(e.memory.buffer, outPtr, len);
           const text = decoder.decode(view);
           const ms = performance.now() - t0;
           return { ok, text, ms };
         } finally {
-          e.blood_free(outPtr, outCap);
+          e.blood_free(outPtr, cap);
         }
       }
       throw new Error("Output exceeded 8 MiB buffer limit");
@@ -1141,11 +2194,328 @@ unless { !false };`,
     }
   }
 
+  function parsePolicyLabel(label) {
+    const m = label.match(/^policy#(\d+)(?:\s+\(@id="(.*)"\))?$/);
+    if (!m) return { index: null, id: null, raw: label };
+    return {
+      index: Number(m[1]),
+      id: m[2] !== undefined ? m[2] : null,
+      raw: label
+    };
+  }
+
+  function parseExplainOutput(text) {
+    const lines = text.replace(/\r\n/g, "\n").split("\n");
+    const result = {
+      decision: null,
+      determining: [],
+      determiningIndices: new Set(),
+      advice: [],
+      errors: [],
+      traces: [],
+      noPolicies: false,
+      raw: text
+    };
+
+    let section = "header";
+    for (const rawLine of lines) {
+      if (rawLine.length === 0) continue;
+
+      if (rawLine.startsWith("Decision: ")) {
+        result.decision = rawLine.slice("Decision: ".length).trim();
+        continue;
+      }
+      if (rawLine.startsWith("Determining policies: ")) {
+        const rest = rawLine.slice("Determining policies: ".length).trim();
+        if (rest !== "none" && rest.length > 0) {
+          const parts = rest.split(/,\s+(?=policy#\d+)/);
+          for (const part of parts) {
+            const parsed = parsePolicyLabel(part.trim());
+            result.determining.push(parsed);
+            if (parsed.index !== null) result.determiningIndices.add(parsed.index);
+          }
+        }
+        continue;
+      }
+      if (rawLine.startsWith("Advice (")) {
+        const m = rawLine.match(/^Advice \((.+)\): (.*)$/);
+        if (m) {
+          result.advice.push({ source: m[1], message: m[2] });
+        }
+        continue;
+      }
+      if (/^Errors \(\d+\):$/.test(rawLine)) {
+        section = "errors";
+        continue;
+      }
+      if (rawLine === "Trace:") {
+        section = "trace";
+        continue;
+      }
+
+      if (section === "errors") {
+        const m = rawLine.match(/^\s+-\s+([^:]+):\s*(.*)$/);
+        if (m) {
+          result.errors.push({ kind: m[1], message: m[2] });
+        } else if (rawLine.trim()) {
+          result.errors.push({ kind: "Error", message: rawLine.trim() });
+        }
+        continue;
+      }
+
+      if (section === "trace") {
+        if (rawLine.trim() === "(no policies)") {
+          result.noPolicies = true;
+          continue;
+        }
+        const m = rawLine.match(/^\s+\[(SATISFIED|NOT APPLICABLE|ERROR)\]\s+(policy#(\d+)(?:\s+\(@id="(.*?)"\))?)\s+(permit|forbid)(.*)$/);
+        if (m) {
+          const outcome = m[1];
+          const label = m[2];
+          const index = Number(m[3]);
+          const id = m[4] !== undefined ? m[4] : null;
+          const effect = m[5];
+          const tail = (m[6] || "").trim();
+          let detail = "";
+          if (tail.startsWith("- ")) {
+            detail = tail.slice(2).trim();
+          } else if (tail.startsWith("(") && tail.endsWith(")")) {
+            detail = tail.slice(1, -1).trim();
+          } else if (tail.length > 0) {
+            detail = tail;
+          }
+          result.traces.push({
+            outcome,
+            label,
+            index,
+            id,
+            effect,
+            detail,
+            determining: result.determiningIndices.has(index)
+          });
+        }
+      }
+    }
+    return result;
+  }
+
+  function updateCheckBadge(res) {
+    const lines = res.text.trimEnd().split("\n").filter((l) => l.length > 0);
+    const findingRe = /^(error|warning)\[([^\]]+)\] at (\d+:\d+) \(policy #(\d+)\): (.*)$/;
+    let errCount = 0;
+    let warnCount = 0;
+    for (const line of lines) {
+      if (line === "---" || line.startsWith("ok:") || line.startsWith("failed:")) continue;
+      const m = line.match(findingRe);
+      if (m) {
+        if (m[1] === "error") errCount++;
+        else warnCount++;
+      } else {
+        errCount++;
+      }
+    }
+    if (!res.ok || errCount > 0) {
+      els.checkCount.className = "tab-count err";
+      els.checkCount.textContent = `${errCount}E` + (warnCount ? ` ${warnCount}W` : "");
+    } else if (warnCount > 0) {
+      els.checkCount.className = "tab-count warn";
+      els.checkCount.textContent = `${warnCount}W`;
+    } else {
+      els.checkCount.className = "tab-count ok";
+      els.checkCount.textContent = "OK";
+    }
+  }
+
+  function updateEvalBadge(res) {
+    if (!res.ok) {
+      els.evalBadge.className = "tab-count err";
+      els.evalBadge.textContent = "ERR";
+      return null;
+    }
+    const parsed = parseExplainOutput(res.text);
+    if (parsed.decision === "ALLOW") {
+      els.evalBadge.className = "tab-count ok";
+      els.evalBadge.textContent = "ALLOW";
+    } else if (parsed.decision === "DENY") {
+      els.evalBadge.className = "tab-count err";
+      els.evalBadge.textContent = "DENY";
+    } else {
+      els.evalBadge.className = "tab-count";
+      els.evalBadge.textContent = "—";
+    }
+    return parsed;
+  }
+
+  function renderEval(res) {
+    lastFormatted = null;
+    lastRawOutput = res.text;
+    els.btnApplyFmt.style.display = "none";
+    els.prettyAstWrap.style.display = "none";
+    els.rawExplainWrap.style.display = "inline-flex";
+    els.scenarioBar.classList.add("visible");
+
+    if (!res.ok) {
+      updateEvalBadge(res);
+      setStatus("err", "Eval error");
+      els.outputBody.innerHTML =
+        `<div class="findings-list">` +
+          `<div class="finding-card error">` +
+            `<span class="sev-pill error">error</span>` +
+            `<div><pre class="out-code err-text">${escapeHtml(res.text)}</pre></div>` +
+          `</div>` +
+        `</div>`;
+      return;
+    }
+
+    const parsed = updateEvalBadge(res);
+    const isAllow = parsed.decision === "ALLOW";
+    setStatus(isAllow ? "ok" : "err", parsed.decision || "Evaluated");
+
+    if (els.rawExplain.checked) {
+      els.outputBody.innerHTML = `<pre class="out-code">${escapeHtml(res.text)}</pre>`;
+      return;
+    }
+
+    const decCls = isAllow ? "allow" : "deny";
+    const decIcon = isAllow ? "&#10003;" : "&#10005;";
+
+    const detHtml = parsed.determining.length > 0
+      ? parsed.determining.map((d) => {
+          const text = d.id !== null ? `policy#${d.index} · @id="${d.id}"` : d.raw;
+          return `<span class="det-pill ${decCls}">${escapeHtml(text)}</span>`;
+        }).join("")
+      : `<span class="det-pill none">none (default deny)</span>`;
+
+    let satCount = 0;
+    let naCount = 0;
+    let errTraceCount = 0;
+    for (const t of parsed.traces) {
+      if (t.outcome === "SATISFIED") satCount++;
+      else if (t.outcome === "ERROR") errTraceCount++;
+      else naCount++;
+    }
+
+    const parts = [];
+
+    parts.push(
+      `<div class="eval-hero ${decCls}">` +
+        `<div class="eval-hero-left">` +
+          `<div class="decision-stamp ${decCls}"><span>${decIcon}</span><span>${escapeHtml(parsed.decision || "UNKNOWN")}</span></div>` +
+          `<div class="det-block">` +
+            `<div class="det-label">Determining Policies</div>` +
+            `<div class="det-pills">${detHtml}</div>` +
+          `</div>` +
+        `</div>` +
+        `<div class="eval-stats">` +
+          `<span class="stat-chip"><strong>${satCount}</strong> satisfied</span>` +
+          `<span class="stat-chip"><strong>${naCount}</strong> not applicable</span>` +
+          `<span class="stat-chip${errTraceCount > 0 ? " has-err" : ""}"><strong>${errTraceCount}</strong> error${errTraceCount === 1 ? "" : "s"}</span>` +
+        `</div>` +
+      `</div>`
+    );
+
+    for (const adv of parsed.advice) {
+      parts.push(
+        `<div class="advice-card">` +
+          `<span class="advice-badge">@advice</span>` +
+          `<div>` +
+            `<div class="advice-src">${escapeHtml(adv.source)}</div>` +
+            `<div>${escapeHtml(adv.message)}</div>` +
+          `</div>` +
+        `</div>`
+      );
+    }
+
+    if (parsed.errors.length > 0) {
+      const errCards = parsed.errors.map((err) =>
+        `<div class="finding-card warning">` +
+          `<span class="sev-pill warning">${escapeHtml(err.kind)}</span>` +
+          `<div>${escapeHtml(err.message)}</div>` +
+        `</div>`
+      ).join("");
+      parts.push(`<div class="findings-list" style="margin-bottom:0;">${errCards}</div>`);
+    }
+
+    let traceContent = "";
+    if (parsed.noPolicies || parsed.traces.length === 0) {
+      traceContent = `<div style="padding:12px 14px;color:var(--text-dim);font-family:var(--mono);font-size:12px;">(no policies evaluated)</div>`;
+    } else {
+      const rows = parsed.traces.map((t) => {
+        const rowCls = [
+          t.outcome === "SATISFIED" ? "row-satisfied" : t.outcome === "ERROR" ? "row-error" : "row-na",
+          `effect-${t.effect}`,
+          t.determining ? "row-determining" : ""
+        ].filter(Boolean).join(" ");
+
+        let outcomePillCls = "na";
+        if (t.outcome === "SATISFIED") {
+          outcomePillCls = t.effect === "forbid" ? "satisfied-forbid" : "satisfied";
+        } else if (t.outcome === "ERROR") {
+          outcomePillCls = "error";
+        }
+
+        const idDisplay = t.id !== null
+          ? `<span class="mono">${escapeHtml(t.id)}</span>`
+          : `<span class="mono" style="color:var(--text-dim);">(anonymous)</span>`;
+
+        const detTag = t.determining ? `<span class="det-tag">determining</span>` : "";
+
+        let detailHtml = "";
+        if (t.outcome === "SATISFIED") {
+          const msg = t.determining
+            ? (t.effect === "forbid" ? "forbid matched — overrides permits" : "permit matched — grants access")
+            : (t.effect === "permit" ? "permit matched (overridden by forbid)" : "matched");
+          detailHtml = `<span class="trace-detail">${escapeHtml(msg)}</span>`;
+        } else if (t.outcome === "ERROR") {
+          detailHtml = `<span class="trace-detail err">${escapeHtml(t.detail || "evaluation error")}</span>`;
+        } else {
+          detailHtml = `<span class="trace-detail">${escapeHtml(t.detail || "not applicable")}</span>`;
+        }
+
+        return (
+          `<tr class="${rowCls}">` +
+            `<td class="mono" style="color:var(--text-dim);">#${t.index}</td>` +
+            `<td>${idDisplay}${detTag}</td>` +
+            `<td><span class="effect-pill ${t.effect}">${escapeHtml(t.effect)}</span></td>` +
+            `<td><span class="outcome-pill ${outcomePillCls}">[${escapeHtml(t.outcome)}]</span></td>` +
+            `<td>${detailHtml}</td>` +
+          `</tr>`
+        );
+      }).join("");
+
+      traceContent =
+        `<table class="trace-table">` +
+          `<thead><tr>` +
+            `<th style="width:46px;">#</th>` +
+            `<th>Policy</th>` +
+            `<th style="width:80px;">Effect</th>` +
+            `<th style="width:146px;">Outcome</th>` +
+            `<th>Details</th>` +
+          `</tr></thead>` +
+          `<tbody>${rows}</tbody>` +
+        `</table>`;
+    }
+
+    parts.push(
+      `<div class="trace-wrap">` +
+        `<div class="trace-header">` +
+          `<span>Policy Evaluation Trace</span>` +
+          `<span class="mono">${parsed.traces.length} polic${parsed.traces.length === 1 ? "y" : "ies"}</span>` +
+        `</div>` +
+        traceContent +
+      `</div>`
+    );
+
+    els.outputBody.innerHTML = `<div class="eval-stack">${parts.join("")}</div>`;
+  }
+
   function renderCheck(res) {
     lastFormatted = null;
     lastRawOutput = res.text;
     els.btnApplyFmt.style.display = "none";
     els.prettyAstWrap.style.display = "none";
+    els.rawExplainWrap.style.display = "none";
+    els.scenarioBar.classList.remove("visible");
 
     const lines = res.text.trimEnd().split("\n").filter((l) => l.length > 0);
     const findingRe = /^(error|warning)\[([^\]]+)\] at (\d+:\d+) \(policy #(\d+)\): (.*)$/;
@@ -1175,7 +2545,6 @@ unless { !false };`,
       } else if (line.startsWith("failed:")) {
         cards.push(`<div class="finding-card summary-err">${escapeHtml(line)}</div>`);
       } else {
-        // Parse error (policy or schema)
         errCount++;
         cards.push(
           `<div class="finding-card error">` +
@@ -1206,6 +2575,8 @@ unless { !false };`,
   function renderFmt(res) {
     lastRawOutput = res.text;
     els.prettyAstWrap.style.display = "none";
+    els.rawExplainWrap.style.display = "none";
+    els.scenarioBar.classList.remove("visible");
     els.btnApplyFmt.style.display = "inline-flex";
 
     if (res.ok) {
@@ -1224,6 +2595,8 @@ unless { !false };`,
   function renderAst(res) {
     lastFormatted = null;
     els.btnApplyFmt.style.display = "none";
+    els.rawExplainWrap.style.display = "none";
+    els.scenarioBar.classList.remove("visible");
     els.prettyAstWrap.style.display = "inline-flex";
 
     if (res.ok) {
@@ -1241,11 +2614,16 @@ unless { !false };`,
   function runActiveTab() {
     if (!wasmExports) return;
     const pol = els.polEditor.value;
+    const ent = els.entEditor.value;
+    const req = els.reqEditor.value;
     const schema = els.useSchema.checked ? els.schemaEditor.value : "";
 
     try {
       let res;
-      if (activeTab === "check") {
+      if (activeTab === "eval") {
+        res = callWasm("cedar_eval", [pol, ent, req]);
+        renderEval(res);
+      } else if (activeTab === "check") {
         res = callWasm("cedar_check", [pol, schema]);
         renderCheck(res);
       } else if (activeTab === "fmt") {
@@ -1263,6 +2641,22 @@ unless { !false };`,
     }
   }
 
+  function refreshCompanionBadges() {
+    if (!wasmExports) return;
+    try {
+      const pol = els.polEditor.value;
+      if (activeTab !== "check") {
+        const schema = els.useSchema.checked ? els.schemaEditor.value : "";
+        const checkRes = callWasm("cedar_check", [pol, schema]);
+        updateCheckBadge(checkRes);
+      }
+      if (activeTab !== "eval") {
+        const evalRes = callWasm("cedar_eval", [pol, els.entEditor.value, els.reqEditor.value]);
+        updateEvalBadge(evalRes);
+      }
+    } catch (_) {}
+  }
+
   function switchTab(tab) {
     activeTab = tab;
     for (const btn of els.tabBtns) {
@@ -1271,14 +2665,102 @@ unless { !false };`,
     runActiveTab();
   }
 
+  function updateContextPaneUI() {
+    const isSchema = activeCtx === "schema";
+    els.contextBody.classList.toggle("split-mode", splitJson && !isSchema);
+
+    els.reqSubPane.classList.toggle("active", activeCtx === "request");
+    els.entSubPane.classList.toggle("active", activeCtx === "entities");
+    els.schemaSubPane.classList.toggle("active", activeCtx === "schema");
+
+    for (const btn of els.ctxTabBtns) {
+      const isActive = (splitJson && !isSchema)
+        ? (btn.dataset.ctx === "request" || btn.dataset.ctx === "entities")
+        : (btn.dataset.ctx === activeCtx);
+      btn.classList.toggle("active", isActive);
+    }
+
+    els.btnSplitJson.classList.toggle("active-toggle", splitJson && !isSchema);
+    els.btnPrettyJson.style.display = isSchema ? "none" : "inline-flex";
+    els.useSchemaWrap.style.display = isSchema ? "inline-flex" : "none";
+    els.btnClearSchema.style.display = isSchema ? "inline-flex" : "none";
+
+    updateGutter(els.reqEditor, els.reqGutter);
+    updateGutter(els.entEditor, els.entGutter);
+    updateGutter(els.schemaEditor, els.schemaGutter);
+  }
+
+  function switchContextTab(ctx) {
+    activeCtx = ctx;
+    if (ctx === "schema") {
+      splitJson = false;
+    }
+    updateContextPaneUI();
+  }
+
+  function renderScenarioBar(presetKey) {
+    const p = PRESETS[presetKey] || PRESETS.photoflash;
+    const scenarios = p.scenarios || [];
+    if (scenarios.length === 0) {
+      els.scenarioBar.innerHTML = "";
+      return;
+    }
+    const btns = scenarios.map((sc, idx) => {
+      const cls = idx === activeScenarioIdx ? "scenario-btn active" : "scenario-btn";
+      const dotCls = sc.expected === "allow" ? "allow" : "deny";
+      return (
+        `<button class="${cls}" data-scenario="${idx}" type="button">` +
+          `<span class="scenario-dot ${dotCls}"></span>${escapeHtml(sc.label)}` +
+        `</button>`
+      );
+    }).join("");
+    els.scenarioBar.innerHTML = `<span class="scenario-label">Scenarios</span>${btns}`;
+  }
+
+  function applyScenario(idx, shouldFlash = true) {
+    const p = PRESETS[activePresetKey] || PRESETS.photoflash;
+    const sc = (p.scenarios || [])[idx];
+    if (!sc) return;
+    activeScenarioIdx = idx;
+    els.reqEditor.value = sc.request;
+    updateGutter(els.reqEditor, els.reqGutter);
+    validateJsonEditor("request");
+    renderScenarioBar(activePresetKey);
+
+    if (shouldFlash) {
+      els.reqEditorWrap.classList.remove("flash");
+      void els.reqEditorWrap.offsetWidth;
+      els.reqEditorWrap.classList.add("flash");
+    }
+
+    if (activeTab !== "eval") {
+      switchTab("eval");
+    } else {
+      runActiveTab();
+    }
+  }
+
   function loadPreset(key) {
     const p = PRESETS[key] || PRESETS.photoflash;
+    activePresetKey = key in PRESETS ? key : "photoflash";
+    activeScenarioIdx = 0;
+
     els.polEditor.value = p.policies;
     els.schemaEditor.value = p.schema;
+    els.entEditor.value = p.entities;
+    els.reqEditor.value = (p.scenarios && p.scenarios[0]) ? p.scenarios[0].request : "{}";
     els.useSchema.checked = true;
+
     updateGutter(els.polEditor, els.polGutter);
     updateGutter(els.schemaEditor, els.schemaGutter);
+    updateGutter(els.entEditor, els.entGutter);
+    updateGutter(els.reqEditor, els.reqGutter);
+    validateJsonEditor("request");
+    validateJsonEditor("entities");
+    renderScenarioBar(activePresetKey);
+
     runActiveTab();
+    refreshCompanionBadges();
   }
 
   function scheduleLiveRun() {
@@ -1289,11 +2771,60 @@ unless { !false };`,
 
   // Event wiring
   els.preset.addEventListener("change", () => loadPreset(els.preset.value));
+  els.btnEval.addEventListener("click", () => switchTab("eval"));
   els.btnCheck.addEventListener("click", () => switchTab("check"));
   els.btnFmt.addEventListener("click", () => switchTab("fmt"));
   els.btnAst.addEventListener("click", () => switchTab("ast"));
+
+  for (const btn of els.tabBtns) {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  }
+
+  for (const btn of els.ctxTabBtns) {
+    btn.addEventListener("click", () => switchContextTab(btn.dataset.ctx));
+  }
+
+  els.btnSplitJson.addEventListener("click", () => {
+    if (activeCtx === "schema") {
+      activeCtx = "request";
+      splitJson = true;
+    } else {
+      splitJson = !splitJson;
+    }
+    updateContextPaneUI();
+  });
+
+  els.btnPrettyJson.addEventListener("click", () => {
+    const targets = splitJson ? ["request", "entities"] : [activeCtx];
+    for (const target of targets) {
+      if (target === "request") {
+        try {
+          els.reqEditor.value = JSON.stringify(JSON.parse(els.reqEditor.value), null, 2);
+          updateGutter(els.reqEditor, els.reqGutter);
+          validateJsonEditor("request");
+        } catch (_) {}
+      } else if (target === "entities") {
+        try {
+          els.entEditor.value = JSON.stringify(JSON.parse(els.entEditor.value), null, 2);
+          updateGutter(els.entEditor, els.entGutter);
+          validateJsonEditor("entities");
+        } catch (_) {}
+      }
+    }
+  });
+
+  els.scenarioBar.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-scenario]");
+    if (!btn) return;
+    applyScenario(Number(btn.dataset.scenario), true);
+  });
+
   els.useSchema.addEventListener("change", () => {
     if (activeTab === "check") runActiveTab();
+    else refreshCompanionBadges();
+  });
+  els.rawExplain.addEventListener("change", () => {
+    if (activeTab === "eval") runActiveTab();
   });
   els.prettyAst.addEventListener("change", () => {
     if (activeTab === "ast") runActiveTab();
@@ -1302,6 +2833,7 @@ unless { !false };`,
     els.schemaEditor.value = "";
     updateGutter(els.schemaEditor, els.schemaGutter);
     if (activeTab === "check") runActiveTab();
+    else refreshCompanionBadges();
   });
   els.btnApplyFmt.addEventListener("click", () => {
     if (lastFormatted === null) return;
@@ -1318,19 +2850,33 @@ unless { !false };`,
     } catch (_) {}
   });
 
-  for (const btn of els.tabBtns) {
-    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
-  }
-
   els.polEditor.addEventListener("input", () => {
     updateGutter(els.polEditor, els.polGutter);
     scheduleLiveRun();
   });
   els.polEditor.addEventListener("scroll", () => syncScroll(els.polEditor, els.polGutter));
 
+  els.reqEditor.addEventListener("input", () => {
+    if (activeScenarioIdx !== -1) {
+      activeScenarioIdx = -1;
+      renderScenarioBar(activePresetKey);
+    }
+    updateGutter(els.reqEditor, els.reqGutter);
+    validateJsonEditor("request");
+    if (activeTab === "eval") scheduleLiveRun();
+  });
+  els.reqEditor.addEventListener("scroll", () => syncScroll(els.reqEditor, els.reqGutter));
+
+  els.entEditor.addEventListener("input", () => {
+    updateGutter(els.entEditor, els.entGutter);
+    validateJsonEditor("entities");
+    if (activeTab === "eval") scheduleLiveRun();
+  });
+  els.entEditor.addEventListener("scroll", () => syncScroll(els.entEditor, els.entGutter));
+
   els.schemaEditor.addEventListener("input", () => {
     updateGutter(els.schemaEditor, els.schemaGutter);
-    scheduleLiveRun();
+    if (activeTab === "check") scheduleLiveRun();
   });
   els.schemaEditor.addEventListener("scroll", () => syncScroll(els.schemaEditor, els.schemaGutter));
 
@@ -1341,11 +2887,19 @@ unless { !false };`,
     }
   });
 
-  // Load initial preset text immediately so editors aren't blank while WASM fetches
+  // Load initial preset immediately so editors aren't blank while WASM fetches
   els.polEditor.value = PRESETS.photoflash.policies;
   els.schemaEditor.value = PRESETS.photoflash.schema;
+  els.entEditor.value = PRESETS.photoflash.entities;
+  els.reqEditor.value = PRESETS.photoflash.scenarios[0].request;
   updateGutter(els.polEditor, els.polGutter);
   updateGutter(els.schemaEditor, els.schemaGutter);
+  updateGutter(els.entEditor, els.entGutter);
+  updateGutter(els.reqEditor, els.reqGutter);
+  validateJsonEditor("request");
+  validateJsonEditor("entities");
+  renderScenarioBar("photoflash");
+  updateContextPaneUI();
 
   async function initWasm() {
     if (location.protocol === "file:") {
@@ -1379,11 +2933,13 @@ unless { !false };`,
         wasmExports.__wasm_call_ctors();
       }
 
+      els.btnEval.disabled = false;
       els.btnCheck.disabled = false;
       els.btnFmt.disabled = false;
       els.btnAst.disabled = false;
       setStatus("ok", "WASM Ready");
       runActiveTab();
+      refreshCompanionBadges();
     } catch (err) {
       setStatus("err", "Load failed");
       showBanner(

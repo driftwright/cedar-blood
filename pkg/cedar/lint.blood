@@ -35,19 +35,28 @@ pub struct LintFinding {
 // Private formatting and AST inspection helpers (`lnt_*`)
 // ============================================================================
 
-priv fn lnt_format_path(p: Path) -> str {
-    let out = std.bytes.Bytes.new()
+priv fn lnt_push_path(mut out: std.bytes.Bytes, p: Path) {
     for i in 0..p.namespaces.len() {
         out.push_str(p.namespaces[i])
         out.push_str("::")
     }
     out.push_str(p.basename)
+}
+
+priv fn lnt_format_path(p: Path) -> str {
+    if p.namespaces.is_empty() {
+        return p.basename.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(p.basename.len() + p.namespaces.len() * 12)
+    lnt_push_path(mut out, p)
     out.to_str() ?? p.basename.clone()
 }
 
 priv fn lnt_format_uid(u: EntityUid) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str(lnt_format_path(u.entity_type))
+    let out = std.bytes.Bytes.with_capacity(
+        u.entity_type.basename.len() + u.id.len() + 4 + u.entity_type.namespaces.len() * 12,
+    )
+    lnt_push_path(mut out, u.entity_type)
     out.push_str("::\"")
     out.push_str(u.id)
     out.push_byte('"')
@@ -68,6 +77,22 @@ priv fn lnt_const_bool(e: Expr) -> Option<bool> {
     }
 }
 
+priv fn lnt_push_slot_warning(
+    slot: SlotId,
+    policy_index: u64,
+    span: Span,
+    mut findings: Vec<LintFinding>,
+) {
+    let name = if slot is .Principal { "?principal" } else { "?resource" }
+    findings.push(LintFinding {
+        severity: .Warning,
+        code: .UnboundTemplateSlot,
+        policy_index,
+        span,
+        message: "policy contains unbound template slot `$name`",
+    })
+}
+
 priv fn lnt_check_expr_slots(
     e: Expr,
     policy_index: u64,
@@ -75,16 +100,7 @@ priv fn lnt_check_expr_slots(
     mut findings: Vec<LintFinding>,
 ) {
     match e {
-        .Slot(slot) => {
-            let name = if slot is .Principal { "?principal" } else { "?resource" }
-            findings.push(LintFinding {
-                severity: .Warning,
-                code: .UnboundTemplateSlot,
-                policy_index,
-                span,
-                message: "policy contains unbound template slot `$name`",
-            })
-        }
+        .Slot(slot) => lnt_push_slot_warning(slot, policy_index, span, mut findings)
         .If { cond, then_expr, else_expr } => {
             lnt_check_expr_slots(cond.view(), policy_index, span, mut findings)
             lnt_check_expr_slots(then_expr.view(), policy_index, span, mut findings)
@@ -97,10 +113,7 @@ priv fn lnt_check_expr_slots(
         .Unary { expr, .. } => {
             lnt_check_expr_slots(expr.view(), policy_index, span, mut findings)
         }
-        .Has { target, .. } => {
-            lnt_check_expr_slots(target.view(), policy_index, span, mut findings)
-        }
-        .Like { target, .. } => {
+        .Has { target, .. } | .Like { target, .. } | .GetAttr { target, .. } => {
             lnt_check_expr_slots(target.view(), policy_index, span, mut findings)
         }
         .Is { target, in_entity, .. } => {
@@ -108,9 +121,6 @@ priv fn lnt_check_expr_slots(
             if in_entity is .Some(ent) {
                 lnt_check_expr_slots(ent.view(), policy_index, span, mut findings)
             }
-        }
-        .GetAttr { target, .. } => {
-            lnt_check_expr_slots(target.view(), policy_index, span, mut findings)
         }
         .Call { args, .. } => {
             for i in 0..args.len() {
@@ -144,31 +154,60 @@ priv fn lnt_check_scope_slot(
     mut findings: Vec<LintFinding>,
 ) {
     if target is .Slot(slot) {
-        let name = if slot is .Principal { "?principal" } else { "?resource" }
-        findings.push(LintFinding {
-            severity: .Warning,
-            code: .UnboundTemplateSlot,
-            policy_index,
-            span,
-            message: "policy contains unbound template slot `$name`",
-        })
+        lnt_push_slot_warning(slot, policy_index, span, mut findings)
     }
+}
+
+priv fn lnt_find_prior_id(set: PolicySet, cur_idx: u64, cur_ann_idx: u64, id_val: str) -> Option<u64> {
+    for prev_idx in 0..cur_idx {
+        let prev = set.policies[prev_idx]
+        for a in 0..prev.annotations.len() {
+            let ann = prev.annotations[a]
+            if ann.key == "id" {
+                if ann.value is .Some(v) && v == id_val {
+                    return .Some(prev_idx)
+                }
+            }
+        }
+    }
+    let cur = set.policies[cur_idx]
+    for a in 0..cur_ann_idx {
+        let ann = cur.annotations[a]
+        if ann.key == "id" {
+            if ann.value is .Some(v) && v == id_val {
+                return .Some(cur_idx)
+            }
+        }
+    }
+    .None
 }
 
 /// Run schema-free static lints across a `PolicySet`.
 pub fn lint_policies(set: PolicySet) -> Vec<LintFinding> {
     let findings: Vec<LintFinding> = []
+    let n = set.policies.len()
+    let use_map = n > 16
     let seen_ids: Map<str, u64> = Map.new()
 
-    for idx in 0..set.policies.len() {
+    for idx in 0..n {
         let pol = set.policies[idx]
 
-        // Duplicate `@id("...")` detection across the policy set
+        // Duplicate `@id("...")` detection across the policy set (zero-alloc scan for small sets, O(N) Map for large sets)
         for a in 0..pol.annotations.len() {
             let ann = pol.annotations[a]
             if ann.key == "id" {
                 if ann.value is .Some(id_val) {
-                    if seen_ids.lookup(id_val) is .Some(first_idx) {
+                    let dup_first: Option<u64> = if use_map {
+                        if seen_ids.lookup(id_val) is .Some(first_idx) {
+                            .Some(first_idx)
+                        } else {
+                            seen_ids.insert(id_val.clone(), idx)
+                            .None
+                        }
+                    } else {
+                        lnt_find_prior_id(set, idx, a, id_val)
+                    }
+                    if dup_first is .Some(first_idx) {
                         findings.push(LintFinding {
                             severity: .Error,
                             code: .DuplicatePolicyId,
@@ -176,8 +215,6 @@ pub fn lint_policies(set: PolicySet) -> Vec<LintFinding> {
                             span: ann.span,
                             message: "duplicate policy `@id(\"$id_val\")` (first defined on policy $first_idx)",
                         })
-                    } else {
-                        seen_ids.insert(id_val.clone(), idx)
                     }
                 }
             }
@@ -243,46 +280,17 @@ pub fn lint_policies(set: PolicySet) -> Vec<LintFinding> {
 }
 
 // ============================================================================
-// Private schema resolution & validation helpers (`lnt_*`)
+// Private zero-clone schema index & validation helpers (`lnt_*`)
 // ============================================================================
 
-/// Resolve a `Path` written inside `current_ns` against `schema`.
-priv fn lnt_resolve_entity_path(schema: Schema, current_ns: Vec<str>, p: Path) -> Path {
-    if p.namespaces.is_empty() && !current_ns.is_empty() {
-        let qualified = Path { namespaces: current_ns.clone(), basename: p.basename.clone() }
-        if Schema.has_entity_type(schema, qualified) {
-            return qualified
-        }
-        if Schema.has_entity_type(schema, p) {
-            return p.clone()
-        }
-        return qualified
-    }
-    p.clone()
+/// Lightweight `Copy` handle into `schema.namespaces[ns_idx].{entity_types,actions}[idx]`.
+@derive(Copy, Eq)
+priv struct LntIdx {
+    ns_idx: u64
+    idx: u64
 }
 
-/// Resolve an action `EntityUid` written inside `current_ns` against `schema`.
-priv fn lnt_resolve_action_uid(schema: Schema, current_ns: Vec<str>, uid: EntityUid) -> EntityUid {
-    if uid.entity_type.namespaces.is_empty() && !current_ns.is_empty() {
-        let qualified = EntityUid {
-            entity_type: Path {
-                namespaces: current_ns.clone(),
-                basename: uid.entity_type.basename.clone(),
-            },
-            id: uid.id.clone(),
-        }
-        if Schema.has_action(schema, qualified) {
-            return qualified
-        }
-        if Schema.has_action(schema, uid) {
-            return uid.clone()
-        }
-        return qualified
-    }
-    uid.clone()
-}
-
-priv fn lnt_path_in_list(list: Vec<Path>, target: Path) -> bool {
+priv fn lnt_idx_in_list(list: Vec<LntIdx>, target: LntIdx) -> bool {
     for i in 0..list.len() {
         if list[i] == target {
             return true
@@ -291,131 +299,131 @@ priv fn lnt_path_in_list(list: Vec<Path>, target: Path) -> bool {
     false
 }
 
-priv fn lnt_uid_in_list(list: Vec<EntityUid>, target: EntityUid) -> bool {
-    for i in 0..list.len() {
-        if list[i] == target {
-            return true
-        }
-    }
-    false
-}
-
-/// Find the declared `member_of` parent entity types (resolved) for `entity_path`.
-priv fn lnt_entity_parents(schema: Schema, entity_path: Path) -> Vec<Path> {
-    let parents: Vec<Path> = []
+priv fn lnt_find_entity(schema: Schema, path: Path) -> Option<LntIdx> {
     for i in 0..schema.namespaces.len() {
         let ns = schema.namespaces[i]
-        if ns.name == entity_path.namespaces {
+        if ns.name == path.namespaces {
             for j in 0..ns.entity_types.len() {
-                let ent = ns.entity_types[j]
-                if ent.name == entity_path.basename {
-                    for k in 0..ent.member_of.len() {
-                        parents.push(lnt_resolve_entity_path(schema, ns.name, ent.member_of[k]))
-                    }
-                }
-            }
-        }
-    }
-    parents
-}
-
-/// Return `true` if `child_type` equals `parent_type` or can transitively be a `member_of` `parent_type`.
-priv fn lnt_can_be_member_of(schema: Schema, child_type: Path, parent_type: Path) -> bool {
-    if child_type == parent_type {
-        return true
-    }
-    let queue: Vec<Path> = [child_type.clone()]
-    let visited: Vec<Path> = [child_type.clone()]
-    let head: u64 = 0
-    while head < queue.len() {
-        let cur = queue[head].clone()
-        head += 1
-        let parents = lnt_entity_parents(schema, cur)
-        for i in 0..parents.len() {
-            let par = parents[i]
-            if par == parent_type {
-                return true
-            }
-            if !lnt_path_in_list(visited, par) {
-                visited.push(par.clone())
-                queue.push(par.clone())
-            }
-        }
-    }
-    false
-}
-
-priv struct LntActionEntry {
-    ns_name: Vec<str>
-    uid: EntityUid
-    applies_to: Option<AppliesTo>
-}
-
-/// Collect `root_uid` and all descendant actions in `schema` that transitively belong to `root_uid`.
-priv fn lnt_expand_action_descendants(schema: Schema, root_uid: EntityUid) -> Vec<LntActionEntry> {
-    let result: Vec<LntActionEntry> = []
-    if !Schema.has_action(schema, root_uid) {
-        return result
-    }
-
-    let queue: Vec<EntityUid> = [root_uid.clone()]
-    let visited: Vec<EntityUid> = [root_uid.clone()]
-    let head: u64 = 0
-
-    while head < queue.len() {
-        let cur = queue[head].clone()
-        head += 1
-
-        for i in 0..schema.namespaces.len() {
-            let ns = schema.namespaces[i]
-            for j in 0..ns.actions.len() {
-                let act = ns.actions[j]
-                let act_uid = EntityUid {
-                    entity_type: Path { namespaces: ns.name.clone(), basename: "Action" },
-                    id: act.name.clone(),
-                }
-                if act_uid == cur {
-                    result.push(LntActionEntry {
-                        ns_name: ns.name.clone(),
-                        uid: act_uid.clone(),
-                        applies_to: act.applies_to.clone(),
-                    })
-                }
-                // Check if `act` has `cur` as a parent in `member_of`
-                for k in 0..act.member_of.len() {
-                    let parent_uid = lnt_resolve_action_uid(schema, ns.name, act.member_of[k])
-                    if parent_uid == cur && !lnt_uid_in_list(visited, act_uid) {
-                        visited.push(act_uid.clone())
-                        queue.push(act_uid.clone())
-                    }
-                }
-            }
-        }
-    }
-
-    result
-}
-
-priv fn lnt_find_single_action(schema: Schema, target_uid: EntityUid) -> Option<LntActionEntry> {
-    if target_uid.entity_type.basename != "Action" {
-        return .None
-    }
-    for i in 0..schema.namespaces.len() {
-        let ns = schema.namespaces[i]
-        if ns.name == target_uid.entity_type.namespaces {
-            for j in 0..ns.actions.len() {
-                let act = ns.actions[j]
-                if act.name == target_uid.id {
-                    return .Some(LntActionEntry {
-                        ns_name: ns.name.clone(),
-                        uid: target_uid.clone(),
-                        applies_to: act.applies_to.clone(),
-                    })
+                if ns.entity_types[j].name == path.basename {
+                    return .Some(LntIdx { ns_idx: i, idx: j })
                 }
             }
         }
     }
     .None
+}
+
+/// Resolve an entity `Path` written inside `cur_ns_idx` directly to a `Copy` `LntIdx` without cloning.
+priv fn lnt_resolve_entity(schema: Schema, cur_ns_idx: u64, p: Path) -> Option<LntIdx> {
+    if p.namespaces.is_empty() {
+        let cur_ns = schema.namespaces[cur_ns_idx]
+        if !cur_ns.name.is_empty() {
+            for j in 0..cur_ns.entity_types.len() {
+                if cur_ns.entity_types[j].name == p.basename {
+                    return .Some(LntIdx { ns_idx: cur_ns_idx, idx: j })
+                }
+            }
+        }
+    }
+    lnt_find_entity(schema, p)
+}
+
+priv fn lnt_find_action(schema: Schema, uid: EntityUid) -> Option<LntIdx> {
+    if uid.entity_type.basename != "Action" {
+        return .None
+    }
+    for i in 0..schema.namespaces.len() {
+        let ns = schema.namespaces[i]
+        if ns.name == uid.entity_type.namespaces {
+            for j in 0..ns.actions.len() {
+                if ns.actions[j].name == uid.id {
+                    return .Some(LntIdx { ns_idx: i, idx: j })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Resolve an action `EntityUid` written inside `cur_ns_idx` directly to a `Copy` `LntIdx` without cloning.
+priv fn lnt_resolve_action(schema: Schema, cur_ns_idx: u64, uid: EntityUid) -> Option<LntIdx> {
+    if uid.entity_type.basename != "Action" {
+        return .None
+    }
+    if uid.entity_type.namespaces.is_empty() {
+        let cur_ns = schema.namespaces[cur_ns_idx]
+        if !cur_ns.name.is_empty() {
+            for j in 0..cur_ns.actions.len() {
+                if cur_ns.actions[j].name == uid.id {
+                    return .Some(LntIdx { ns_idx: cur_ns_idx, idx: j })
+                }
+            }
+        }
+    }
+    lnt_find_action(schema, uid)
+}
+
+/// Return `true` if `child` equals `parent` or can transitively be a `member_of` `parent`.
+/// Uses `queue` as a single reusable BFS + visited buffer (zero clones, zero per-call allocs).
+priv fn lnt_can_be_member_of(
+    schema: Schema,
+    child: LntIdx,
+    parent: LntIdx,
+    mut queue: Vec<LntIdx>,
+) -> bool {
+    if child == parent {
+        return true
+    }
+    queue.clear()
+    queue.push(child)
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        let member_of = schema.namespaces[cur.ns_idx].entity_types[cur.idx].member_of
+        for k in 0..member_of.len() {
+            if lnt_resolve_entity(schema, cur.ns_idx, member_of[k]) is .Some(par) {
+                if par == parent {
+                    return true
+                }
+                if !lnt_idx_in_list(queue, par) {
+                    queue.push(par)
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Append `root` and all transitive descendant action indices into `out` (zero clones).
+priv fn lnt_expand_action_descendants(
+    schema: Schema,
+    root: LntIdx,
+    mut out: Vec<LntIdx>,
+) {
+    let head = out.len()
+    if !lnt_idx_in_list(out, root) {
+        out.push(root)
+    }
+    while head < out.len() {
+        let cur = out[head]
+        head += 1
+        for i in 0..schema.namespaces.len() {
+            let ns = schema.namespaces[i]
+            for j in 0..ns.actions.len() {
+                let member_of = ns.actions[j].member_of
+                for k in 0..member_of.len() {
+                    if lnt_resolve_action(schema, i, member_of[k]) == .Some(cur) {
+                        let cand = LntIdx { ns_idx: i, idx: j }
+                        if !lnt_idx_in_list(out, cand) {
+                            out.push(cand)
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
 }
 
 priv fn lnt_check_entity_type(
@@ -424,9 +432,9 @@ priv fn lnt_check_entity_type(
     policy_index: u64,
     span: Span,
     mut findings: Vec<LintFinding>,
-) -> bool {
-    if Schema.has_entity_type(schema, path) {
-        return true
+) -> Option<LntIdx> {
+    if lnt_find_entity(schema, path) is .Some(ent_idx) {
+        return .Some(ent_idx)
     }
     findings.push(LintFinding {
         severity: .Error,
@@ -435,7 +443,7 @@ priv fn lnt_check_entity_type(
         span,
         message: "unknown entity type `${lnt_format_path(path)}` not declared in schema",
     })
-    false
+    .None
 }
 
 priv fn lnt_check_action_uid(
@@ -444,9 +452,9 @@ priv fn lnt_check_action_uid(
     policy_index: u64,
     span: Span,
     mut findings: Vec<LintFinding>,
-) -> bool {
-    if Schema.has_action(schema, uid) {
-        return true
+) -> Option<LntIdx> {
+    if lnt_find_action(schema, uid) is .Some(act_idx) {
+        return .Some(act_idx)
     }
     findings.push(LintFinding {
         severity: .Error,
@@ -455,7 +463,7 @@ priv fn lnt_check_action_uid(
         span,
         message: "unknown action `${lnt_format_uid(uid)}` not declared in schema",
     })
-    false
+    .None
 }
 
 priv fn lnt_validate_expr(
@@ -468,7 +476,7 @@ priv fn lnt_validate_expr(
     match e {
         .EntityUid(uid) => {
             if uid.entity_type.basename == "Action" {
-                if !Schema.has_action(schema, uid) && !Schema.has_entity_type(schema, uid.entity_type) {
+                if lnt_find_action(schema, uid).is_none() && lnt_find_entity(schema, uid.entity_type).is_none() {
                     let _ = lnt_check_action_uid(schema, uid, policy_index, span, mut findings)
                 }
             } else {
@@ -494,13 +502,7 @@ priv fn lnt_validate_expr(
         .Unary { expr, .. } => {
             lnt_validate_expr(schema, expr.view(), policy_index, span, mut findings)
         }
-        .Has { target, .. } => {
-            lnt_validate_expr(schema, target.view(), policy_index, span, mut findings)
-        }
-        .Like { target, .. } => {
-            lnt_validate_expr(schema, target.view(), policy_index, span, mut findings)
-        }
-        .GetAttr { target, .. } => {
+        .Has { target, .. } | .Like { target, .. } | .GetAttr { target, .. } => {
             lnt_validate_expr(schema, target.view(), policy_index, span, mut findings)
         }
         .Call { args, .. } => {
@@ -528,29 +530,79 @@ priv fn lnt_validate_expr(
     }
 }
 
-priv fn lnt_type_compatible_in(schema: Schema, allowed: Vec<Path>, group_type: Path) -> bool {
+priv fn lnt_type_compatible_in(
+    schema: Schema,
+    allowed: Vec<LntIdx>,
+    group_type: LntIdx,
+    mut bfs_queue: Vec<LntIdx>,
+) -> bool {
     for i in 0..allowed.len() {
-        if lnt_can_be_member_of(schema, allowed[i], group_type) {
+        if lnt_can_be_member_of(schema, allowed[i], group_type, mut bfs_queue) {
             return true
         }
     }
     false
 }
 
+priv fn lnt_check_compat(
+    schema: Schema,
+    is_principal: bool,
+    scope_idx: Option<LntIdx>,
+    scope_is_in: bool,
+    scope_path_opt: Option<view Path>,
+    scope_uid_opt: Option<view EntityUid>,
+    allowed: Vec<LntIdx>,
+    mut bfs_queue: Vec<LntIdx>,
+    policy_index: u64,
+    span: Span,
+    mut findings: Vec<LintFinding>,
+) {
+    let .Some(target_idx) = scope_idx else { return }
+    let code = if is_principal { LintCode.IncompatiblePrincipal } else { LintCode.IncompatibleResource }
+    let role = if is_principal { "principal" } else { "resource" }
+
+    if scope_is_in {
+        if !lnt_type_compatible_in(schema, allowed, target_idx, mut bfs_queue) {
+            let uid_str = if scope_uid_opt is .Some(u) { lnt_format_uid(u) } else { "" }
+            findings.push(LintFinding {
+                severity: .Error,
+                code,
+                policy_index,
+                span,
+                message: "$role scope `in $uid_str` cannot match any $role type allowed by the constrained action",
+            })
+        }
+    } else if !lnt_idx_in_list(allowed, target_idx) {
+        let path_str = if scope_path_opt is .Some(p) { lnt_format_path(p) } else { "" }
+        findings.push(LintFinding {
+            severity: .Error,
+            code,
+            policy_index,
+            span,
+            message: "$role type `$path_str` is not allowed by the constrained action's `appliesTo`",
+        })
+    }
+}
+
 /// Run static lints (`lint_policies`) plus Cedar schema validation against `schema`.
 pub fn validate_policies(set: PolicySet, schema: Schema) -> Vec<LintFinding> {
     let findings = lint_policies(set)
+
+    // Reusable `Copy` scratch buffers shared across all policies (zero per-policy allocs).
+    let matched_actions: Vec<LntIdx> = []
+    let allowed_principals: Vec<LntIdx> = []
+    let allowed_resources: Vec<LntIdx> = []
+    let bfs_queue: Vec<LntIdx> = []
 
     for idx in 0..set.policies.len() {
         let pol = set.policies[idx]
 
         // 1. Validate entity types referenced in principal scope
-        let principal_type_valid = match pol.principal {
-            .Any => true
+        let p_idx: Option<LntIdx> = match pol.principal {
+            .Any | .Eq(.Slot(_)) | .In(.Slot(_)) => .None
             .Eq(.Entity(uid)) | .In(.Entity(uid)) => {
                 lnt_check_entity_type(schema, uid.entity_type, idx, pol.span, mut findings)
             }
-            .Eq(.Slot(_)) | .In(.Slot(_)) => true
             .Is(path) => lnt_check_entity_type(schema, path, idx, pol.span, mut findings)
             .IsIn { entity_type, target } => {
                 let ok1 = lnt_check_entity_type(schema, entity_type, idx, pol.span, mut findings)
@@ -562,12 +614,11 @@ pub fn validate_policies(set: PolicySet, schema: Schema) -> Vec<LintFinding> {
         }
 
         // 2. Validate entity types referenced in resource scope
-        let resource_type_valid = match pol.resource {
-            .Any => true
+        let r_idx: Option<LntIdx> = match pol.resource {
+            .Any | .Eq(.Slot(_)) | .In(.Slot(_)) => .None
             .Eq(.Entity(uid)) | .In(.Entity(uid)) => {
                 lnt_check_entity_type(schema, uid.entity_type, idx, pol.span, mut findings)
             }
-            .Eq(.Slot(_)) | .In(.Slot(_)) => true
             .Is(path) => lnt_check_entity_type(schema, path, idx, pol.span, mut findings)
             .IsIn { entity_type, target } => {
                 let ok1 = lnt_check_entity_type(schema, entity_type, idx, pol.span, mut findings)
@@ -578,136 +629,70 @@ pub fn validate_policies(set: PolicySet, schema: Schema) -> Vec<LintFinding> {
             }
         }
 
-        // 3. Validate actions in action scope and collect constrained action entries
-        let matched_actions: Vec<LntActionEntry> = []
+        // 3. Validate actions in action scope and collect constrained action indices
+        matched_actions.clear()
         match pol.action {
             .Any => {}
             .Eq(uid) => {
-                if lnt_check_action_uid(schema, uid, idx, pol.span, mut findings) {
-                    if lnt_find_single_action(schema, uid) is .Some(entry) {
-                        matched_actions.push(move entry)
-                    }
+                if lnt_check_action_uid(schema, uid, idx, pol.span, mut findings) is .Some(act_idx) {
+                    matched_actions.push(act_idx)
                 }
             }
             .In(uid) => {
-                if lnt_check_action_uid(schema, uid, idx, pol.span, mut findings) {
-                    let expanded = lnt_expand_action_descendants(schema, uid)
-                    for k in 0..expanded.len() {
-                        matched_actions.push(expanded[k].clone())
-                    }
+                if lnt_check_action_uid(schema, uid, idx, pol.span, mut findings) is .Some(act_idx) {
+                    lnt_expand_action_descendants(schema, act_idx, mut matched_actions)
                 }
             }
             .InSet(uids) => {
                 for u in 0..uids.len() {
-                    if lnt_check_action_uid(schema, uids[u], idx, pol.span, mut findings) {
-                        let expanded = lnt_expand_action_descendants(schema, uids[u])
-                        for k in 0..expanded.len() {
-                            matched_actions.push(expanded[k].clone())
-                        }
+                    if lnt_check_action_uid(schema, uids[u], idx, pol.span, mut findings) is .Some(act_idx) {
+                        lnt_expand_action_descendants(schema, act_idx, mut matched_actions)
                     }
                 }
             }
         }
 
         // 4. Check principal/resource compatibility against `appliesTo` of constrained actions
-        let allowed_principals: Vec<Path> = []
-        let allowed_resources: Vec<Path> = []
-        let has_applies_to = false
+        if !matched_actions.is_empty() && (p_idx.is_some() || r_idx.is_some()) {
+            allowed_principals.clear()
+            allowed_resources.clear()
+            let has_applies_to = false
 
-        for m in 0..matched_actions.len() {
-            let entry = matched_actions[m]
-            if entry.applies_to is .Some(at) {
-                has_applies_to = true
-                for p_i in 0..at.principal_types.len() {
-                    let resolved = lnt_resolve_entity_path(schema, entry.ns_name, at.principal_types[p_i])
-                    if !lnt_path_in_list(allowed_principals, resolved) {
-                        allowed_principals.push(move resolved)
+            for m in 0..matched_actions.len() {
+                let a_ref = matched_actions[m]
+                let act = schema.namespaces[a_ref.ns_idx].actions[a_ref.idx]
+                if act.applies_to is .Some(at) {
+                    has_applies_to = true
+                    for p_i in 0..at.principal_types.len() {
+                        if lnt_resolve_entity(schema, a_ref.ns_idx, at.principal_types[p_i]) is .Some(e_idx) {
+                            if !lnt_idx_in_list(allowed_principals, e_idx) {
+                                allowed_principals.push(e_idx)
+                            }
+                        }
                     }
-                }
-                for r_i in 0..at.resource_types.len() {
-                    let resolved = lnt_resolve_entity_path(schema, entry.ns_name, at.resource_types[r_i])
-                    if !lnt_path_in_list(allowed_resources, resolved) {
-                        allowed_resources.push(move resolved)
+                    for r_i in 0..at.resource_types.len() {
+                        if lnt_resolve_entity(schema, a_ref.ns_idx, at.resource_types[r_i]) is .Some(e_idx) {
+                            if !lnt_idx_in_list(allowed_resources, e_idx) {
+                                allowed_resources.push(e_idx)
+                            }
+                        }
                     }
                 }
             }
-        }
 
-        if has_applies_to && principal_type_valid {
-            match pol.principal {
-                .Eq(.Entity(uid)) => {
-                    if !lnt_path_in_list(allowed_principals, uid.entity_type) {
-                        findings.push(LintFinding {
-                            severity: .Error,
-                            code: .IncompatiblePrincipal,
-                            policy_index: idx,
-                            span: pol.span,
-                            message: "principal type `${lnt_format_path(uid.entity_type)}` is not allowed by the constrained action's `appliesTo`",
-                        })
-                    }
+            if has_applies_to {
+                match pol.principal {
+                    .Eq(.Entity(uid)) => lnt_check_compat(schema, true, p_idx, false, .Some(uid.entity_type), .None, allowed_principals, mut bfs_queue, idx, pol.span, mut findings)
+                    .Is(path) | .IsIn { entity_type: path, .. } => lnt_check_compat(schema, true, p_idx, false, .Some(path), .None, allowed_principals, mut bfs_queue, idx, pol.span, mut findings)
+                    .In(.Entity(uid)) => lnt_check_compat(schema, true, p_idx, true, .None, .Some(uid), allowed_principals, mut bfs_queue, idx, pol.span, mut findings)
+                    .Any | .Eq(.Slot(_)) | .In(.Slot(_)) => {}
                 }
-                .Is(path) | .IsIn { entity_type: path, .. } => {
-                    if !lnt_path_in_list(allowed_principals, path) {
-                        findings.push(LintFinding {
-                            severity: .Error,
-                            code: .IncompatiblePrincipal,
-                            policy_index: idx,
-                            span: pol.span,
-                            message: "principal type `${lnt_format_path(path)}` is not allowed by the constrained action's `appliesTo`",
-                        })
-                    }
+                match pol.resource {
+                    .Eq(.Entity(uid)) => lnt_check_compat(schema, false, r_idx, false, .Some(uid.entity_type), .None, allowed_resources, mut bfs_queue, idx, pol.span, mut findings)
+                    .Is(path) | .IsIn { entity_type: path, .. } => lnt_check_compat(schema, false, r_idx, false, .Some(path), .None, allowed_resources, mut bfs_queue, idx, pol.span, mut findings)
+                    .In(.Entity(uid)) => lnt_check_compat(schema, false, r_idx, true, .None, .Some(uid), allowed_resources, mut bfs_queue, idx, pol.span, mut findings)
+                    .Any | .Eq(.Slot(_)) | .In(.Slot(_)) => {}
                 }
-                .In(.Entity(uid)) => {
-                    if !lnt_type_compatible_in(schema, allowed_principals, uid.entity_type) {
-                        findings.push(LintFinding {
-                            severity: .Error,
-                            code: .IncompatiblePrincipal,
-                            policy_index: idx,
-                            span: pol.span,
-                            message: "principal scope `in ${lnt_format_uid(uid)}` cannot match any principal type allowed by the constrained action",
-                        })
-                    }
-                }
-                .Any | .Eq(.Slot(_)) | .In(.Slot(_)) => {}
-            }
-        }
-
-        if has_applies_to && resource_type_valid {
-            match pol.resource {
-                .Eq(.Entity(uid)) => {
-                    if !lnt_path_in_list(allowed_resources, uid.entity_type) {
-                        findings.push(LintFinding {
-                            severity: .Error,
-                            code: .IncompatibleResource,
-                            policy_index: idx,
-                            span: pol.span,
-                            message: "resource type `${lnt_format_path(uid.entity_type)}` is not allowed by the constrained action's `appliesTo`",
-                        })
-                    }
-                }
-                .Is(path) | .IsIn { entity_type: path, .. } => {
-                    if !lnt_path_in_list(allowed_resources, path) {
-                        findings.push(LintFinding {
-                            severity: .Error,
-                            code: .IncompatibleResource,
-                            policy_index: idx,
-                            span: pol.span,
-                            message: "resource type `${lnt_format_path(path)}` is not allowed by the constrained action's `appliesTo`",
-                        })
-                    }
-                }
-                .In(.Entity(uid)) => {
-                    if !lnt_type_compatible_in(schema, allowed_resources, uid.entity_type) {
-                        findings.push(LintFinding {
-                            severity: .Error,
-                            code: .IncompatibleResource,
-                            policy_index: idx,
-                            span: pol.span,
-                            message: "resource scope `in ${lnt_format_uid(uid)}` cannot match any resource type allowed by the constrained action",
-                        })
-                    }
-                }
-                .Any | .Eq(.Slot(_)) | .In(.Slot(_)) => {}
             }
         }
 

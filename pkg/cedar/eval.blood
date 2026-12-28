@@ -147,205 +147,511 @@ priv fn ev_eval_in_rhs(l_uid: EntityUid, rv: Value, store: EntityStore) -> bool 
     }
 }
 
-priv fn ev_eval_binary(op: BinaryOp, lhs: Expr, rhs: Expr, store: EntityStore, req: Request) -> Value fails { EvalError } {
+priv fn ev_expect_bool(v: Value, msg: str) -> bool fails { EvalError } {
+    let .Bool(b) = v else { fail EvalError.new(.TypeError, msg) }
+    b
+}
+
+priv fn ev_expect_long(v: Value, msg: str) -> i64 fails { EvalError } {
+    let .Long(n) = v else { fail EvalError.new(.TypeError, msg) }
+    n
+}
+
+priv fn ev_expect_ip(v: Value, msg: str) -> IpAddr fails { EvalError } {
+    let .Ip(ip) = v else { fail EvalError.new(.TypeError, msg) }
+    ip
+}
+
+priv fn ev_expect_dec(v: Value, msg: str) -> Decimal fails { EvalError } {
+    let .Dec(d) = v else { fail EvalError.new(.TypeError, msg) }
+    d
+}
+
+/// Zero-clone borrowing lookup for `.GetAttr` chains rooted in request vars or entity literals.
+/// Returns `.None` when `expr` is not a direct borrowable attribute path (including nested
+/// record projections, which are handled without cloning intermediates in `ev_eval_getattr`).
+priv fn ev_borrow_value(
+    expr: Expr,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+    context: Vec<ValueEntry>,
+) -> Option<view Value> from { store, context } fails { EvalError } {
+    let .GetAttr { target, attr } = expr else {
+        return .None
+    }
+    match target.view() {
+        .Var(v) => match v {
+            .Context => {
+                let .Some(val) = value_record_get_view(context, attr) else {
+                    fail EvalError.new(.AttrNotFound, "record does not have attribute")
+                }
+                .Some(val)
+            }
+            .Principal => ev_borrow_entity_attr(store, principal, attr)?
+            .Action => ev_borrow_entity_attr(store, action, attr)?
+            .Resource => ev_borrow_entity_attr(store, resource, attr)?
+        }
+        .EntityUid(uid) => ev_borrow_entity_attr(store, uid, attr)?
+        .GetAttr { .. } => {
+            let .Some(parent) = ev_borrow_value(target.view(), store, principal, action, resource, context)? else {
+                return .None
+            }
+            if parent is .Entity(uid) {
+                return ev_borrow_entity_attr(store, uid, attr)?
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn ev_borrow_entity_attr(store: EntityStore, uid: EntityUid, attr: str) -> Option<view Value> from { store } fails { EvalError } {
+    let .Some(ent) = store.get_view(uid) else {
+        fail EvalError.new(.EntityNotFound, "entity not found")
+    }
+    let .Some(val) = value_record_get_view(ent.attrs, attr) else {
+        fail EvalError.new(.AttrNotFound, "entity does not have attribute")
+    }
+    .Some(val)
+}
+
+priv fn ev_eval_bool(
+    expr: Expr,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+    context: Vec<ValueEntry>,
+    msg: str,
+) -> bool fails { EvalError } {
+    if expr is .BoolLit(b) {
+        return b
+    }
+    if ev_borrow_value(expr, store, principal, action, resource, context)? is .Some(v) {
+        return ev_expect_bool(v, msg)?
+    }
+    ev_expect_bool(ev_eval_expr(expr, store, principal, action, resource, context)?, msg)?
+}
+
+priv fn ev_eval_long(
+    expr: Expr,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+    context: Vec<ValueEntry>,
+    msg: str,
+) -> i64 fails { EvalError } {
+    if expr is .IntLit(n) {
+        return n
+    }
+    if ev_borrow_value(expr, store, principal, action, resource, context)? is .Some(v) {
+        return ev_expect_long(v, msg)?
+    }
+    ev_expect_long(ev_eval_expr(expr, store, principal, action, resource, context)?, msg)?
+}
+
+priv fn ev_eval_ip(
+    expr: Expr,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+    context: Vec<ValueEntry>,
+    msg: str,
+) -> IpAddr fails { EvalError } {
+    if ev_borrow_value(expr, store, principal, action, resource, context)? is .Some(v) {
+        return ev_expect_ip(v, msg)?
+    }
+    ev_expect_ip(ev_eval_expr(expr, store, principal, action, resource, context)?, msg)?
+}
+
+priv fn ev_eval_dec(
+    expr: Expr,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+    context: Vec<ValueEntry>,
+    msg: str,
+) -> Decimal fails { EvalError } {
+    if ev_borrow_value(expr, store, principal, action, resource, context)? is .Some(v) {
+        return ev_expect_dec(v, msg)?
+    }
+    ev_expect_dec(ev_eval_expr(expr, store, principal, action, resource, context)?, msg)?
+}
+
+priv fn ev_eq_val_with_expr(
+    lv: Value,
+    rhs: Expr,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+    context: Vec<ValueEntry>,
+) -> bool fails { EvalError } {
+    match rhs {
+        .BoolLit(b) => if lv is .Bool(x) { x == b } else { false }
+        .IntLit(n) => if lv is .Long(x) { x == n } else { false }
+        .StrLit(s) => if lv is .Str(x) { x == s } else { false }
+        .EntityUid(uid) => if lv is .Entity(x) { ent_uid_eq(x, uid) } else { false }
+        .Var(v) => match v {
+            .Principal => if lv is .Entity(x) { ent_uid_eq(x, principal) } else { false }
+            .Action => if lv is .Entity(x) { ent_uid_eq(x, action) } else { false }
+            .Resource => if lv is .Entity(x) { ent_uid_eq(x, resource) } else { false }
+            .Context => {
+                let rv = ev_eval_expr(rhs, store, principal, action, resource, context)?
+                value_eq(lv, rv)
+            }
+        }
+        _ => {
+            if ev_borrow_value(rhs, store, principal, action, resource, context)? is .Some(rv) {
+                return value_eq(lv, rv)
+            }
+            let rv = ev_eval_expr(rhs, store, principal, action, resource, context)?
+            value_eq(lv, rv)
+        }
+    }
+}
+
+priv fn ev_eq_entity_with_expr(
+    l_uid: EntityUid,
+    rhs: Expr,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+    context: Vec<ValueEntry>,
+) -> bool fails { EvalError } {
+    match rhs {
+        .EntityUid(r_uid) => ent_uid_eq(l_uid, r_uid)
+        .Var(v) => match v {
+            .Principal => ent_uid_eq(l_uid, principal)
+            .Action => ent_uid_eq(l_uid, action)
+            .Resource => ent_uid_eq(l_uid, resource)
+            .Context => false
+        }
+        .BoolLit(_) | .IntLit(_) | .StrLit(_) => false
+        _ => {
+            if ev_borrow_value(rhs, store, principal, action, resource, context)? is .Some(rv) {
+                return if rv is .Entity(r_uid) { ent_uid_eq(l_uid, r_uid) } else { false }
+            }
+            let rv = ev_eval_expr(rhs, store, principal, action, resource, context)?
+            if rv is .Entity(r_uid) { ent_uid_eq(l_uid, r_uid) } else { false }
+        }
+    }
+}
+
+priv fn ev_eval_eq(
+    lhs: Expr,
+    rhs: Expr,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+    context: Vec<ValueEntry>,
+) -> bool fails { EvalError } {
+    match lhs {
+        .EntityUid(l_uid) => ev_eq_entity_with_expr(l_uid, rhs, store, principal, action, resource, context)?
+        .Var(v) => match v {
+            .Principal => ev_eq_entity_with_expr(principal, rhs, store, principal, action, resource, context)?
+            .Action => ev_eq_entity_with_expr(action, rhs, store, principal, action, resource, context)?
+            .Resource => ev_eq_entity_with_expr(resource, rhs, store, principal, action, resource, context)?
+            .Context => {
+                let lv = ev_eval_expr(lhs, store, principal, action, resource, context)?
+                ev_eq_val_with_expr(lv, rhs, store, principal, action, resource, context)?
+            }
+        }
+        _ => {
+            if ev_borrow_value(lhs, store, principal, action, resource, context)? is .Some(lv) {
+                return ev_eq_val_with_expr(lv, rhs, store, principal, action, resource, context)?
+            }
+            let lv = ev_eval_expr(lhs, store, principal, action, resource, context)?
+            ev_eq_val_with_expr(lv, rhs, store, principal, action, resource, context)?
+        }
+    }
+}
+
+priv fn ev_eval_in_rhs_expr(
+    l_uid: EntityUid,
+    rhs: Expr,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+    context: Vec<ValueEntry>,
+) -> bool fails { EvalError } {
+    match rhs {
+        .EntityUid(r_uid) => store.is_in(l_uid, r_uid)
+        .Var(v) => match v {
+            .Principal => store.is_in(l_uid, principal)
+            .Action => store.is_in(l_uid, action)
+            .Resource => store.is_in(l_uid, resource)
+            .Context => fail EvalError.new(.TypeError, "right-hand side of `in` must be an entity or set of entities")
+        }
+        .Set(items) => {
+            let found = false
+            for item in items {
+                match item {
+                    .EntityUid(r_uid) => {
+                        if !found && store.is_in(l_uid, r_uid) {
+                            found = true
+                        }
+                    }
+                    .Var(v) => match v {
+                        .Principal => if !found && store.is_in(l_uid, principal) { found = true }
+                        .Action => if !found && store.is_in(l_uid, action) { found = true }
+                        .Resource => if !found && store.is_in(l_uid, resource) { found = true }
+                        .Context => fail EvalError.new(.TypeError, "right-hand side set of `in` must contain only entities")
+                    }
+                    _ => {
+                        let iv = ev_eval_expr(item, store, principal, action, resource, context)?
+                        let .Entity(r_uid) = iv else {
+                            fail EvalError.new(.TypeError, "right-hand side set of `in` must contain only entities")
+                        }
+                        if !found && store.is_in(l_uid, r_uid) {
+                            found = true
+                        }
+                    }
+                }
+            }
+            found
+        }
+        _ => {
+            if ev_borrow_value(rhs, store, principal, action, resource, context)? is .Some(rv) {
+                return ev_eval_in_rhs(l_uid, rv, store)?
+            }
+            let rv = ev_eval_expr(rhs, store, principal, action, resource, context)?
+            ev_eval_in_rhs(l_uid, rv, store)?
+        }
+    }
+}
+
+priv fn ev_eval_binary(
+    op: BinaryOp,
+    lhs: Expr,
+    rhs: Expr,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+    context: Vec<ValueEntry>,
+) -> Value fails { EvalError } {
     match op {
         .And => {
-            let lv = eval_expr(lhs, store, req)?
-            let .Bool(lb) = lv else {
-                fail EvalError.new(.TypeError, "left operand of `&&` must be Bool")
-            }
+            let lb = ev_eval_bool(lhs, store, principal, action, resource, context, "left operand of `&&` must be Bool")?
             if !lb {
                 return .Bool(false)
             }
-            let rv = eval_expr(rhs, store, req)?
-            let .Bool(rb) = rv else {
-                fail EvalError.new(.TypeError, "right operand of `&&` must be Bool")
-            }
-            .Bool(rb)
+            .Bool(ev_eval_bool(rhs, store, principal, action, resource, context, "right operand of `&&` must be Bool")?)
         }
         .Or => {
-            let lv = eval_expr(lhs, store, req)?
-            let .Bool(lb) = lv else {
-                fail EvalError.new(.TypeError, "left operand of `||` must be Bool")
-            }
+            let lb = ev_eval_bool(lhs, store, principal, action, resource, context, "left operand of `||` must be Bool")?
             if lb {
                 return .Bool(true)
             }
-            let rv = eval_expr(rhs, store, req)?
-            let .Bool(rb) = rv else {
-                fail EvalError.new(.TypeError, "right operand of `||` must be Bool")
+            .Bool(ev_eval_bool(rhs, store, principal, action, resource, context, "right operand of `||` must be Bool")?)
+        }
+        .Eq => .Bool(ev_eval_eq(lhs, rhs, store, principal, action, resource, context)?)
+        .Neq => .Bool(!ev_eval_eq(lhs, rhs, store, principal, action, resource, context)?)
+        .Lt | .Lte | .Gt | .Gte | .Add | .Sub | .Mul => {
+            let a = ev_eval_long(lhs, store, principal, action, resource, context, "left operand must be Long")?
+            let b = ev_eval_long(rhs, store, principal, action, resource, context, "right operand must be Long")?
+            match op {
+                .Lt => .Bool(a < b)
+                .Lte => .Bool(a <= b)
+                .Gt => .Bool(a > b)
+                .Gte => .Bool(a >= b)
+                .Add => .Long(ev_checked_add(a, b)?)
+                .Sub => .Long(ev_checked_sub(a, b)?)
+                .Mul => .Long(ev_checked_mul(a, b)?)
+                _ => .Bool(false)
             }
-            .Bool(rb)
-        }
-        .Eq => {
-            let lv = eval_expr(lhs, store, req)?
-            let rv = eval_expr(rhs, store, req)?
-            .Bool(value_eq(lv, rv))
-        }
-        .Neq => {
-            let lv = eval_expr(lhs, store, req)?
-            let rv = eval_expr(rhs, store, req)?
-            .Bool(!value_eq(lv, rv))
-        }
-        .Lt => {
-            let lv = eval_expr(lhs, store, req)?
-            let rv = eval_expr(rhs, store, req)?
-            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `<` must be Long") }
-            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `<` must be Long") }
-            .Bool(a < b)
-        }
-        .Lte => {
-            let lv = eval_expr(lhs, store, req)?
-            let rv = eval_expr(rhs, store, req)?
-            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `<=` must be Long") }
-            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `<=` must be Long") }
-            .Bool(a <= b)
-        }
-        .Gt => {
-            let lv = eval_expr(lhs, store, req)?
-            let rv = eval_expr(rhs, store, req)?
-            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `>` must be Long") }
-            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `>` must be Long") }
-            .Bool(a > b)
-        }
-        .Gte => {
-            let lv = eval_expr(lhs, store, req)?
-            let rv = eval_expr(rhs, store, req)?
-            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `>=` must be Long") }
-            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `>=` must be Long") }
-            .Bool(a >= b)
-        }
-        .Add => {
-            let lv = eval_expr(lhs, store, req)?
-            let rv = eval_expr(rhs, store, req)?
-            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `+` must be Long") }
-            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `+` must be Long") }
-            .Long(ev_checked_add(a, b)?)
-        }
-        .Sub => {
-            let lv = eval_expr(lhs, store, req)?
-            let rv = eval_expr(rhs, store, req)?
-            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `-` must be Long") }
-            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `-` must be Long") }
-            .Long(ev_checked_sub(a, b)?)
-        }
-        .Mul => {
-            let lv = eval_expr(lhs, store, req)?
-            let rv = eval_expr(rhs, store, req)?
-            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `*` must be Long") }
-            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `*` must be Long") }
-            .Long(ev_checked_mul(a, b)?)
         }
         .In => {
-            let lv = eval_expr(lhs, store, req)?
-            let rv = eval_expr(rhs, store, req)?
+            match lhs {
+                .Var(.Principal) => return .Bool(ev_eval_in_rhs_expr(principal, rhs, store, principal, action, resource, context)?)
+                .Var(.Action) => return .Bool(ev_eval_in_rhs_expr(action, rhs, store, principal, action, resource, context)?)
+                .Var(.Resource) => return .Bool(ev_eval_in_rhs_expr(resource, rhs, store, principal, action, resource, context)?)
+                .EntityUid(l_uid) => return .Bool(ev_eval_in_rhs_expr(l_uid, rhs, store, principal, action, resource, context)?)
+                _ => {}
+            }
+            if ev_borrow_value(lhs, store, principal, action, resource, context)? is .Some(lv) {
+                let .Entity(l_uid) = lv else {
+                    fail EvalError.new(.TypeError, "left operand of `in` must be Entity")
+                }
+                return .Bool(ev_eval_in_rhs_expr(l_uid, rhs, store, principal, action, resource, context)?)
+            }
+            let lv = ev_eval_expr(lhs, store, principal, action, resource, context)?
             let .Entity(l_uid) = lv else {
                 fail EvalError.new(.TypeError, "left operand of `in` must be Entity")
             }
-            .Bool(ev_eval_in_rhs(l_uid, rv, store)?)
+            .Bool(ev_eval_in_rhs_expr(l_uid, rhs, store, principal, action, resource, context)?)
         }
     }
 }
 
-priv fn ev_eval_has(target: Expr, attrs: Vec<str>, store: EntityStore, req: Request) -> Value fails { EvalError } {
-    let cur = eval_expr(target, store, req)?
-    for i in 0..attrs.len() {
-        let attr = attrs[i]
-        let next_opt: Option<Value> = match cur {
-            .Record(entries) => value_record_get(entries, attr)
-            .Entity(uid) => {
-                let .Some(ent) = store.get_view(uid) else {
-                    return .Bool(false)
-                }
-                value_record_get(ent.attrs, attr)
-            }
-            _ => {
-                if i == 0 {
-                    fail EvalError.new(.TypeError, "target of `has` must be Entity or Record")
-                }
-                return .Bool(false)
-            }
+priv fn ev_has_from_entries(entries: Vec<ValueEntry>, attrs: Vec<str>, idx: u64, store: EntityStore) -> bool {
+    if idx >= attrs.len() {
+        return true
+    }
+    let .Some(v) = value_record_get_view(entries, attrs[idx]) else {
+        return false
+    }
+    if idx + 1 == attrs.len() {
+        return true
+    }
+    ev_has_from_value(v, attrs, idx + 1, store)
+}
+
+priv fn ev_has_from_entity(uid: EntityUid, attrs: Vec<str>, idx: u64, store: EntityStore) -> bool {
+    if idx >= attrs.len() {
+        return true
+    }
+    let .Some(ent) = store.get_view(uid) else {
+        return false
+    }
+    ev_has_from_entries(ent.attrs, attrs, idx, store)
+}
+
+priv fn ev_has_from_value(val: Value, attrs: Vec<str>, idx: u64, store: EntityStore) -> bool {
+    if idx >= attrs.len() {
+        return true
+    }
+    match val {
+        .Record(entries) => ev_has_from_entries(entries, attrs, idx, store)
+        .Entity(uid) => ev_has_from_entity(uid, attrs, idx, store)
+        _ => false
+    }
+}
+
+priv fn ev_eval_has(
+    target: Expr,
+    attrs: Vec<str>,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+    context: Vec<ValueEntry>,
+) -> Value fails { EvalError } {
+    match target {
+        .Var(v) => match v {
+            .Principal => return .Bool(ev_has_from_entity(principal, attrs, 0, store))
+            .Action => return .Bool(ev_has_from_entity(action, attrs, 0, store))
+            .Resource => return .Bool(ev_has_from_entity(resource, attrs, 0, store))
+            .Context => return .Bool(ev_has_from_entries(context, attrs, 0, store))
         }
-        let .Some(next_val) = next_opt else {
-            return .Bool(false)
-        }
-        if i + 1 == attrs.len() {
+        .EntityUid(uid) => return .Bool(ev_has_from_entity(uid, attrs, 0, store))
+        _ => {}
+    }
+    if ev_borrow_value(target, store, principal, action, resource, context)? is .Some(cur) {
+        if attrs.is_empty() {
             return .Bool(true)
         }
-        cur = move next_val
+        match cur {
+            .Record(entries) => return .Bool(ev_has_from_entries(entries, attrs, 0, store))
+            .Entity(uid) => return .Bool(ev_has_from_entity(uid, attrs, 0, store))
+            _ => fail EvalError.new(.TypeError, "target of `has` must be Entity or Record")
+        }
     }
-    .Bool(true)
-}
-
-priv fn ev_eval_method(receiver: Expr, method: str, args: Vec<Expr>, store: EntityStore, req: Request) -> Value fails { EvalError } {
-    if method == "contains" {
-        if args.len() != 1 {
-            fail EvalError.new(.ArityMismatch, "`contains` expects 1 argument")
-        }
-        let recv = eval_expr(receiver, store, req)?
-        let .Set(items) = recv else {
-            fail EvalError.new(.TypeError, "receiver of `contains` must be Set")
-        }
-        let needle = eval_expr(args[0], store, req)?
-        return .Bool(ev_set_contains(items, needle))
-    }
-    if method == "containsAll" {
-        if args.len() != 1 {
-            fail EvalError.new(.ArityMismatch, "`containsAll` expects 1 argument")
-        }
-        let recv = eval_expr(receiver, store, req)?
-        let .Set(items) = recv else {
-            fail EvalError.new(.TypeError, "receiver of `containsAll` must be Set")
-        }
-        let arg = eval_expr(args[0], store, req)?
-        let .Set(other) = arg else {
-            fail EvalError.new(.TypeError, "argument of `containsAll` must be Set")
-        }
-        for elem in other {
-            if !ev_set_contains(items, elem) {
-                return .Bool(false)
-            }
-        }
+    let cur = ev_eval_expr(target, store, principal, action, resource, context)?
+    if attrs.is_empty() {
         return .Bool(true)
     }
-    if method == "containsAny" {
-        if args.len() != 1 {
-            fail EvalError.new(.ArityMismatch, "`containsAny` expects 1 argument")
+    match cur {
+        .Record(entries) => .Bool(ev_has_from_entries(entries, attrs, 0, store))
+        .Entity(uid) => .Bool(ev_has_from_entity(uid, attrs, 0, store))
+        _ => fail EvalError.new(.TypeError, "target of `has` must be Entity or Record")
+    }
+}
+
+priv fn ev_eval_set_method_on(
+    items: Vec<Value>,
+    method: str,
+    args: Vec<Expr>,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+    context: Vec<ValueEntry>,
+) -> Value fails { EvalError } {
+    if method == "isEmpty" {
+        return .Bool(items.is_empty())
+    }
+    let arg_expr = args[0]
+    if method == "contains" {
+        if ev_borrow_value(arg_expr, store, principal, action, resource, context)? is .Some(needle) {
+            return .Bool(ev_set_contains(items, needle))
         }
-        let recv = eval_expr(receiver, store, req)?
-        let .Set(items) = recv else {
-            fail EvalError.new(.TypeError, "receiver of `containsAny` must be Set")
+        let needle = ev_eval_expr(arg_expr, store, principal, action, resource, context)?
+        return .Bool(ev_set_contains(items, needle))
+    }
+    if ev_borrow_value(arg_expr, store, principal, action, resource, context)? is .Some(arg_v) {
+        let .Set(other) = arg_v else {
+            fail EvalError.new(.TypeError, "argument of set method must be Set")
         }
-        let arg = eval_expr(args[0], store, req)?
-        let .Set(other) = arg else {
-            fail EvalError.new(.TypeError, "argument of `containsAny` must be Set")
-        }
+        return .Bool(ev_eval_set_cmp(items, other, method == "containsAll"))
+    }
+    let arg = ev_eval_expr(arg_expr, store, principal, action, resource, context)?
+    let .Set(other) = arg else {
+        fail EvalError.new(.TypeError, "argument of set method must be Set")
+    }
+    .Bool(ev_eval_set_cmp(items, other, method == "containsAll"))
+}
+
+priv fn ev_eval_set_cmp(items: Vec<Value>, other: Vec<Value>, require_all: bool) -> bool {
+    if require_all {
         for elem in other {
-            if ev_set_contains(items, elem) {
-                return .Bool(true)
+            if !ev_set_contains(items, elem) {
+                return false
             }
         }
-        return .Bool(false)
+        true
+    } else {
+        for elem in other {
+            if ev_set_contains(items, elem) {
+                return true
+            }
+        }
+        false
     }
-    if method == "isEmpty" {
-        if args.len() != 0 {
-            fail EvalError.new(.ArityMismatch, "`isEmpty` expects 0 arguments")
+}
+
+priv fn ev_eval_method(
+    receiver: Expr,
+    method: str,
+    args: Vec<Expr>,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+    context: Vec<ValueEntry>,
+) -> Value fails { EvalError } {
+    if method == "contains" || method == "containsAll" || method == "containsAny" || method == "isEmpty" {
+        let expected_arity: u64 = if method == "isEmpty" { 0 } else { 1 }
+        if args.len() != expected_arity {
+            fail EvalError.new(.ArityMismatch, "set method arity mismatch")
         }
-        let recv = eval_expr(receiver, store, req)?
+        if ev_borrow_value(receiver, store, principal, action, resource, context)? is .Some(recv) {
+            let .Set(items) = recv else {
+                fail EvalError.new(.TypeError, "receiver of set method must be Set")
+            }
+            return ev_eval_set_method_on(items, method, args, store, principal, action, resource, context)?
+        }
+        let recv = ev_eval_expr(receiver, store, principal, action, resource, context)?
         let .Set(items) = recv else {
-            fail EvalError.new(.TypeError, "receiver of `isEmpty` must be Set")
+            fail EvalError.new(.TypeError, "receiver of set method must be Set")
         }
-        return .Bool(items.is_empty())
+        return ev_eval_set_method_on(items, method, args, store, principal, action, resource, context)?
     }
     // IP extension methods
     if method == "isIpv4" || method == "isIpv6" || method == "isLoopback" || method == "isMulticast" {
         if args.len() != 0 {
-            fail EvalError.new(.ArityMismatch, "`$method` expects 0 arguments")
+            fail EvalError.new(.ArityMismatch, "ip method expects 0 arguments")
         }
-        let recv = eval_expr(receiver, store, req)?
-        let .Ip(ip) = recv else {
-            fail EvalError.new(.TypeError, "receiver of `$method` must be ipaddr")
-        }
+        let ip = ev_eval_ip(receiver, store, principal, action, resource, context, "receiver must be ipaddr")?
         if method == "isIpv4" { return .Bool(ip.is_ipv4()) }
         if method == "isIpv6" { return .Bool(ip.is_ipv6()) }
         if method == "isLoopback" { return .Bool(ip.is_loopback()) }
@@ -355,152 +661,150 @@ priv fn ev_eval_method(receiver: Expr, method: str, args: Vec<Expr>, store: Enti
         if args.len() != 1 {
             fail EvalError.new(.ArityMismatch, "`isInRange` expects 1 argument")
         }
-        let recv = eval_expr(receiver, store, req)?
-        let .Ip(ip) = recv else {
-            fail EvalError.new(.TypeError, "receiver of `isInRange` must be ipaddr")
-        }
-        let arg = eval_expr(args[0], store, req)?
-        let .Ip(range) = arg else {
-            fail EvalError.new(.TypeError, "argument of `isInRange` must be ipaddr")
-        }
+        let ip = ev_eval_ip(receiver, store, principal, action, resource, context, "receiver of `isInRange` must be ipaddr")?
+        let range = ev_eval_ip(args[0], store, principal, action, resource, context, "argument of `isInRange` must be ipaddr")?
         return .Bool(ip.is_in_range(range))
     }
     // Decimal extension methods
     if method == "lessThan" || method == "lessThanOrEqual" || method == "greaterThan" || method == "greaterThanOrEqual" {
         if args.len() != 1 {
-            fail EvalError.new(.ArityMismatch, "`$method` expects 1 argument")
+            fail EvalError.new(.ArityMismatch, "decimal method expects 1 argument")
         }
-        let recv = eval_expr(receiver, store, req)?
-        let .Dec(a) = recv else {
-            fail EvalError.new(.TypeError, "receiver of `$method` must be decimal")
-        }
-        let arg = eval_expr(args[0], store, req)?
-        let .Dec(b) = arg else {
-            fail EvalError.new(.TypeError, "argument of `$method` must be decimal")
-        }
+        let a = ev_eval_dec(receiver, store, principal, action, resource, context, "receiver must be decimal")?
+        let b = ev_eval_dec(args[0], store, principal, action, resource, context, "argument must be decimal")?
         if method == "lessThan" { return .Bool(a.less_than(b)) }
         if method == "lessThanOrEqual" { return .Bool(a.less_than_or_equal(b)) }
         if method == "greaterThan" { return .Bool(a.greater_than(b)) }
         return .Bool(a.greater_than_or_equal(b))
     }
-    fail EvalError.new(.UnknownExtension, "unknown method `$method`")
+    fail EvalError.new(.UnknownExtension, "unknown method")
 }
 
-/// Evaluate a Cedar expression against an `EntityStore` and `Request`.
-pub fn eval_expr(expr: Expr, store: EntityStore, req: Request) -> Value fails { EvalError } {
+priv fn ev_eval_expr(
+    expr: Expr,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+    context: Vec<ValueEntry>,
+) -> Value fails { EvalError } {
     match expr {
         .BoolLit(b) => .Bool(b)
         .IntLit(n) => .Long(n)
         .StrLit(s) => .Str(s.clone())
         .Var(v) => match v {
-            .Principal => .Entity(req.principal.clone())
-            .Action => .Entity(req.action.clone())
-            .Resource => .Entity(req.resource.clone())
-            .Context => .Record(req.context.clone())
+            .Principal => .Entity(principal.clone())
+            .Action => .Entity(action.clone())
+            .Resource => .Entity(resource.clone())
+            .Context => .Record(context.clone())
         }
         .Slot(_) => fail EvalError.new(.UnboundSlot, "cannot evaluate unbound template slot")
         .EntityUid(uid) => .Entity(uid.clone())
         .If { cond, then_expr, else_expr } => {
-            let cv = eval_expr(cond.view(), store, req)?
-            let .Bool(cb) = cv else {
-                fail EvalError.new(.TypeError, "`if` condition must be Bool")
-            }
+            let cb = ev_eval_bool(cond.view(), store, principal, action, resource, context, "`if` condition must be Bool")?
             if cb {
-                eval_expr(then_expr.view(), store, req)?
+                ev_eval_expr(then_expr.view(), store, principal, action, resource, context)?
             } else {
-                eval_expr(else_expr.view(), store, req)?
+                ev_eval_expr(else_expr.view(), store, principal, action, resource, context)?
             }
         }
-        .Binary { op, lhs, rhs } => ev_eval_binary(op, lhs.view(), rhs.view(), store, req)?
-        .Unary { op, expr: inner } => {
-            let v = eval_expr(inner.view(), store, req)?
-            match op {
-                .Not => {
-                    let .Bool(b) = v else { fail EvalError.new(.TypeError, "operand of `!` must be Bool") }
-                    .Bool(!b)
-                }
-                .Neg => {
-                    let .Long(n) = v else { fail EvalError.new(.TypeError, "operand of unary `-` must be Long") }
-                    .Long(ev_checked_neg(n)?)
-                }
-            }
+        .Binary { op, lhs, rhs } => ev_eval_binary(op, lhs.view(), rhs.view(), store, principal, action, resource, context)?
+        .Unary { op, expr: inner } => match op {
+            .Not => .Bool(!ev_eval_bool(inner.view(), store, principal, action, resource, context, "operand of `!` must be Bool")?)
+            .Neg => .Long(ev_checked_neg(ev_eval_long(inner.view(), store, principal, action, resource, context, "operand of unary `-` must be Long")?)?)
         }
-        .Has { target, attrs } => ev_eval_has(target.view(), attrs, store, req)?
+        .Has { target, attrs } => ev_eval_has(target.view(), attrs, store, principal, action, resource, context)?
         .Like { target, pattern } => {
-            let tv = eval_expr(target.view(), store, req)?
+            if ev_borrow_value(target.view(), store, principal, action, resource, context)? is .Some(tv) {
+                let .Str(s) = tv else {
+                    fail EvalError.new(.TypeError, "left operand of `like` must be String")
+                }
+                return .Bool(match_like(s, pattern))
+            }
+            let tv = ev_eval_expr(target.view(), store, principal, action, resource, context)?
             let .Str(s) = tv else {
                 fail EvalError.new(.TypeError, "left operand of `like` must be String")
             }
             .Bool(match_like(s, pattern))
         }
         .Is { target, entity_type, in_entity } => {
-            let tv = eval_expr(target.view(), store, req)?
+            match target.view() {
+                .Var(.Principal) => return .Bool(ev_eval_is_on(principal, entity_type, in_entity, store, principal, action, resource, context)?)
+                .Var(.Action) => return .Bool(ev_eval_is_on(action, entity_type, in_entity, store, principal, action, resource, context)?)
+                .Var(.Resource) => return .Bool(ev_eval_is_on(resource, entity_type, in_entity, store, principal, action, resource, context)?)
+                .EntityUid(uid) => return .Bool(ev_eval_is_on(uid, entity_type, in_entity, store, principal, action, resource, context)?)
+                _ => {}
+            }
+            if ev_borrow_value(target.view(), store, principal, action, resource, context)? is .Some(tv) {
+                let .Entity(uid) = tv else {
+                    fail EvalError.new(.TypeError, "left operand of `is` must be Entity")
+                }
+                return .Bool(ev_eval_is_on(uid, entity_type, in_entity, store, principal, action, resource, context)?)
+            }
+            let tv = ev_eval_expr(target.view(), store, principal, action, resource, context)?
             let .Entity(uid) = tv else {
                 fail EvalError.new(.TypeError, "left operand of `is` must be Entity")
             }
-            if uid.entity_type != entity_type {
-                return .Bool(false)
-            }
-            if in_entity is .Some(rhs_box) {
-                let rv = eval_expr(rhs_box.view(), store, req)?
-                .Bool(ev_eval_in_rhs(uid, rv, store)?)
-            } else {
-                .Bool(true)
-            }
+            .Bool(ev_eval_is_on(uid, entity_type, in_entity, store, principal, action, resource, context)?)
         }
         .GetAttr { target, attr } => {
-            let tv = eval_expr(target.view(), store, req)?
-            match tv {
-                .Record(entries) => {
-                    let .Some(val) = value_record_get(entries, attr) else {
-                        fail EvalError.new(.AttrNotFound, "record does not have attribute `$attr`")
-                    }
-                    val
-                }
-                .Entity(uid) => {
-                    let .Some(ent) = store.get_view(uid) else {
-                        fail EvalError.new(.EntityNotFound, "entity `${uid.entity_type.basename}::\"${uid.id}\"` not found")
-                    }
-                    let .Some(val) = value_record_get(ent.attrs, attr) else {
-                        fail EvalError.new(.AttrNotFound, "entity does not have attribute `$attr`")
-                    }
-                    val
-                }
-                _ => fail EvalError.new(.TypeError, "attribute access requires Entity or Record")
+            if ev_borrow_value(expr, store, principal, action, resource, context)? is .Some(v) {
+                return v.to_owned()
             }
+            if ev_borrow_value(target.view(), store, principal, action, resource, context)? is .Some(tv) {
+                return ev_getattr_from_value(tv, attr, store)?
+            }
+            let tv = ev_eval_expr(target.view(), store, principal, action, resource, context)?
+            ev_getattr_from_value(tv, attr, store)?
         }
         .Set(items) => {
-            let vals: Vec<Value> = []
-            for item in items {
-                vals.push(eval_expr(item, store, req)?)
+            if items.is_empty() {
+                return .Set([])
             }
-            value_set_from(vals)
+            let out: Vec<Value> = Vec.with_capacity<Value>(items.len())
+            for item in items {
+                let v = ev_eval_expr(item, store, principal, action, resource, context)?
+                if !ev_set_contains(out, v) {
+                    out.push(move v)
+                }
+            }
+            .Set(move out)
         }
         .Record(entries) => {
-            let out: Vec<ValueEntry> = []
+            if entries.is_empty() {
+                return .Record([])
+            }
+            let out: Vec<ValueEntry> = Vec.with_capacity<ValueEntry>(entries.len())
             for entry in entries {
-                let val = eval_expr(entry.value, store, req)?
-                let replaced = for existing in mut out {
-                    if existing.key == entry.key {
-                        existing.value = val.clone()
-                        break true
+                let val = ev_eval_expr(entry.value, store, principal, action, resource, context)?
+                let dup_idx: Option<u64> = .None
+                for j in 0..out.len() {
+                    if out[j].key == entry.key {
+                        dup_idx = .Some(j)
+                        break
                     }
-                } else {
-                    false
                 }
-                if !replaced {
+                if dup_idx is .Some(j) {
+                    out[j].value = move val
+                } else {
                     out.push(ValueEntry { key: entry.key.clone(), value: move val })
                 }
             }
             .Record(move out)
         }
-        .MethodCall { receiver, method, args } => ev_eval_method(receiver.view(), method, args, store, req)?
+        .MethodCall { receiver, method, args } => ev_eval_method(receiver.view(), method, args, store, principal, action, resource, context)?
         .Call { func, args } => {
             if func.namespaces.is_empty() && func.basename == "ip" {
                 if args.len() != 1 {
                     fail EvalError.new(.ArityMismatch, "`ip` expects 1 argument")
                 }
-                let arg = eval_expr(args[0], store, req)?
+                if args[0] is .StrLit(s) {
+                    let ip = IpAddr.parse(s) catch {
+                        ExtError { message } => fail EvalError.new(.ExtensionError, message)
+                    }
+                    return .Ip(ip)
+                }
+                let arg = ev_eval_expr(args[0], store, principal, action, resource, context)?
                 let .Str(s) = arg else {
                     fail EvalError.new(.TypeError, "argument to `ip` must be String")
                 }
@@ -513,7 +817,13 @@ pub fn eval_expr(expr: Expr, store: EntityStore, req: Request) -> Value fails { 
                 if args.len() != 1 {
                     fail EvalError.new(.ArityMismatch, "`decimal` expects 1 argument")
                 }
-                let arg = eval_expr(args[0], store, req)?
+                if args[0] is .StrLit(s) {
+                    let dec = Decimal.parse(s) catch {
+                        ExtError { message } => fail EvalError.new(.ExtensionError, message)
+                    }
+                    return .Dec(dec)
+                }
+                let arg = ev_eval_expr(args[0], store, principal, action, resource, context)?
                 let .Str(s) = arg else {
                     fail EvalError.new(.TypeError, "argument to `decimal` must be String")
                 }
@@ -522,9 +832,55 @@ pub fn eval_expr(expr: Expr, store: EntityStore, req: Request) -> Value fails { 
                 }
                 return .Dec(dec)
             }
-            fail EvalError.new(.UnknownExtension, "unknown extension function `${func.basename}`")
+            fail EvalError.new(.UnknownExtension, "unknown extension function")
         }
     }
+}
+
+priv fn ev_getattr_from_value(tv: Value, attr: str, store: EntityStore) -> Value fails { EvalError } {
+    match tv {
+        .Record(entries) => {
+            let .Some(val) = value_record_get(entries, attr) else {
+                fail EvalError.new(.AttrNotFound, "record does not have attribute")
+            }
+            val
+        }
+        .Entity(uid) => {
+            let .Some(ent) = store.get_view(uid) else {
+                fail EvalError.new(.EntityNotFound, "entity not found")
+            }
+            let .Some(val) = value_record_get(ent.attrs, attr) else {
+                fail EvalError.new(.AttrNotFound, "entity does not have attribute")
+            }
+            val
+        }
+        _ => fail EvalError.new(.TypeError, "attribute access requires Entity or Record")
+    }
+}
+
+priv fn ev_eval_is_on(
+    uid: EntityUid,
+    entity_type: Path,
+    in_entity: Option<Box<Expr>>,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+    context: Vec<ValueEntry>,
+) -> bool fails { EvalError } {
+    if uid.entity_type != entity_type {
+        return false
+    }
+    if in_entity is .Some(rhs_box) {
+        ev_eval_in_rhs_expr(uid, rhs_box.view(), store, principal, action, resource, context)?
+    } else {
+        true
+    }
+}
+
+/// Evaluate a Cedar expression against an `EntityStore` and `Request`.
+pub fn eval_expr(expr: Expr, store: EntityStore, req: Request) -> Value fails { EvalError } {
+    ev_eval_expr(expr, store, req.principal, req.action, req.resource, req.context)?
 }
 
 priv fn ev_policy_id(policy: Policy) -> Option<str> {
@@ -538,9 +894,23 @@ priv fn ev_policy_id(policy: Policy) -> Option<str> {
     .None
 }
 
-priv fn ev_resolve_entity_or_slot(target: EntityOrSlot) -> EntityUid fails { EvalError } {
+priv fn ev_match_eq_slot(entity: EntityUid, target: EntityOrSlot) -> bool fails { EvalError } {
     match target {
-        .Entity(uid) => uid.clone()
+        .Entity(uid) => ent_uid_eq(entity, uid)
+        .Slot(_) => fail EvalError.new(.UnboundSlot, "cannot evaluate policy with unbound template slot")
+    }
+}
+
+priv fn ev_match_in_slot(entity: EntityUid, target: EntityOrSlot, store: EntityStore) -> bool fails { EvalError } {
+    match target {
+        .Entity(uid) => store.is_in(entity, uid)
+        .Slot(_) => fail EvalError.new(.UnboundSlot, "cannot evaluate policy with unbound template slot")
+    }
+}
+
+priv fn ev_match_is_in_slot(entity: EntityUid, entity_type: Path, target: EntityOrSlot, store: EntityStore) -> bool fails { EvalError } {
+    match target {
+        .Entity(uid) => entity.entity_type == entity_type && store.is_in(entity, uid)
         .Slot(_) => fail EvalError.new(.UnboundSlot, "cannot evaluate policy with unbound template slot")
     }
 }
@@ -548,26 +918,17 @@ priv fn ev_resolve_entity_or_slot(target: EntityOrSlot) -> EntityUid fails { Eva
 priv fn ev_match_principal(c: PrincipalConstraint, principal: EntityUid, store: EntityStore) -> bool fails { EvalError } {
     match c {
         .Any => true
-        .Eq(target) => {
-            let uid = ev_resolve_entity_or_slot(target)?
-            principal == uid
-        }
-        .In(target) => {
-            let uid = ev_resolve_entity_or_slot(target)?
-            store.is_in(principal, uid)
-        }
+        .Eq(target) => ev_match_eq_slot(principal, target)?
+        .In(target) => ev_match_in_slot(principal, target, store)?
         .Is(ty) => principal.entity_type == ty
-        .IsIn { entity_type, target } => {
-            let uid = ev_resolve_entity_or_slot(target)?
-            principal.entity_type == entity_type && store.is_in(principal, uid)
-        }
+        .IsIn { entity_type, target } => ev_match_is_in_slot(principal, entity_type, target, store)?
     }
 }
 
 priv fn ev_match_action(c: ActionConstraint, action: EntityUid, store: EntityStore) -> bool {
     match c {
         .Any => true
-        .Eq(uid) => action == uid
+        .Eq(uid) => ent_uid_eq(action, uid)
         .In(uid) => store.is_in(action, uid)
         .InSet(uids) => {
             for uid in uids {
@@ -583,35 +944,56 @@ priv fn ev_match_action(c: ActionConstraint, action: EntityUid, store: EntitySto
 priv fn ev_match_resource(c: ResourceConstraint, resource: EntityUid, store: EntityStore) -> bool fails { EvalError } {
     match c {
         .Any => true
-        .Eq(target) => {
-            let uid = ev_resolve_entity_or_slot(target)?
-            resource == uid
-        }
-        .In(target) => {
-            let uid = ev_resolve_entity_or_slot(target)?
-            store.is_in(resource, uid)
-        }
+        .Eq(target) => ev_match_eq_slot(resource, target)?
+        .In(target) => ev_match_in_slot(resource, target, store)?
         .Is(ty) => resource.entity_type == ty
-        .IsIn { entity_type, target } => {
-            let uid = ev_resolve_entity_or_slot(target)?
-            resource.entity_type == entity_type && store.is_in(resource, uid)
-        }
+        .IsIn { entity_type, target } => ev_match_is_in_slot(resource, entity_type, target, store)?
     }
 }
 
-priv fn ev_match_scope(policy: Policy, store: EntityStore, req: Request) -> bool fails { EvalError } {
-    let p_ok = ev_match_principal(policy.principal, req.principal, store)?
-    let a_ok = ev_match_action(policy.action, req.action, store)
-    let r_ok = ev_match_resource(policy.resource, req.resource, store)?
-    p_ok && a_ok && r_ok
+priv fn ev_resource_has_slot(c: ResourceConstraint) -> bool {
+    match c {
+        .Eq(t) => t is .Slot(_)
+        .In(t) => t is .Slot(_)
+        .IsIn { target, .. } => target is .Slot(_)
+        _ => false
+    }
 }
 
-priv fn ev_eval_conditions(conditions: Vec<Condition>, store: EntityStore, req: Request) -> bool fails { EvalError } {
-    for cond in conditions {
-        let val = eval_expr(cond.body, store, req)?
-        let .Bool(b) = val else {
-            fail EvalError.new(.TypeError, "policy condition must evaluate to Bool")
+priv fn ev_match_scope_parts(
+    policy: Policy,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+) -> bool fails { EvalError } {
+    let p_ok = ev_match_principal(policy.principal, principal, store)?
+    if !p_ok {
+        if ev_resource_has_slot(policy.resource) {
+            fail EvalError.new(.UnboundSlot, "cannot evaluate policy with unbound template slot")
         }
+        return false
+    }
+    let a_ok = ev_match_action(policy.action, action, store)
+    if !a_ok {
+        if ev_resource_has_slot(policy.resource) {
+            fail EvalError.new(.UnboundSlot, "cannot evaluate policy with unbound template slot")
+        }
+        return false
+    }
+    ev_match_resource(policy.resource, resource, store)?
+}
+
+priv fn ev_eval_conditions_parts(
+    conditions: Vec<Condition>,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+    context: Vec<ValueEntry>,
+) -> bool fails { EvalError } {
+    for cond in conditions {
+        let b = ev_eval_bool(cond.body, store, principal, action, resource, context, "policy condition must evaluate to Bool")?
         match cond.kind {
             .When => {
                 if !b { return false }
@@ -631,19 +1013,22 @@ pub fn authorize(policies: PolicySet, store: EntityStore, req: Request) -> AuthR
     let satisfied_permits: Vec<u64> = []
     let satisfied_forbids: Vec<u64> = []
     let errors: Vec<EvalError> = []
-    let traces: Vec<PolicyTrace> = []
+    let n = policies.policies.len()
+    let traces: Vec<PolicyTrace> = if n > 0 {
+        Vec.with_capacity<PolicyTrace>(n)
+    } else {
+        []
+    }
 
-    for i in 0..policies.policies.len() {
+    for i in 0..n {
         let policy = policies.policies[i]
-        let pid = ev_policy_id(policy)
-
-        let scope_res = try ev_match_scope(policy, store, req)
+        let scope_res = try ev_match_scope_parts(policy, store, req.principal, req.action, req.resource)
         match scope_res {
             .Err(err) => {
                 errors.push(err.clone())
                 traces.push(PolicyTrace {
                     index: i,
-                    id: move pid,
+                    id: ev_policy_id(policy),
                     effect: policy.effect,
                     scope_matched: false,
                     outcome: .Errored,
@@ -653,7 +1038,7 @@ pub fn authorize(policies: PolicySet, store: EntityStore, req: Request) -> AuthR
             .Ok(false) => {
                 traces.push(PolicyTrace {
                     index: i,
-                    id: move pid,
+                    id: ev_policy_id(policy),
                     effect: policy.effect,
                     scope_matched: false,
                     outcome: .NotApplicable,
@@ -661,13 +1046,13 @@ pub fn authorize(policies: PolicySet, store: EntityStore, req: Request) -> AuthR
                 })
             }
             .Ok(true) => {
-                let cond_res = try ev_eval_conditions(policy.conditions, store, req)
+                let cond_res = try ev_eval_conditions_parts(policy.conditions, store, req.principal, req.action, req.resource, req.context)
                 match cond_res {
                     .Err(err) => {
                         errors.push(err.clone())
                         traces.push(PolicyTrace {
                             index: i,
-                            id: move pid,
+                            id: ev_policy_id(policy),
                             effect: policy.effect,
                             scope_matched: true,
                             outcome: .Errored,
@@ -677,7 +1062,7 @@ pub fn authorize(policies: PolicySet, store: EntityStore, req: Request) -> AuthR
                     .Ok(false) => {
                         traces.push(PolicyTrace {
                             index: i,
-                            id: move pid,
+                            id: ev_policy_id(policy),
                             effect: policy.effect,
                             scope_matched: true,
                             outcome: .NotApplicable,
@@ -691,7 +1076,7 @@ pub fn authorize(policies: PolicySet, store: EntityStore, req: Request) -> AuthR
                         }
                         traces.push(PolicyTrace {
                             index: i,
-                            id: move pid,
+                            id: ev_policy_id(policy),
                             effect: policy.effect,
                             scope_matched: true,
                             outcome: .Satisfied,

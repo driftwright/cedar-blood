@@ -1,8 +1,21 @@
 namespace cedar
 
+@derive(Copy)
 priv struct Parser {
-    tokens: Vec<Token>
-    pos: u64
+    lex_pos: u64
+    cur_kind: TokenKind
+    cur_span: Span
+    has_next: bool
+    next_kind: TokenKind
+    next_span: Span
+}
+
+priv enum ScopeConstraint {
+    Any
+    Eq(EntityOrSlot)
+    In(EntityOrSlot)
+    Is(Path)
+    IsIn { entity_type: Path, target: EntityOrSlot }
 }
 
 priv fn hex_val(b: u8) -> Option<u32> {
@@ -33,9 +46,9 @@ priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32, span: Span) fails { 
     }
 }
 
-priv fn decode_escape(raw: str, mut i: u64, mut out: std.bytes.Bytes, span: Span, allow_star: bool) fails { ParseError } {
-    let n = raw.len()
-    if i >= n {
+@inline(never)
+priv fn decode_escape(raw: str, end: u64, mut i: u64, mut out: std.bytes.Bytes, span: Span, allow_star: bool) fails { ParseError } {
+    if i >= end {
         fail ParseError.new(.InvalidEscape, span, "trailing backslash in string literal")
     }
     let esc = raw.byte(i)
@@ -50,7 +63,7 @@ priv fn decode_escape(raw: str, mut i: u64, mut out: std.bytes.Bytes, span: Span
         '"' => out.push_byte('"')
         '*' if allow_star => out.push_byte('*')
         'x' => {
-            if i + 2 > n {
+            if i + 2 > end {
                 fail ParseError.new(.InvalidEscape, span, "incomplete `\\x` escape sequence")
             }
             let .Some(hi) = hex_val(raw.byte(i)) else {
@@ -67,13 +80,13 @@ priv fn decode_escape(raw: str, mut i: u64, mut out: std.bytes.Bytes, span: Span
             i += 2
         }
         'u' => {
-            if i >= n || raw.byte(i) != '{' {
+            if i >= end || raw.byte(i) != '{' {
                 fail ParseError.new(.InvalidEscape, span, "expected `{` after `\\u`")
             }
             i += 1
             let digits: u64 = 0
             let cp: u32 = 0
-            while i < n && raw.byte(i) != '}' {
+            while i < end && raw.byte(i) != '}' {
                 let .Some(d) = hex_val(raw.byte(i)) else {
                     fail ParseError.new(.InvalidEscape, span, "invalid hex digit in `\\u{...}` escape")
                 }
@@ -84,7 +97,7 @@ priv fn decode_escape(raw: str, mut i: u64, mut out: std.bytes.Bytes, span: Span
                 digits += 1
                 i += 1
             }
-            if i >= n || raw.byte(i) != '}' || digits == 0 {
+            if i >= end || raw.byte(i) != '}' || digits == 0 {
                 fail ParseError.new(.InvalidEscape, span, "malformed `\\u{...}` escape sequence")
             }
             i += 1
@@ -96,33 +109,63 @@ priv fn decode_escape(raw: str, mut i: u64, mut out: std.bytes.Bytes, span: Span
     }
 }
 
-/// Decode a normal Cedar string literal body (rejecting `\*`).
-pub fn decode_string(raw: str, span: Span) -> str fails { ParseError } {
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let n = raw.len()
-    let i: u64 = 0
-    while i < n {
+priv fn decode_string_slice(raw: str, start: u64, end: u64, span: Span) -> str fails { ParseError } {
+    let i = start
+    while i < end && raw.byte(i) != '\\' {
+        i += 1
+    }
+    if i == end {
+        let s: view str = raw[start..end]
+        return s.to_owned()
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    if i > start {
+        let prefix: view str = raw[start..i]
+        out.push_str(prefix)
+    }
+    while i < end {
         let b = raw.byte(i)
         if b == '\\' {
             i += 1
-            decode_escape(raw, mut i, mut out, span, false)?
+            decode_escape(raw, end, mut i, mut out, span, false)?
         } else {
             out.push_byte(b)
             i += 1
         }
     }
-    out.to_str() catch {
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) catch {
         std.Malformed { .. } => fail ParseError.new(.InvalidEscape, span, "invalid UTF-8 in string literal")
     }
 }
 
-/// Decode a Cedar `like` pattern literal body into literal segments and `*` wildcards.
-pub fn decode_pattern(raw: str, span: Span) -> Vec<PatternElem> fails { ParseError } {
+/// Decode a normal Cedar string literal body (rejecting `\*`).
+pub fn decode_string(raw: str, span: Span) -> str fails { ParseError } {
+    decode_string_slice(raw, 0, raw.len(), span)?
+}
+
+priv fn decode_pattern_slice(raw: str, start: u64, end: u64, span: Span) -> Vec<PatternElem> fails { ParseError } {
+    if start >= end {
+        return []
+    }
+    let i = start
+    while i < end {
+        let b = raw.byte(i)
+        if b == '*' || b == '\\' {
+            break
+        }
+        i += 1
+    }
+    if i == end {
+        let s: view str = raw[start..end]
+        return [.Literal(s.to_owned())]
+    }
     let elems: Vec<PatternElem> = []
-    let buf = std.bytes.Bytes.new()
-    let n = raw.len()
-    let i: u64 = 0
-    while i < n {
+    let buf = std.bytes.Bytes.with_capacity(end - start)
+    if i > start {
+        let prefix: view str = raw[start..i]
+        buf.push_str(prefix)
+    }
+    while i < end {
         let b = raw.byte(i)
         if b == '*' {
             if !buf.is_empty() {
@@ -144,7 +187,7 @@ pub fn decode_pattern(raw: str, span: Span) -> Vec<PatternElem> fails { ParseErr
             i += 1
         } else if b == '\\' {
             i += 1
-            decode_escape(raw, mut i, mut buf, span, true)?
+            decode_escape(raw, end, mut i, mut buf, span, true)?
         } else {
             buf.push_byte(b)
             i += 1
@@ -159,173 +202,215 @@ pub fn decode_pattern(raw: str, span: Span) -> Vec<PatternElem> fails { ParseErr
     elems
 }
 
-priv fn peek_kind(p: Parser) -> TokenKind {
-    p.tokens[p.pos].kind
+/// Decode a Cedar `like` pattern literal body into literal segments and `*` wildcards.
+pub fn decode_pattern(raw: str, span: Span) -> Vec<PatternElem> fails { ParseError } {
+    decode_pattern_slice(raw, 0, raw.len(), span)?
 }
 
-priv fn peek_kind_at(p: Parser, offset: u64) -> TokenKind {
-    let idx = p.pos + offset
-    if idx < p.tokens.len() { p.tokens[idx].kind } else { .Eof }
-}
-
-priv fn peek_span(p: Parser) -> Span {
-    p.tokens[p.pos].span
-}
-
-priv fn peek_text(p: Parser) -> view str {
-    p.tokens[p.pos].text
-}
-
-priv fn bump(mut p: Parser) -> Token {
-    let tok = p.tokens[p.pos].clone()
-    if p.pos + 1 < p.tokens.len() {
-        p.pos += 1
-    }
-    tok
-}
-
-priv fn expect(mut p: Parser, kind: TokenKind) -> Token fails { ParseError } {
-    if peek_kind(p) == kind {
-        return bump(mut p)
-    }
-    let got = peek_kind(p)
-    let span = peek_span(p)
+@inline(never)
+priv fn err_expected(expected: str, got: TokenKind, span: Span) -> ParseError {
     let err_kind = if got == .Eof { ErrorKind.UnexpectedEof } else { ErrorKind.UnexpectedToken }
-    fail ParseError.new(
-        err_kind,
-        span,
-        "expected ${kind.describe()}, found ${got.describe()}",
-    )
+    ParseError.new(err_kind, span, "expected $expected, found ${got.describe()}")
 }
 
-priv fn is_reserved_ident_word(word: view str) -> bool {
-    word == "true" || word == "false" || word == "if" || word == "then" || word == "else"
-        || word == "in" || word == "is" || word == "has" || word == "like"
-}
-
-priv fn expect_ident(mut p: Parser) -> Token fails { ParseError } {
-    if peek_kind(p) == .Ident {
-        return bump(mut p)
+priv fn parser_new(src: str) -> Parser fails { ParseError } {
+    let pos: u64 = 0
+    let start: u64 = 0
+    let kind = lex_next(src, mut pos, mut start)?
+    let end_span = Span.new(src.len(), src.len())
+    Parser {
+        lex_pos: pos,
+        cur_kind: kind,
+        cur_span: Span.new(start, pos),
+        has_next: false,
+        next_kind: .Eof,
+        next_span: end_span,
     }
-    let got = peek_kind(p)
-    let span = peek_span(p)
-    fail ParseError.new(
-        if got == .Eof { ErrorKind.UnexpectedEof } else { ErrorKind.UnexpectedToken },
-        span,
-        "expected identifier, found ${got.describe()}",
-    )
 }
 
-priv fn expect_keyword_ident(mut p: Parser, word: str) -> Span fails { ParseError } {
-    if peek_kind(p) == .Ident && peek_text(p) == word {
-        return bump(mut p).span
+priv fn peek_text(src: str, p: Parser) -> view str {
+    src[p.cur_span.start..p.cur_span.end]
+}
+
+priv fn peek_next_kind(src: str, mut p: Parser) -> TokenKind fails { ParseError } {
+    if !p.has_next {
+        if p.cur_kind == .Eof {
+            return .Eof
+        }
+        let start: u64 = 0
+        let k = lex_next(src, mut p.lex_pos, mut start)?
+        p.next_kind = k
+        p.next_span = Span.new(start, p.lex_pos)
+        p.has_next = true
     }
-    let got = peek_kind(p)
-    let span = peek_span(p)
-    fail ParseError.new(
-        if got == .Eof { ErrorKind.UnexpectedEof } else { ErrorKind.UnexpectedToken },
-        span,
-        "expected `$word`, found ${got.describe()}",
-    )
+    p.next_kind
 }
 
-priv fn expect_string(mut p: Parser) -> str fails { ParseError } {
-    let tok = expect(mut p, .StrLit)?
-    decode_string(tok.text, tok.span)?
+priv fn advance(src: str, mut p: Parser) fails { ParseError } {
+    if p.has_next {
+        p.cur_kind = p.next_kind
+        p.cur_span = p.next_span
+        p.has_next = false
+    } else if p.cur_kind != .Eof {
+        let start: u64 = 0
+        let k = lex_next(src, mut p.lex_pos, mut start)?
+        p.cur_kind = k
+        p.cur_span = Span.new(start, p.lex_pos)
+    }
 }
 
-/// Parse a Cedar identifier or string literal used as a record key or attribute name.
-priv fn parse_attr_name(mut p: Parser) -> str fails { ParseError } {
-    let k = peek_kind(p)
+priv fn expect(src: str, mut p: Parser, kind: TokenKind) -> Span fails { ParseError } {
+    if p.cur_kind == kind {
+        let sp = p.cur_span
+        advance(src, mut p)?
+        return sp
+    }
+    fail err_expected(kind.describe(), p.cur_kind, p.cur_span)
+}
+
+priv fn is_any_ident_kind(k: TokenKind) -> bool {
+    k is .Ident | .KwTrue | .KwFalse | .KwIf | .KwThen | .KwElse | .KwIn | .KwIs | .KwHas | .KwLike
+}
+
+priv fn expect_ident_span(src: str, mut p: Parser) -> Span fails { ParseError } {
+    if p.cur_kind == .Ident {
+        let sp = p.cur_span
+        advance(src, mut p)?
+        return sp
+    }
+    fail err_expected("identifier", p.cur_kind, p.cur_span)
+}
+
+priv fn expect_any_ident_span(src: str, mut p: Parser) -> Span fails { ParseError } {
+    if is_any_ident_kind(p.cur_kind) {
+        let sp = p.cur_span
+        advance(src, mut p)?
+        return sp
+    }
+    fail err_expected("identifier", p.cur_kind, p.cur_span)
+}
+
+priv fn expect_keyword_ident(src: str, mut p: Parser, word: str) -> Span fails { ParseError } {
+    if p.cur_kind == .Ident && peek_text(src, p) == word {
+        let sp = p.cur_span
+        advance(src, mut p)?
+        return sp
+    }
+    fail err_expected(word, p.cur_kind, p.cur_span)
+}
+
+priv fn expect_string(src: str, mut p: Parser) -> str fails { ParseError } {
+    let sp = expect(src, mut p, .StrLit)?
+    decode_string_slice(src, sp.start + 1, sp.end - 1, sp)?
+}
+
+/// Parse a Cedar identifier (including reserved keywords per `AnyIdent`) or string literal
+/// used as a record key or attribute name.
+priv fn parse_attr_name(src: str, mut p: Parser) -> str fails { ParseError } {
+    let k = p.cur_kind
     if k == .StrLit {
-        return expect_string(mut p)?
+        return expect_string(src, mut p)?
     }
-    if k == .Ident {
-        return bump(mut p).text
+    if is_any_ident_kind(k) {
+        let sp = p.cur_span
+        advance(src, mut p)?
+        let slice: view str = src[sp.start..sp.end]
+        return slice.to_owned()
     }
-    // In Cedar, reserved keywords are permitted as attribute names after `.` or in `has`
-    // only when quoted, except contextual words which are already `.Ident`.
-    fail ParseError.new(
-        .UnexpectedToken,
-        peek_span(p),
-        "expected attribute name or string literal, found ${k.describe()}",
-    )
+    fail err_expected("attribute name or string literal", k, p.cur_span)
 }
 
 /// Parse a Cedar `Path`: `Ident ("::" Ident)*`, stopping before `::"id"`.
-priv fn parse_path(mut p: Parser) -> Path fails { ParseError } {
-    let first = expect_ident(mut p)?
-    let parts: Vec<str> = [first.text]
-    while peek_kind(p) == .ColonColon && peek_kind_at(p, 1) == .Ident {
-        let _ = bump(mut p)
-        let seg = expect_ident(mut p)?
-        parts.push(seg.text)
+priv fn parse_path(src: str, mut p: Parser) -> Path fails { ParseError } {
+    let cur_sp = expect_ident_span(src, mut p)?
+    if p.cur_kind != .ColonColon || peek_next_kind(src, mut p)? != .Ident {
+        let base: view str = src[cur_sp.start..cur_sp.end]
+        return Path { namespaces: [], basename: base.to_owned() }
     }
-    let last_idx = parts.len() - 1
-    let basename = parts[last_idx].clone()
-    parts.truncate(last_idx)
-    Path { namespaces: move parts, basename }
+    let namespaces: Vec<str> = []
+    while p.cur_kind == .ColonColon && peek_next_kind(src, mut p)? == .Ident {
+        let seg: view str = src[cur_sp.start..cur_sp.end]
+        namespaces.push(seg.to_owned())
+        advance(src, mut p)?
+        cur_sp = expect_ident_span(src, mut p)?
+    }
+    let base: view str = src[cur_sp.start..cur_sp.end]
+    Path { namespaces: move namespaces, basename: base.to_owned() }
 }
 
 /// Parse a Cedar `EntityUid`: `Path "::" StrLit`.
-priv fn parse_entity_uid(mut p: Parser) -> EntityUid fails { ParseError } {
-    let path = parse_path(mut p)?
-    let _ = expect(mut p, .ColonColon)?
-    let id = expect_string(mut p)?
+priv fn parse_entity_uid(src: str, mut p: Parser) -> EntityUid fails { ParseError } {
+    let path = parse_path(src, mut p)?
+    let _ = expect(src, mut p, .ColonColon)?
+    let id = expect_string(src, mut p)?
     EntityUid { entity_type: move path, id }
 }
 
-priv fn parse_slot(mut p: Parser, expected: SlotId) -> SlotId fails { ParseError } {
-    let q = expect(mut p, .Question)?
-    let name = expect_ident(mut p)?
-    let slot = if name.text == "principal" {
+priv fn parse_slot_any(src: str, mut p: Parser) -> (SlotId, Span) fails { ParseError } {
+    let q_span = expect(src, mut p, .Question)?
+    let name_span = expect_ident_span(src, mut p)?
+    let full_span = Span.merge(q_span, name_span)
+    if q_span.end != name_span.start {
+        fail ParseError.new(
+            .InvalidScope,
+            full_span,
+            "whitespace is not allowed between `?` and template slot name",
+        )
+    }
+    let name: view str = src[name_span.start..name_span.end]
+    let slot = if name == "principal" {
         SlotId.Principal
-    } else if name.text == "resource" {
+    } else if name == "resource" {
         SlotId.Resource
     } else {
         fail ParseError.new(
             .InvalidScope,
-            Span.merge(q.span, name.span),
-            "unknown template slot `?${name.text}`; expected `?principal` or `?resource`",
+            full_span,
+            "unknown template slot `?$name`; expected `?principal` or `?resource`",
         )
     }
+    (slot, full_span)
+}
+
+priv fn parse_slot(src: str, mut p: Parser, expected: SlotId) -> SlotId fails { ParseError } {
+    let (slot, full_span) = parse_slot_any(src, mut p)?
     if slot != expected {
         let want = if expected is .Principal { "?principal" } else { "?resource" }
         fail ParseError.new(
             .InvalidScope,
-            Span.merge(q.span, name.span),
+            full_span,
             "expected slot `$want` in this scope position",
         )
     }
     slot
 }
 
-priv fn parse_entity_or_slot(mut p: Parser, expected_slot: SlotId) -> EntityOrSlot fails { ParseError } {
-    if peek_kind(p) == .Question {
-        let slot = parse_slot(mut p, expected_slot)?
+priv fn parse_entity_or_slot(src: str, mut p: Parser, expected_slot: SlotId) -> EntityOrSlot fails { ParseError } {
+    if p.cur_kind == .Question {
+        let slot = parse_slot(src, mut p, expected_slot)?
         return .Slot(slot)
     }
-    let uid = parse_entity_uid(mut p)?
+    let uid = parse_entity_uid(src, mut p)?
     .Entity(move uid)
 }
 
-priv fn parse_principal_scope(mut p: Parser) -> PrincipalConstraint fails { ParseError } {
-    let _ = expect_keyword_ident(mut p, "principal")?
-    match peek_kind(p) {
+priv fn parse_scope_constraint(src: str, mut p: Parser, word: str, slot: SlotId) -> ScopeConstraint fails { ParseError } {
+    let _ = expect_keyword_ident(src, mut p, word)?
+    match p.cur_kind {
         .EqEq => {
-            let _ = bump(mut p)
-            .Eq(parse_entity_or_slot(mut p, .Principal)?)
+            advance(src, mut p)?
+            .Eq(parse_entity_or_slot(src, mut p, slot)?)
         }
         .KwIn => {
-            let _ = bump(mut p)
-            .In(parse_entity_or_slot(mut p, .Principal)?)
+            advance(src, mut p)?
+            .In(parse_entity_or_slot(src, mut p, slot)?)
         }
         .KwIs => {
-            let _ = bump(mut p)
-            let ty = parse_path(mut p)?
-            if peek_kind(p) == .KwIn {
-                let _ = bump(mut p)
-                let target = parse_entity_or_slot(mut p, .Principal)?
+            advance(src, mut p)?
+            let ty = parse_path(src, mut p)?
+            if p.cur_kind == .KwIn {
+                advance(src, mut p)?
+                let target = parse_entity_or_slot(src, mut p, slot)?
                 .IsIn { entity_type: move ty, target: move target }
             } else {
                 .Is(move ty)
@@ -335,233 +420,213 @@ priv fn parse_principal_scope(mut p: Parser) -> PrincipalConstraint fails { Pars
     }
 }
 
-priv fn parse_action_scope(mut p: Parser) -> ActionConstraint fails { ParseError } {
-    let _ = expect_keyword_ident(mut p, "action")?
-    match peek_kind(p) {
+priv fn parse_principal_scope(src: str, mut p: Parser) -> PrincipalConstraint fails { ParseError } {
+    match move parse_scope_constraint(src, mut p, "principal", .Principal)? {
+        .Any => .Any
+        .Eq(t) => .Eq(move t)
+        .In(t) => .In(move t)
+        .Is(ty) => .Is(move ty)
+        .IsIn { entity_type, target } => .IsIn { entity_type: move entity_type, target: move target }
+    }
+}
+
+priv fn parse_action_scope(src: str, mut p: Parser) -> ActionConstraint fails { ParseError } {
+    let _ = expect_keyword_ident(src, mut p, "action")?
+    match p.cur_kind {
         .EqEq => {
-            let _ = bump(mut p)
-            .Eq(parse_entity_uid(mut p)?)
+            advance(src, mut p)?
+            .Eq(parse_entity_uid(src, mut p)?)
         }
         .KwIn => {
-            let _ = bump(mut p)
-            if peek_kind(p) == .LBracket {
-                let _ = bump(mut p)
+            advance(src, mut p)?
+            if p.cur_kind == .LBracket {
+                advance(src, mut p)?
                 let uids: Vec<EntityUid> = []
-                while peek_kind(p) != .RBracket {
-                    uids.push(parse_entity_uid(mut p)?)
-                    if peek_kind(p) == .Comma {
-                        let _ = bump(mut p)
+                while p.cur_kind != .RBracket {
+                    uids.push(parse_entity_uid(src, mut p)?)
+                    if p.cur_kind == .Comma {
+                        advance(src, mut p)?
                     } else {
                         break
                     }
                 }
-                let _ = expect(mut p, .RBracket)?
+                let _ = expect(src, mut p, .RBracket)?
                 .InSet(move uids)
             } else {
-                .In(parse_entity_uid(mut p)?)
+                .In(parse_entity_uid(src, mut p)?)
             }
         }
         _ => .Any
     }
 }
 
-priv fn parse_resource_scope(mut p: Parser) -> ResourceConstraint fails { ParseError } {
-    let _ = expect_keyword_ident(mut p, "resource")?
-    match peek_kind(p) {
-        .EqEq => {
-            let _ = bump(mut p)
-            .Eq(parse_entity_or_slot(mut p, .Resource)?)
-        }
-        .KwIn => {
-            let _ = bump(mut p)
-            .In(parse_entity_or_slot(mut p, .Resource)?)
-        }
-        .KwIs => {
-            let _ = bump(mut p)
-            let ty = parse_path(mut p)?
-            if peek_kind(p) == .KwIn {
-                let _ = bump(mut p)
-                let target = parse_entity_or_slot(mut p, .Resource)?
-                .IsIn { entity_type: move ty, target: move target }
-            } else {
-                .Is(move ty)
-            }
-        }
-        _ => .Any
+priv fn parse_resource_scope(src: str, mut p: Parser) -> ResourceConstraint fails { ParseError } {
+    match move parse_scope_constraint(src, mut p, "resource", .Resource)? {
+        .Any => .Any
+        .Eq(t) => .Eq(move t)
+        .In(t) => .In(move t)
+        .Is(ty) => .Is(move ty)
+        .IsIn { entity_type, target } => .IsIn { entity_type: move entity_type, target: move target }
     }
 }
 
-priv fn parse_annotations(mut p: Parser) -> Vec<Annotation> fails { ParseError } {
+priv fn parse_annotations(src: str, mut p: Parser) -> Vec<Annotation> fails { ParseError } {
+    if p.cur_kind != .At {
+        return []
+    }
     let anns: Vec<Annotation> = []
-    let seen: Set<str> = Set.new()
-    while peek_kind(p) == .At {
-        let at_tok = bump(mut p)
-        let key_tok = expect_ident(mut p)?
-        if is_reserved_ident_word(key_tok.text) {
-            fail ParseError.new(.ReservedIdentifier, key_tok.span, "reserved word cannot be an annotation key")
+    while p.cur_kind == .At {
+        let at_span = p.cur_span
+        advance(src, mut p)?
+        let key_span = expect_any_ident_span(src, mut p)?
+        let key_view: view str = src[key_span.start..key_span.end]
+        for existing in anns {
+            if existing.key == key_view {
+                fail ParseError.new(
+                    .DuplicateAnnotation,
+                    Span.merge(at_span, key_span),
+                    "duplicate annotation `@$key_view` on policy",
+                )
+            }
         }
-        if seen.contains(key_tok.text) {
-            fail ParseError.new(
-                .DuplicateAnnotation,
-                Span.merge(at_tok.span, key_tok.span),
-                "duplicate annotation `@${key_tok.text}` on policy",
-            )
-        }
-        let end_span = key_tok.span
+        let end_span = key_span
         let val: Option<str> = .None
-        if peek_kind(p) == .LParen {
-            let _ = bump(mut p)
-            let s = expect_string(mut p)?
-            let rp = expect(mut p, .RParen)?
-            end_span = rp.span
+        if p.cur_kind == .LParen {
+            advance(src, mut p)?
+            let s = expect_string(src, mut p)?
+            end_span = expect(src, mut p, .RParen)?
             val = .Some(move s)
         }
-        let _ = seen.insert(key_tok.text.clone())
         anns.push(Annotation {
-            key: key_tok.text,
+            key: key_view.to_owned(),
             value: move val,
-            span: Span.merge(at_tok.span, end_span),
+            span: Span.merge(at_span, end_span),
         })
     }
     anns
 }
 
-priv fn parse_expr_inner(mut p: Parser) -> Expr fails { ParseError } {
-    if peek_kind(p) == .KwIf {
-        let _ = bump(mut p)
-        let cond = parse_expr_inner(mut p)?
-        let _ = expect(mut p, .KwThen)?
-        let then_expr = parse_expr_inner(mut p)?
-        let _ = expect(mut p, .KwElse)?
-        let else_expr = parse_expr_inner(mut p)?
+priv fn parse_expr_inner(src: str, mut p: Parser) -> Expr fails { ParseError } {
+    if p.cur_kind == .KwIf {
+        advance(src, mut p)?
+        let cond = parse_expr_inner(src, mut p)?
+        let _ = expect(src, mut p, .KwThen)?
+        let then_expr = parse_expr_inner(src, mut p)?
+        let _ = expect(src, mut p, .KwElse)?
+        let else_expr = parse_expr_inner(src, mut p)?
         return .If {
             cond: Box.new(move cond),
             then_expr: Box.new(move then_expr),
             else_expr: Box.new(move else_expr),
         }
     }
-    parse_or(mut p)?
+    parse_or(src, mut p)?
 }
 
-priv fn parse_or(mut p: Parser) -> Expr fails { ParseError } {
-    let lhs = parse_and(mut p)?
-    while peek_kind(p) == .OrOr {
-        let _ = bump(mut p)
-        let rhs = parse_and(mut p)?
+priv fn parse_or(src: str, mut p: Parser) -> Expr fails { ParseError } {
+    let lhs = parse_and(src, mut p)?
+    while p.cur_kind == .OrOr {
+        advance(src, mut p)?
+        let rhs = parse_and(src, mut p)?
         lhs = .Binary { op: .Or, lhs: Box.new(move lhs), rhs: Box.new(move rhs) }
     }
     lhs
 }
 
-priv fn parse_and(mut p: Parser) -> Expr fails { ParseError } {
-    let lhs = parse_relation(mut p)?
-    while peek_kind(p) == .AndAnd {
-        let _ = bump(mut p)
-        let rhs = parse_relation(mut p)?
+priv fn parse_and(src: str, mut p: Parser) -> Expr fails { ParseError } {
+    let lhs = parse_relation(src, mut p)?
+    while p.cur_kind == .AndAnd {
+        advance(src, mut p)?
+        let rhs = parse_relation(src, mut p)?
         lhs = .Binary { op: .And, lhs: Box.new(move lhs), rhs: Box.new(move rhs) }
     }
     lhs
+}
+
+priv fn rel_binary_op(k: TokenKind) -> Option<BinaryOp> {
+    match k {
+        .EqEq => .Some(.Eq)
+        .BangEq => .Some(.Neq)
+        .Lt => .Some(.Lt)
+        .LtEq => .Some(.Lte)
+        .Gt => .Some(.Gt)
+        .GtEq => .Some(.Gte)
+        .KwIn => .Some(.In)
+        _ => .None
+    }
 }
 
 priv fn is_relation_token(k: TokenKind) -> bool {
     k is .EqEq | .BangEq | .Lt | .LtEq | .Gt | .GtEq | .KwIn | .KwHas | .KwLike | .KwIs
 }
 
-priv fn parse_relation(mut p: Parser) -> Expr fails { ParseError } {
-    let lhs = parse_add(mut p)?
-    let k = peek_kind(p)
-    let result = match k {
-        .EqEq => {
-            let _ = bump(mut p)
-            let rhs = parse_add(mut p)?
-            Expr.Binary { op: .Eq, lhs: Box.new(move lhs), rhs: Box.new(move rhs) }
-        }
-        .BangEq => {
-            let _ = bump(mut p)
-            let rhs = parse_add(mut p)?
-            Expr.Binary { op: .Neq, lhs: Box.new(move lhs), rhs: Box.new(move rhs) }
-        }
-        .Lt => {
-            let _ = bump(mut p)
-            let rhs = parse_add(mut p)?
-            Expr.Binary { op: .Lt, lhs: Box.new(move lhs), rhs: Box.new(move rhs) }
-        }
-        .LtEq => {
-            let _ = bump(mut p)
-            let rhs = parse_add(mut p)?
-            Expr.Binary { op: .Lte, lhs: Box.new(move lhs), rhs: Box.new(move rhs) }
-        }
-        .Gt => {
-            let _ = bump(mut p)
-            let rhs = parse_add(mut p)?
-            Expr.Binary { op: .Gt, lhs: Box.new(move lhs), rhs: Box.new(move rhs) }
-        }
-        .GtEq => {
-            let _ = bump(mut p)
-            let rhs = parse_add(mut p)?
-            Expr.Binary { op: .Gte, lhs: Box.new(move lhs), rhs: Box.new(move rhs) }
-        }
-        .KwIn => {
-            let _ = bump(mut p)
-            let rhs = parse_add(mut p)?
-            Expr.Binary { op: .In, lhs: Box.new(move lhs), rhs: Box.new(move rhs) }
-        }
-        .KwHas => {
-            let _ = bump(mut p)
-            let attrs: Vec<str> = [parse_attr_name(mut p)?]
-            while peek_kind(p) == .Dot {
-                let _ = bump(mut p)
-                let seg = expect_ident(mut p)?
-                attrs.push(seg.text)
+priv fn parse_relation(src: str, mut p: Parser) -> Expr fails { ParseError } {
+    let lhs = parse_add(src, mut p)?
+    let result = if rel_binary_op(p.cur_kind) is .Some(op) {
+        advance(src, mut p)?
+        let rhs = parse_add(src, mut p)?
+        Expr.Binary { op, lhs: Box.new(move lhs), rhs: Box.new(move rhs) }
+    } else {
+        match p.cur_kind {
+            .KwHas => {
+                advance(src, mut p)?
+                let attrs: Vec<str> = [parse_attr_name(src, mut p)?]
+                while p.cur_kind == .Dot {
+                    advance(src, mut p)?
+                    let seg_sp = expect_any_ident_span(src, mut p)?
+                    let seg: view str = src[seg_sp.start..seg_sp.end]
+                    attrs.push(seg.to_owned())
+                }
+                Expr.Has { target: Box.new(move lhs), attrs: move attrs }
             }
-            Expr.Has { target: Box.new(move lhs), attrs: move attrs }
-        }
-        .KwLike => {
-            let _ = bump(mut p)
-            let pat_tok = expect(mut p, .StrLit)?
-            let pat = decode_pattern(pat_tok.text, pat_tok.span)?
-            Expr.Like { target: Box.new(move lhs), pattern: move pat }
-        }
-        .KwIs => {
-            let _ = bump(mut p)
-            let ty = parse_path(mut p)?
-            let in_ent: Option<Box<Expr>> = if peek_kind(p) == .KwIn {
-                let _ = bump(mut p)
-                .Some(Box.new(parse_add(mut p)?))
-            } else {
-                .None
+            .KwLike => {
+                advance(src, mut p)?
+                let pat_span = expect(src, mut p, .StrLit)?
+                let pat = decode_pattern_slice(src, pat_span.start + 1, pat_span.end - 1, pat_span)?
+                Expr.Like { target: Box.new(move lhs), pattern: move pat }
             }
-            Expr.Is { target: Box.new(move lhs), entity_type: move ty, in_entity: move in_ent }
+            .KwIs => {
+                advance(src, mut p)?
+                let ty = parse_path(src, mut p)?
+                let in_ent: Option<Box<Expr>> = if p.cur_kind == .KwIn {
+                    advance(src, mut p)?
+                    .Some(Box.new(parse_add(src, mut p)?))
+                } else {
+                    .None
+                }
+                Expr.Is { target: Box.new(move lhs), entity_type: move ty, in_entity: move in_ent }
+            }
+            _ => return lhs
         }
-        _ => return lhs
     }
 
     // Relations are non-associative in Cedar (e.g., `a < b < c` is a syntax error)
-    if is_relation_token(peek_kind(p)) {
+    if is_relation_token(p.cur_kind) {
         fail ParseError.new(
             .InvalidRelationChain,
-            peek_span(p),
+            p.cur_span,
             "relational operators cannot be chained without parentheses",
         )
     }
     result
 }
 
-priv fn parse_add(mut p: Parser) -> Expr fails { ParseError } {
-    let lhs = parse_mul(mut p)?
-    while peek_kind(p) is .Plus | .Minus {
-        let op = if bump(mut p).kind == .Plus { BinaryOp.Add } else { BinaryOp.Sub }
-        let rhs = parse_mul(mut p)?
+priv fn parse_add(src: str, mut p: Parser) -> Expr fails { ParseError } {
+    let lhs = parse_mul(src, mut p)?
+    while p.cur_kind is .Plus | .Minus {
+        let op = if p.cur_kind == .Plus { BinaryOp.Add } else { BinaryOp.Sub }
+        advance(src, mut p)?
+        let rhs = parse_mul(src, mut p)?
         lhs = .Binary { op, lhs: Box.new(move lhs), rhs: Box.new(move rhs) }
     }
     lhs
 }
 
-priv fn parse_mul(mut p: Parser) -> Expr fails { ParseError } {
-    let lhs = parse_unary(mut p)?
-    while peek_kind(p) == .Star {
-        let _ = bump(mut p)
-        let rhs = parse_unary(mut p)?
+priv fn parse_mul(src: str, mut p: Parser) -> Expr fails { ParseError } {
+    let lhs = parse_unary(src, mut p)?
+    while p.cur_kind == .Star {
+        advance(src, mut p)?
+        let rhs = parse_unary(src, mut p)?
         lhs = .Binary { op: .Mul, lhs: Box.new(move lhs), rhs: Box.new(move rhs) }
     }
     lhs
@@ -575,66 +640,96 @@ priv fn parse_positive_i64(text: str, span: Span) -> i64 fails { ParseError } {
     }
 }
 
-priv fn parse_unary(mut p: Parser) -> Expr fails { ParseError } {
-    if peek_kind(p) == .Bang {
-        let _ = bump(mut p)
-        let inner = parse_unary(mut p)?
+priv fn parse_unary(src: str, mut p: Parser) -> Expr fails { ParseError } {
+    if p.cur_kind == .Bang {
+        advance(src, mut p)?
+        let inner = parse_unary(src, mut p)?
         return .Unary { op: .Not, expr: Box.new(move inner) }
     }
-    if peek_kind(p) == .Minus {
-        let minus_tok = bump(mut p)
-        // Special case: `-9223372036854775808` (i64::MIN) is a valid Cedar integer literal
-        if peek_kind(p) == .IntLit && peek_text(p) == "9223372036854775808" {
-            let _ = bump(mut p)
-            return .IntLit(std.i64.MIN)
-        }
-        if peek_kind(p) == .IntLit {
-            let num_tok = bump(mut p)
-            let span = Span.merge(minus_tok.span, num_tok.span)
-            let v = parse_positive_i64(num_tok.text, span)?
+    if p.cur_kind == .Minus {
+        let minus_span = p.cur_span
+        advance(src, mut p)?
+        if p.cur_kind == .IntLit {
+            let num_span = p.cur_span
+            let num_text: view str = src[num_span.start..num_span.end]
+            advance(src, mut p)?
+            // Special case: `-9223372036854775808` (i64::MIN) is a valid Cedar integer literal
+            if num_text == "9223372036854775808" {
+                return .IntLit(std.i64.MIN)
+            }
+            let span = Span.merge(minus_span, num_span)
+            let v = parse_positive_i64(num_text, span)?
             return .IntLit(-v)
         }
-        let inner = parse_unary(mut p)?
+        let inner = parse_unary(src, mut p)?
         return .Unary { op: .Neg, expr: Box.new(move inner) }
     }
-    parse_member(mut p)?
+    parse_member(src, mut p)?
 }
 
-priv fn parse_arg_list(mut p: Parser) -> Vec<Expr> fails { ParseError } {
-    let _ = expect(mut p, .LParen)?
-    let args: Vec<Expr> = []
-    while peek_kind(p) != .RParen {
-        args.push(parse_expr_inner(mut p)?)
-        if peek_kind(p) == .Comma {
-            let _ = bump(mut p)
+priv fn parse_expr_list(src: str, mut p: Parser, close: TokenKind) -> Vec<Expr> fails { ParseError } {
+    if p.cur_kind == close {
+        advance(src, mut p)?
+        return []
+    }
+    let first = parse_expr_inner(src, mut p)?
+    if p.cur_kind != .Comma {
+        let _ = expect(src, mut p, close)?
+        return [move first]
+    }
+    advance(src, mut p)?
+    if p.cur_kind == close {
+        advance(src, mut p)?
+        return [move first]
+    }
+    let items = Vec.with_capacity<Expr>(4)
+    items.push(move first)
+    while p.cur_kind != close {
+        items.push(parse_expr_inner(src, mut p)?)
+        if p.cur_kind == .Comma {
+            advance(src, mut p)?
         } else {
             break
         }
     }
-    let _ = expect(mut p, .RParen)?
-    args
+    let _ = expect(src, mut p, close)?
+    items
 }
 
-priv fn parse_member(mut p: Parser) -> Expr fails { ParseError } {
-    let expr = parse_primary(mut p)?
+priv fn parse_arg_list(src: str, mut p: Parser) -> Vec<Expr> fails { ParseError } {
+    let _ = expect(src, mut p, .LParen)?
+    parse_expr_list(src, mut p, .RParen)?
+}
+
+priv fn parse_member(src: str, mut p: Parser) -> Expr fails { ParseError } {
+    let expr = parse_primary(src, mut p)?
     loop {
-        if peek_kind(p) == .Dot {
-            let _ = bump(mut p)
-            let field = expect_ident(mut p)?
-            if peek_kind(p) == .LParen {
-                let args = parse_arg_list(mut p)?
+        if p.cur_kind == .Dot {
+            advance(src, mut p)?
+            let field_kind = p.cur_kind
+            let field_span = expect_any_ident_span(src, mut p)?
+            let field: view str = src[field_span.start..field_span.end]
+            if p.cur_kind == .LParen {
+                if field_kind != .Ident {
+                    fail ParseError.new(
+                        .UnexpectedToken,
+                        field_span,
+                        "reserved keyword `$field` cannot be used as a method name",
+                    )
+                }
+                let args = parse_arg_list(src, mut p)?
                 expr = .MethodCall {
                     receiver: Box.new(move expr),
-                    method: field.text,
+                    method: field.to_owned(),
                     args: move args,
                 }
             } else {
-                expr = .GetAttr { target: Box.new(move expr), attr: field.text }
+                expr = .GetAttr { target: Box.new(move expr), attr: field.to_owned() }
             }
-        } else if peek_kind(p) == .LBracket {
-            let _ = bump(mut p)
-            let key = expect_string(mut p)?
-            let _ = expect(mut p, .RBracket)?
+        } else if p.cur_kind == .LBracket {
+            advance(src, mut p)?
+            let key = expect_string(src, mut p)?
+            let _ = expect(src, mut p, .RBracket)?
             expr = .GetAttr { target: Box.new(move expr), attr: key }
         } else {
             break
@@ -643,96 +738,83 @@ priv fn parse_member(mut p: Parser) -> Expr fails { ParseError } {
     expr
 }
 
-priv fn parse_primary(mut p: Parser) -> Expr fails { ParseError } {
-    match peek_kind(p) {
+priv fn parse_primary(src: str, mut p: Parser) -> Expr fails { ParseError } {
+    match p.cur_kind {
         .KwTrue => {
-            let _ = bump(mut p)
+            advance(src, mut p)?
             .BoolLit(true)
         }
         .KwFalse => {
-            let _ = bump(mut p)
+            advance(src, mut p)?
             .BoolLit(false)
         }
         .IntLit => {
-            let tok = bump(mut p)
-            .IntLit(parse_positive_i64(tok.text, tok.span)?)
+            let sp = p.cur_span
+            let text: view str = src[sp.start..sp.end]
+            advance(src, mut p)?
+            .IntLit(parse_positive_i64(text, sp)?)
         }
         .StrLit => {
-            let s = expect_string(mut p)?
+            let s = expect_string(src, mut p)?
             .StrLit(move s)
         }
         .Question => {
-            let q = bump(mut p)
-            let name = expect_ident(mut p)?
-            if name.text == "principal" {
-                .Slot(.Principal)
-            } else if name.text == "resource" {
-                .Slot(.Resource)
-            } else {
-                fail ParseError.new(
-                    .InvalidScope,
-                    Span.merge(q.span, name.span),
-                    "unknown template slot `?${name.text}`",
-                )
-            }
+            let (slot, _) = parse_slot_any(src, mut p)?
+            .Slot(slot)
         }
         .LParen => {
-            let _ = bump(mut p)
-            let inner = parse_expr_inner(mut p)?
-            let _ = expect(mut p, .RParen)?
+            advance(src, mut p)?
+            let inner = parse_expr_inner(src, mut p)?
+            let _ = expect(src, mut p, .RParen)?
             inner
         }
         .LBracket => {
-            let _ = bump(mut p)
-            let items: Vec<Expr> = []
-            while peek_kind(p) != .RBracket {
-                items.push(parse_expr_inner(mut p)?)
-                if peek_kind(p) == .Comma {
-                    let _ = bump(mut p)
-                } else {
-                    break
-                }
-            }
-            let _ = expect(mut p, .RBracket)?
-            .Set(move items)
+            advance(src, mut p)?
+            .Set(parse_expr_list(src, mut p, .RBracket)?)
         }
         .LBrace => {
-            let _ = bump(mut p)
+            advance(src, mut p)?
             let entries: Vec<RecordEntry> = []
-            while peek_kind(p) != .RBrace {
-                let key = parse_attr_name(mut p)?
-                let _ = expect(mut p, .Colon)?
-                let val = parse_expr_inner(mut p)?
+            while p.cur_kind != .RBrace {
+                let key = parse_attr_name(src, mut p)?
+                let _ = expect(src, mut p, .Colon)?
+                let val = parse_expr_inner(src, mut p)?
                 entries.push(RecordEntry { key, value: move val })
-                if peek_kind(p) == .Comma {
-                    let _ = bump(mut p)
+                if p.cur_kind == .Comma {
+                    advance(src, mut p)?
                 } else {
                     break
                 }
             }
-            let _ = expect(mut p, .RBrace)?
+            let _ = expect(src, mut p, .RBrace)?
             .Record(move entries)
         }
         .Ident => {
-            let start_span = peek_span(p)
-            let path = parse_path(mut p)?
+            let start_span = p.cur_span
+            let next_k = peek_next_kind(src, mut p)?
+            if next_k != .ColonColon && next_k != .LParen {
+                let word: view str = src[start_span.start..start_span.end]
+                if word == "principal" { advance(src, mut p)?; return .Var(.Principal) }
+                if word == "action" { advance(src, mut p)?; return .Var(.Action) }
+                if word == "resource" { advance(src, mut p)?; return .Var(.Resource) }
+                if word == "context" { advance(src, mut p)?; return .Var(.Context) }
+                fail ParseError.new(
+                    .UnexpectedToken,
+                    start_span,
+                    "unexpected identifier `$word`; expected variable, entity UID, or function call",
+                )
+            }
+            let path = parse_path(src, mut p)?
             // Entity UID: Path::"id"
-            if peek_kind(p) == .ColonColon {
-                let _ = bump(mut p)
-                let id = expect_string(mut p)?
+            if p.cur_kind == .ColonColon {
+                advance(src, mut p)?
+                let id = expect_string(src, mut p)?
                 return .EntityUid(EntityUid { entity_type: move path, id })
             }
             // Extension function call: Path(args...)
-            if peek_kind(p) == .LParen {
-                let args = parse_arg_list(mut p)?
+            if p.cur_kind == .LParen {
+                let args = parse_arg_list(src, mut p)?
                 return .Call { func: move path, args: move args }
-            }
-            // Bare variable: principal, action, resource, context
-            if path.namespaces.is_empty() {
-                if path.basename == "principal" { return .Var(.Principal) }
-                if path.basename == "action" { return .Var(.Action) }
-                if path.basename == "resource" { return .Var(.Resource) }
-                if path.basename == "context" { return .Var(.Context) }
             }
             fail ParseError.new(
                 .UnexpectedToken,
@@ -740,56 +822,57 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { ParseError } {
                 "unexpected identifier `${path.basename}`; expected variable, entity UID, or function call",
             )
         }
-        _ => {
-            let got = peek_kind(p)
-            let span = peek_span(p)
-            fail ParseError.new(
-                if got == .Eof { ErrorKind.UnexpectedEof } else { ErrorKind.UnexpectedToken },
-                span,
-                "expected expression, found ${got.describe()}",
-            )
-        }
+        _ => fail err_expected("expression", p.cur_kind, p.cur_span)
     }
 }
 
-priv fn parse_policy_inner(mut p: Parser) -> Policy fails { ParseError } {
-    let start_span = peek_span(p)
-    let annotations = parse_annotations(mut p)?
-    let eff_tok = expect_ident(mut p)?
-    let effect = if eff_tok.text == "permit" {
+priv fn parse_policy_inner(src: str, mut p: Parser) -> Policy fails { ParseError } {
+    let start_span = p.cur_span
+    let annotations = parse_annotations(src, mut p)?
+    let eff_span = expect_ident_span(src, mut p)?
+    let eff_text: view str = src[eff_span.start..eff_span.end]
+    let effect = if eff_text == "permit" {
         Effect.Permit
-    } else if eff_tok.text == "forbid" {
+    } else if eff_text == "forbid" {
         Effect.Forbid
     } else {
         fail ParseError.new(
             .UnexpectedToken,
-            eff_tok.span,
-            "expected `permit` or `forbid`, found `${eff_tok.text}`",
+            eff_span,
+            "expected `permit` or `forbid`, found `$eff_text`",
         )
     }
 
-    let _ = expect(mut p, .LParen)?
-    let principal = parse_principal_scope(mut p)?
-    let _ = expect(mut p, .Comma)?
-    let action = parse_action_scope(mut p)?
-    let _ = expect(mut p, .Comma)?
-    let resource = parse_resource_scope(mut p)?
-    if peek_kind(p) == .Comma {
-        let _ = bump(mut p)
+    let _ = expect(src, mut p, .LParen)?
+    let principal = parse_principal_scope(src, mut p)?
+    let _ = expect(src, mut p, .Comma)?
+    let action = parse_action_scope(src, mut p)?
+    let _ = expect(src, mut p, .Comma)?
+    let resource = parse_resource_scope(src, mut p)?
+    if p.cur_kind == .Comma {
+        advance(src, mut p)?
     }
-    let _ = expect(mut p, .RParen)?
+    let _ = expect(src, mut p, .RParen)?
 
     let conditions: Vec<Condition> = []
-    while peek_kind(p) == .Ident && (peek_text(p) == "when" || peek_text(p) == "unless") {
-        let kw = bump(mut p)
-        let kind = if kw.text == "when" { ConditionKind.When } else { ConditionKind.Unless }
-        let _ = expect(mut p, .LBrace)?
-        let body = parse_expr_inner(mut p)?
-        let rb = expect(mut p, .RBrace)?
-        conditions.push(Condition { kind, body: move body, span: Span.merge(kw.span, rb.span) })
+    while p.cur_kind == .Ident {
+        let w: view str = peek_text(src, p)
+        let kind = if w == "when" {
+            ConditionKind.When
+        } else if w == "unless" {
+            ConditionKind.Unless
+        } else {
+            break
+        }
+        let kw_span = p.cur_span
+        advance(src, mut p)?
+        let _ = expect(src, mut p, .LBrace)?
+        let body = parse_expr_inner(src, mut p)?
+        let rb_span = expect(src, mut p, .RBrace)?
+        conditions.push(Condition { kind, body: move body, span: Span.merge(kw_span, rb_span) })
     }
 
-    let semi = expect(mut p, .Semi)?
+    let semi_span = expect(src, mut p, .Semi)?
     Policy {
         annotations: move annotations,
         effect,
@@ -797,47 +880,36 @@ priv fn parse_policy_inner(mut p: Parser) -> Policy fails { ParseError } {
         action: move action,
         resource: move resource,
         conditions: move conditions,
-        span: Span.merge(start_span, semi.span),
+        span: Span.merge(start_span, semi_span),
     }
 }
 
 /// Parse a complete Cedar `.cedar` source string containing zero or more policies.
 pub fn parse_policy_set(src: str) -> PolicySet fails { ParseError } {
-    let tokens = lex(src)?
-    let p = Parser { tokens: move tokens, pos: 0 }
+    let p = parser_new(src)?
     let policies: Vec<Policy> = []
-    while peek_kind(p) != .Eof {
-        policies.push(parse_policy_inner(mut p)?)
+    while p.cur_kind != .Eof {
+        policies.push(parse_policy_inner(src, mut p)?)
     }
     PolicySet { policies: move policies }
 }
 
 /// Parse exactly one Cedar policy from `src`.
 pub fn parse_policy(src: str) -> Policy fails { ParseError } {
-    let tokens = lex(src)?
-    let p = Parser { tokens: move tokens, pos: 0 }
-    let policy = parse_policy_inner(mut p)?
-    if peek_kind(p) != .Eof {
-        fail ParseError.new(
-            .UnexpectedToken,
-            peek_span(p),
-            "expected end of input after policy, found ${peek_kind(p).describe()}",
-        )
+    let p = parser_new(src)?
+    let policy = parse_policy_inner(src, mut p)?
+    if p.cur_kind != .Eof {
+        fail err_expected("end of input after policy", p.cur_kind, p.cur_span)
     }
     policy
 }
 
 /// Parse a standalone Cedar expression from `src`.
 pub fn parse_expr(src: str) -> Expr fails { ParseError } {
-    let tokens = lex(src)?
-    let p = Parser { tokens: move tokens, pos: 0 }
-    let expr = parse_expr_inner(mut p)?
-    if peek_kind(p) != .Eof {
-        fail ParseError.new(
-            .UnexpectedToken,
-            peek_span(p),
-            "expected end of input after expression, found ${peek_kind(p).describe()}",
-        )
+    let p = parser_new(src)?
+    let expr = parse_expr_inner(src, mut p)?
+    if p.cur_kind != .Eof {
+        fail err_expected("end of input after expression", p.cur_kind, p.cur_span)
     }
     expr
 }

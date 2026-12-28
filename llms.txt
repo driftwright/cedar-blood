@@ -1,0 +1,103 @@
+# cedar-blood
+
+> Pure-Blood implementation of the Cedar 4.x policy and authorization language with a zero-capability core (`pkg/cedar`, `caps: []`), agent-first CLI (`cedar-cli` with universal `--json`, actionable `fix_hint`s, and deterministic exit codes `0`–`4`), stdio MCP server (`cedar-mcp`), freestanding zero-import WebAssembly (`cedar.wasm`), and native C-ABI shared library (`cedar.ffi`).
+
+Capability boundaries are enforced statically by the Blood compiler (`toolchain: "0.0.23"`): `pkg/cedar`, `apps/cedar-wasm`, and `pkg/cedar-ffi` have `caps: []`; `apps/cedar-mcp` has `caps: [.Stdio]`; `apps/cedar-cli` has `caps: [.Fs, .Env, .Stdio]`.
+
+## Docs
+
+- [README.md](README.md): Project overview, agent quick-links, capability table, build/test commands, and M1–M6 roadmap.
+- [AGENTS.md](AGENTS.md): Repository rules for coding agents (capability ceilings, Blood v0.0.23 conventions, inner loop & finish gate, architectural invariants).
+- [skills/cedar-blood/SKILL.md](skills/cedar-blood/SKILL.md): Installable Agent Skill for editing, validating, diffing, verifying, and embedding Cedar policies with `cedar-blood`.
+- [docs/agent-guide.md](docs/agent-guide.md): End-to-end agent workflows (safe policy-edit loop, `cedar-mcp` JSON-RPC integration, formal regression gating, partial evaluation, and Blood/WASM/Python ctypes embedding).
+- [docs/architecture.md](docs/architecture.md): Capability isolation diagram, M1–M6 module map, Cedar evaluation & partial-eval semantics, WASM/C-ABI calling conventions, and testing strategy.
+- [pkg/cedar-ffi/README.md](pkg/cedar-ffi/README.md): Native C-ABI build guide, generated `cedar_ffi.h` prototypes, trap handling, and Python `ctypes` example.
+
+## Packages & Targets
+
+- [workspace.blood](workspace.blood): Blood workspace manifest (toolchain `0.0.23`).
+- [pkg/cedar/package.blood](pkg/cedar/package.blood): Core Cedar library (`cedar`, `caps: []`, zero FFI, zero external deps).
+- [apps/cedar-cli/main.blood](apps/cedar-cli/main.blood): Native CLI (`cedar.cli`, `caps: [.Fs, .Env, .Stdio]`) supporting `check`, `eval`, `diff`, `partial`, `verify`, `fmt`, `schema`, `ast` with `--json` and `-` stdin.
+- [apps/cedar-mcp/main.blood](apps/cedar-mcp/main.blood): Stdio JSON-RPC 2.0 / MCP server (`cedar.mcp`, `caps: [.Stdio]`, `cedar-blood-mcp` `0.1.0`).
+- [apps/cedar-wasm/main.blood](apps/cedar-wasm/main.blood): Freestanding `wasm32-unknown-unknown` `cdylib` (`cedar.wasm`, `caps: []`, 0 host imports).
+- [pkg/cedar-ffi/main.blood](pkg/cedar-ffi/main.blood): Native C-ABI shared library (`cedar.ffi`, `caps: []`, `--emit-header`).
+- [web/index.html](web/index.html): Zero-dependency interactive browser playground backed by `web/cedar.wasm`.
+
+## Examples
+
+- [examples/photoflash.cedar](examples/photoflash.cedar): Cedar 4.x policy set with `@id`/`@advice`, `permit`/`forbid`, `is ... in`, `has`, `like`, `ip(...)`, and `decimal(...)`.
+- [examples/photoflash.cedarschema](examples/photoflash.cedarschema): Matching `.cedarschema` with namespaces, entities, actions, and `appliesTo`.
+- [examples/photoflash.entities.json](examples/photoflash.entities.json): Cedar JSON entity store for PhotoFlash.
+- [examples/photoflash.request.json](examples/photoflash.request.json): Sample authorization request JSON.
+
+## Core Modules (`pkg/cedar`)
+
+- [pkg/cedar/token.blood](pkg/cedar/token.blood): Token types and `TokenKind.describe`.
+- [pkg/cedar/error.blood](pkg/cedar/error.blood): `Span`, `LineCol`, `ErrorKind`, `ParseError`, `line_col`, `format_error`.
+- [pkg/cedar/lexer.blood](pkg/cedar/lexer.blood): Cedar 4.x lexer (`lex`).
+- [pkg/cedar/ast.blood](pkg/cedar/ast.blood): `PolicySet`, `Policy`, `Expr`, `EntityUid`, `Path`, `PatternElem`, constraints, and operators.
+- [pkg/cedar/parser.blood](pkg/cedar/parser.blood): Recursive-descent parser (`parse_policy_set`, `parse_policy`, `parse_expr`, `decode_string`, `decode_pattern`).
+- [pkg/cedar/format.blood](pkg/cedar/format.blood): Canonical idempotent formatter (`format_policy_set`, `format_policy`, `format_expr`).
+- [pkg/cedar/value.blood](pkg/cedar/value.blood): Runtime `Value`, `ValueEntry`, `value_eq`, `value_record_get`, `value_set_from`, polynomial-time `match_like`.
+- [pkg/cedar/entity.blood](pkg/cedar/entity.blood): `Entity`, cycle-safe `EntityStore` (`is_in`, `insert`, `get_view`), `Request`.
+- [pkg/cedar/ipaddr.blood](pkg/cedar/ipaddr.blood): Pure-Blood IPv4/IPv6 CIDR `IpAddr` extension (`ip(...)`).
+- [pkg/cedar/decimal.blood](pkg/cedar/decimal.blood): Pure-Blood 4-decimal fixed-point `Decimal` extension (`decimal(...)`).
+- [pkg/cedar/eval.blood](pkg/cedar/eval.blood): Default-deny / forbid-overrides-permit evaluator (`authorize`, `eval_expr`, `AuthResponse`, `PolicyTrace`, `EvalError`).
+- [pkg/cedar/json.blood](pkg/cedar/json.blood): Cedar JSON loader (`parse_entities_json`, `parse_request_json`, `parse_entity_uid_str`) and response formatters (`format_response_json`, `format_response_explain`).
+- [pkg/cedar/schema.blood](pkg/cedar/schema.blood): `.cedarschema` parser (`parse_schema`, `Schema`).
+- [pkg/cedar/lint.blood](pkg/cedar/lint.blood): Static linter (`lint_policies`) and schema validator (`validate_policies`) with 9 `LintCode` diagnostics.
+- [pkg/cedar/partial.blood](pkg/cedar/partial.blood): Error-sound partial evaluator (`partial_authorize`, `partial_eval_policy`, `partial_eval_expr`, `value_to_expr`).
+- [pkg/cedar/analyze.blood](pkg/cedar/analyze.blood): Finite-domain analyzer (`AnalysisDomain`, `verify_never_allow`, `verify_must_allow`, `find_shadowed_permits`, `diff_policy_sets`, `PolicyDiffReport`).
+
+## Machine-Readable Quick Reference
+
+### CLI (`cedar-cli`)
+
+`--json` works before or after any subcommand (single-line JSON on `stdout`, envelope `{"schema_version":1,"ok":<bool>,"command":"<cmd>","exit_code":<0|1|2|3|4>,...}`, `ok === (exit_code == 0)`). `-` reads stdin (up to 16 MiB).
+
+```text
+cedar-cli check   <file.cedar|-> [--schema <file.cedarschema>] [--json]
+cedar-cli eval    <file.cedar|-> --entities <ent.json> --request <req.json> [--explain|--json]
+cedar-cli diff    <old.cedar> <new.cedar> --entities <ent.json> --action <Uid> [--action ...] [--json]
+cedar-cli partial <file.cedar|-> --entities <ent.json> [--principal <Uid>] [--action <Uid>] [--resource <Uid>] [--json]
+cedar-cli verify  <file.cedar|-> --entities <ent.json> --action <Uid> [--action ...] (--never-allow|--must-allow) [--principal-type <Path>] [--principal <Uid>] [--resource-type <Path>] [--resource <Uid>] [--json]
+cedar-cli fmt     <file.cedar|-> [--check] [--json]
+cedar-cli schema  <file.cedarschema|-> [--json]
+cedar-cli ast     <file.cedar|-> [--json]
+```
+
+Exit codes: `0` ok/Allow/Proved/no-escalation/formatted; `1` parse/schema/lint-error/JSON/I/O error; `2` CLI usage error; `3` `eval` Deny; `4` `diff` escalation (`newly_allowed_count > 0`) / `verify` Violated / `fmt --check` dirty.
+JSON fields: `check` (`policy_count`, `schema_validated`, `error_count`, `warning_count`, `findings[].fix_hint`), `eval` (`decision`, `determining_policies`, `errors`, `traces`), `diff` (`status`, `total_checked`, `unchanged_allow`, `unchanged_deny`, `newly_allowed_count`, `newly_denied_count`, `newly_allowed`, `newly_denied`), `partial` (`decision`, `satisfied_permits`, `satisfied_forbids`, `residual_count`, `residual_cedar`, `errors`), `verify` (`property`, `verdict`, `checked`, `counterexample`, `determining_policies`), `fmt` (`changed`, `formatted`), `schema` (`namespaces`, `entity_types`, `actions`, `common_types`), `ast` (`policy_count`, `ast`), error (`error: { kind, message, fix_hint, [line, col, start, end] }`).
+
+### MCP Server (`cedar-mcp`, stdio JSON-RPC 2.0, `protocolVersion: "2024-11-05"`)
+
+- `cedar_fmt(policy)` -> canonical Cedar text
+- `cedar_check(policy, [schema])` -> lint/schema findings + summary
+- `cedar_eval(policy, entities, request, [format: "explain"|"json"])` -> decision trace or JSON
+- `cedar_partial_eval(policy, entities, [principal], [action], [resource])` -> `ALLOW|DENY|RESIDUAL` + residual Cedar
+- `cedar_diff(old_policy, new_policy, entities, actions: string[])` -> exhaustive diff report
+
+### WASM (`cedar.wasm`) & C-ABI (`cedar.ffi`)
+
+All exports take `(ptr, len)` byte slices and caller-owned `(out_ptr, out_cap) -> i32`: `>= 0` bytes written, `-1` buffer too small, `< -1` `-len` error diagnostic written.
+- WASM (`0` imports + `memory`, `blood_alloc`, `blood_free`): `cedar_fmt`, `cedar_check`, `cedar_ast`, `cedar_eval`.
+- C-ABI (`cedar_ffi.h` + `blood_last_trap_code`, `blood_last_trap_msg`, `blood_thread_enter`, `blood_thread_leave`): `cedar_ffi_version`, `cedar_ffi_fmt`, `cedar_ffi_check`, `cedar_ffi_eval_explain`, `cedar_ffi_eval_json`.
+
+### Core `pkg/cedar` Public API (`caps: []`)
+
+```text
+lex(str)->Vec<Token> | parse_expr(str)->Expr | parse_policy(str)->Policy | parse_policy_set(str)->PolicySet [fails ParseError]
+format_expr(Expr)->str | format_policy(Policy)->str | format_policy_set(PolicySet)->str | line_col(str,u64)->LineCol | format_error(str,ParseError)->str
+EntityStore.{new(), insert(mut, move Entity), get_view(EntityUid)->Option<view Entity>, is_in(EntityUid, EntityUid)->bool}
+eval_expr(Expr, EntityStore, Request)->Value [fails EvalError] | authorize(PolicySet, EntityStore, Request)->AuthResponse
+parse_entities_json(str)->EntityStore | parse_request_json(str)->Request | parse_entity_uid_str(str)->EntityUid [fails JsonError]
+format_response_json(AuthResponse)->str | format_response_explain(PolicySet, AuthResponse)->str
+IpAddr.{parse, to_canonical, is_ipv4, is_ipv6, is_loopback, is_multicast, is_in_range} | Decimal.{parse, to_canonical, less_than, less_than_or_equal, greater_than, greater_than_or_equal}
+parse_schema(str)->Schema [fails ParseError] | Schema.{has_entity_type(Path), has_action(EntityUid)}
+lint_policies(PolicySet)->Vec<LintFinding> | validate_policies(PolicySet, Schema)->Vec<LintFinding>
+partial_eval_expr(Expr, EntityStore, PartialRequest)->PartialValue [fails EvalError] | partial_eval_policy(Policy, EntityStore, PartialRequest)->PartialPolicyOutcome | partial_authorize(PolicySet, EntityStore, PartialRequest)->PartialResponse | value_to_expr(Value)->Option<Expr>
+AnalysisDomain.from_store(EntityStore, Vec<EntityUid>, Vec<Vec<ValueEntry>>)->AnalysisDomain | RequestFilter.any()->RequestFilter
+verify_never_allow / verify_must_allow (PolicySet, AnalysisDomain, RequestFilter)->InvariantVerdict | find_shadowed_permits(PolicySet, AnalysisDomain)->Vec<u64>
+diff_policy_sets(PolicySet, PolicySet, AnalysisDomain)->PolicyDiffReport | format_diff_report(PolicyDiffReport)->str
+PolicyDiffReport.{is_equivalent, is_no_more_permissive, is_strictly_more_restrictive}->bool
+```

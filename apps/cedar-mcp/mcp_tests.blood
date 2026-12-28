@@ -1,0 +1,401 @@
+namespace cedar.mcp
+
+priv fn test_parse_json(s: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(s)?
+}
+
+priv fn test_obj_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = v else { return .None }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        if keys.get(i) == key {
+            return .Some(values.get(i).clone())
+        }
+    }
+    .None
+}
+
+priv fn test_str_field(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(val) = test_obj_field(v, key) else { return .None }
+    let .Str { value } = val else { return .None }
+    .Some(value.clone())
+}
+
+priv fn test_bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(val) = test_obj_field(v, key) else { return .None }
+    let .Bool { value } = val else { return .None }
+    .Some(value)
+}
+
+priv fn test_i64_field(v: std.json.Value, key: str) -> Option<i64> {
+    let .Some(val) = test_obj_field(v, key) else { return .None }
+    val.as_i64()
+}
+
+priv fn test_extract_tool_text(resp_json: str) -> (str, bool) fails { std.json.Bad } {
+    let root = test_parse_json(resp_json)?
+    let .Some(result) = test_obj_field(root, "result") else { return ("", true) }
+    let is_err = test_bool_field(result, "isError") ?? true
+    let .Some(content) = test_obj_field(result, "content") else { return ("", is_err) }
+    let .List { items } = content else { return ("", is_err) }
+    if items.len() == 0 {
+        return ("", is_err)
+    }
+    let text = test_str_field(items.get(0), "text") ?? ""
+    (text, is_err)
+}
+
+priv fn test_build_tool_call(id: i64, name: str, args_json: str) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_i64("id", id)
+    w.field_str("method", "tools/call")
+    w.key("params")
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_raw("arguments", args_json)?
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+test "mcp initialize handshake" {
+    let req = """
+    {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"0.1"}}}
+    """
+    let .Some(resp_str) = handle_message(req) else { assert false; return }
+    let root = test_parse_json(resp_str)?
+    assert test_str_field(root, "jsonrpc") == .Some("2.0")
+    assert test_i64_field(root, "id") == .Some(1)
+    let .Some(result) = test_obj_field(root, "result") else { assert false; return }
+    assert test_str_field(result, "protocolVersion") == .Some("2024-11-05")
+    let .Some(caps) = test_obj_field(result, "capabilities") else { assert false; return }
+    assert test_obj_field(caps, "tools") is .Some(_)
+    let .Some(info) = test_obj_field(result, "serverInfo") else { assert false; return }
+    assert test_str_field(info, "name") == .Some("cedar-blood-mcp")
+    assert test_str_field(info, "version") == .Some("0.1.0")
+}
+
+test "mcp notifications/initialized returns no response" {
+    let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    assert handle_message(notif) is .None
+    assert handle_message("   \n  ") is .None
+}
+
+test "mcp ping returns empty result object" {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":\"ping-1\",\"method\":\"ping\"}"
+    let .Some(resp_str) = handle_message(req) else { assert false; return }
+    let root = test_parse_json(resp_str)?
+    assert test_str_field(root, "id") == .Some("ping-1")
+    let .Some(result) = test_obj_field(root, "result") else { assert false; return }
+    let .Object { keys, .. } = result else { assert false; return }
+    assert keys.len() == 0
+}
+
+test "mcp tools/list exposes all 5 cedar tools with schemas" {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
+    let .Some(resp_str) = handle_message(req) else { assert false; return }
+    let root = test_parse_json(resp_str)?
+    let .Some(result) = test_obj_field(root, "result") else { assert false; return }
+    let .Some(tools_val) = test_obj_field(result, "tools") else { assert false; return }
+    let .List { items } = tools_val else { assert false; return }
+    assert items.len() == 5
+
+    let expected: Vec<str> = [
+        "cedar_fmt",
+        "cedar_check",
+        "cedar_eval",
+        "cedar_partial_eval",
+        "cedar_diff",
+    ]
+    for i in 0..expected.len() {
+        let tool = items.get(i)
+        assert test_str_field(tool, "name") == .Some(expected[i].clone())
+        assert test_str_field(tool, "description") is .Some(_)
+        let .Some(schema) = test_obj_field(tool, "inputSchema") else { assert false; return }
+        assert test_str_field(schema, "type") == .Some("object")
+        assert test_obj_field(schema, "properties") is .Some(_)
+        assert test_obj_field(schema, "required") is .Some(_)
+    }
+}
+
+test "mcp tool cedar_fmt formats valid policy and reports syntax errors" {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("policy", "permit(principal==User::\"alice\",action==Action::\"view\",resource);")
+    w.end_object()
+    let req = test_build_tool_call(10, "cedar_fmt", w.finish())?
+    let .Some(resp_str) = handle_message(req) else { assert false; return }
+    let (text, is_err) = test_extract_tool_text(resp_str)?
+    assert !is_err
+    assert text.contains("permit (\n")
+    assert text.contains("principal == User::\"alice\"")
+    assert text.contains("action == Action::\"view\"")
+
+    // Malformed Cedar policy produces isError: true
+    let w2 = std.json.Writer.new()
+    w2.begin_object()
+    w2.field_str("policy", "permit(principal == ;")
+    w2.end_object()
+    let req2 = test_build_tool_call(11, "cedar_fmt", w2.finish())?
+    let .Some(resp_str2) = handle_message(req2) else { assert false; return }
+    let (text2, is_err2) = test_extract_tool_text(resp_str2)?
+    assert is_err2
+    assert text2.contains("error at")
+}
+
+test "mcp tool cedar_check without schema and with schema" {
+    // 1. Without schema: clean policy passes
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("policy", "permit(principal == User::\"alice\", action == Action::\"view\", resource);")
+    w.end_object()
+    let req = test_build_tool_call(20, "cedar_check", w.finish())?
+    let .Some(resp_str) = handle_message(req) else { assert false; return }
+    let (text, is_err) = test_extract_tool_text(resp_str)?
+    assert !is_err
+    assert text.contains("ok: 1 policy(s) checked")
+
+    // 2. Without schema: lint warning (`when { false }`) still ok with warning
+    let w_warn = std.json.Writer.new()
+    w_warn.begin_object()
+    w_warn.field_str("policy", "permit(principal, action, resource) when { false };")
+    w_warn.end_object()
+    let req_warn = test_build_tool_call(21, "cedar_check", w_warn.finish())?
+    let .Some(resp_warn) = handle_message(req_warn) else { assert false; return }
+    let (text_warn, is_err_warn) = test_extract_tool_text(resp_warn)?
+    assert !is_err_warn
+    assert text_warn.contains("AlwaysFalseCondition")
+
+    // 3. With schema: valid policy passes schema validation
+    let schema = "entity User;\nentity Photo;\naction \"view\" appliesTo { principal: [User], resource: [Photo] };\n"
+    let w_ok = std.json.Writer.new()
+    w_ok.begin_object()
+    w_ok.field_str("policy", "permit(principal is User, action == Action::\"view\", resource is Photo);")
+    w_ok.field_str("schema", schema)
+    w_ok.end_object()
+    let req_ok = test_build_tool_call(22, "cedar_check", w_ok.finish())?
+    let .Some(resp_ok) = handle_message(req_ok) else { assert false; return }
+    let (text_ok, is_err_ok) = test_extract_tool_text(resp_ok)?
+    assert !is_err_ok
+    assert text_ok.contains("ok: 1 policy(s) checked")
+
+    // 4. With schema: unknown entity type fails with isError: true
+    let w_bad = std.json.Writer.new()
+    w_bad.begin_object()
+    w_bad.field_str("policy", "permit(principal is Ghost, action == Action::\"view\", resource is Photo);")
+    w_bad.field_str("schema", schema)
+    w_bad.end_object()
+    let req_bad = test_build_tool_call(23, "cedar_check", w_bad.finish())?
+    let .Some(resp_bad) = handle_message(req_bad) else { assert false; return }
+    let (text_bad, is_err_bad) = test_extract_tool_text(resp_bad)?
+    assert is_err_bad
+    assert text_bad.contains("UnknownEntityType")
+}
+
+test "mcp tool cedar_eval supports explain and json formats" {
+    let policy = """
+    @id("allow-alice")
+    permit(principal == User::"alice", action == Action::"view", resource == Photo::"p1");
+    """
+    let entities = "[{\"uid\":\"User::\\\"alice\\\"\",\"attrs\":{},\"parents\":[]},{\"uid\":\"Photo::\\\"p1\\\"\",\"attrs\":{},\"parents\":[]}]"
+    let request = "{\"principal\":\"User::\\\"alice\\\"\",\"action\":\"Action::\\\"view\\\"\",\"resource\":\"Photo::\\\"p1\\\"\"}"
+
+    // Default explain format
+    let w1 = std.json.Writer.new()
+    w1.begin_object()
+    w1.field_str("policy", policy)
+    w1.field_str("entities", entities)
+    w1.field_str("request", request)
+    w1.end_object()
+    let req1 = test_build_tool_call(30, "cedar_eval", w1.finish())?
+    let .Some(resp1) = handle_message(req1) else { assert false; return }
+    let (text1, is_err1) = test_extract_tool_text(resp1)?
+    assert !is_err1
+    assert text1.contains("Decision: ALLOW")
+    assert text1.contains("allow-alice")
+
+    // JSON format
+    let w2 = std.json.Writer.new()
+    w2.begin_object()
+    w2.field_str("policy", policy)
+    w2.field_str("entities", entities)
+    w2.field_str("request", request)
+    w2.field_str("format", "json")
+    w2.end_object()
+    let req2 = test_build_tool_call(31, "cedar_eval", w2.finish())?
+    let .Some(resp2) = handle_message(req2) else { assert false; return }
+    let (text2, is_err2) = test_extract_tool_text(resp2)?
+    assert !is_err2
+    let eval_json = test_parse_json(text2)?
+    assert test_str_field(eval_json, "decision") == .Some("Allow")
+    // Deny decision is still a valid tool result (isError: false)
+    let deny_req = "{\"principal\":\"User::\\\"bob\\\"\",\"action\":\"Action::\\\"view\\\"\",\"resource\":\"Photo::\\\"p1\\\"\"}"
+    let w3 = std.json.Writer.new()
+    w3.begin_object()
+    w3.field_str("policy", policy)
+    w3.field_str("entities", entities)
+    w3.field_str("request", deny_req)
+    w3.end_object()
+    let req3 = test_build_tool_call(32, "cedar_eval", w3.finish())?
+    let .Some(resp3) = handle_message(req3) else { assert false; return }
+    let (text3, is_err3) = test_extract_tool_text(resp3)?
+    assert !is_err3
+    assert text3.contains("Decision: DENY")
+}
+
+test "mcp tool cedar_partial_eval produces residual policy and concrete decision" {
+    let policy = """
+    permit(principal == User::"alice", action == Action::"view", resource)
+    when { principal.active && resource.owner == principal };
+    """
+    let entities = "[{\"uid\":\"User::\\\"alice\\\"\",\"attrs\":{\"active\":true},\"parents\":[]}]"
+
+    // Partial request: principal & action known, resource unknown -> RESIDUAL
+    let w1 = std.json.Writer.new()
+    w1.begin_object()
+    w1.field_str("policy", policy)
+    w1.field_str("entities", entities)
+    w1.field_str("principal", "User::\"alice\"")
+    w1.field_str("action", "Action::\"view\"")
+    w1.end_object()
+    let req1 = test_build_tool_call(40, "cedar_partial_eval", w1.finish())?
+    let .Some(resp1) = handle_message(req1) else { assert false; return }
+    let (text1, is_err1) = test_extract_tool_text(resp1)?
+    assert !is_err1
+    assert text1.contains("Decision: RESIDUAL")
+    assert text1.contains("Residual policies (1):")
+    assert text1.contains("resource.owner == User::\"alice\"")
+
+    // Concrete deny when principal is bob (doesn't match scope)
+    let w2 = std.json.Writer.new()
+    w2.begin_object()
+    w2.field_str("policy", policy)
+    w2.field_str("entities", entities)
+    w2.field_str("principal", "User::\"bob\"")
+    w2.field_str("action", "Action::\"view\"")
+    w2.end_object()
+    let req2 = test_build_tool_call(41, "cedar_partial_eval", w2.finish())?
+    let .Some(resp2) = handle_message(req2) else { assert false; return }
+    let (text2, is_err2) = test_extract_tool_text(resp2)?
+    assert !is_err2
+    assert text2.contains("Decision: DENY")
+
+    // Concrete allow when all conditions simplify to true
+    let open_pol = "permit(principal == User::\"alice\", action == Action::\"view\", resource) when { principal.active };"
+    let w3 = std.json.Writer.new()
+    w3.begin_object()
+    w3.field_str("policy", open_pol)
+    w3.field_str("entities", entities)
+    w3.field_str("principal", "User::\"alice\"")
+    w3.field_str("action", "Action::\"view\"")
+    w3.end_object()
+    let req3 = test_build_tool_call(42, "cedar_partial_eval", w3.finish())?
+    let .Some(resp3) = handle_message(req3) else { assert false; return }
+    let (text3, is_err3) = test_extract_tool_text(resp3)?
+    assert !is_err3
+    assert text3.contains("Decision: ALLOW")
+}
+
+test "mcp tool cedar_diff catches privilege escalation and verifies equivalence" {
+    let old_policy = """
+    permit(principal == User::"alice", action == Action::"delete", resource == Photo::"p1");
+    """
+    let new_policy = """
+    permit(principal, action == Action::"delete", resource == Photo::"p1");
+    """
+    let entities = "[{\"uid\":\"User::\\\"alice\\\"\",\"attrs\":{},\"parents\":[]},{\"uid\":\"User::\\\"mallory\\\"\",\"attrs\":{},\"parents\":[]},{\"uid\":\"Photo::\\\"p1\\\"\",\"attrs\":{},\"parents\":[]}]"
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("old_policy", old_policy)
+    w.field_str("new_policy", new_policy)
+    w.field_str("entities", entities)
+    w.key("actions")
+    w.begin_array()
+    w.str("Action::\"delete\"")
+    w.end_array()
+    w.end_object()
+
+    let req = test_build_tool_call(50, "cedar_diff", w.finish())?
+    let .Some(resp_str) = handle_message(req) else { assert false; return }
+    let (text, is_err) = test_extract_tool_text(resp_str)?
+    assert !is_err
+    assert text.contains("REGRESSION")
+    assert text.contains("User::\"mallory\"")
+    assert text.contains("Action::\"delete\"")
+    assert text.contains("Photo::\"p1\"")
+
+    // Identical policies report EQUIVALENT
+    let w2 = std.json.Writer.new()
+    w2.begin_object()
+    w2.field_str("old_policy", old_policy)
+    w2.field_str("new_policy", old_policy)
+    w2.field_str("entities", entities)
+    w2.key("actions")
+    w2.begin_array()
+    w2.str("Action::\"delete\"")
+    w2.end_array()
+    w2.end_object()
+    let req2 = test_build_tool_call(51, "cedar_diff", w2.finish())?
+    let .Some(resp2) = handle_message(req2) else { assert false; return }
+    let (text2, is_err2) = test_extract_tool_text(resp2)?
+    assert !is_err2
+    assert text2.contains("EQUIVALENT")
+}
+
+test "mcp error handling for malformed JSON, invalid request, unknown method, and unknown tool" {
+    // Malformed JSON -> -32700
+    let .Some(bad_resp) = handle_message("{not valid json") else { assert false; return }
+    let bad_root = test_parse_json(bad_resp)?
+    let .Some(bad_err) = test_obj_field(bad_root, "error") else { assert false; return }
+    assert test_i64_field(bad_err, "code") == .Some(-32700)
+
+    // Invalid request (non-object JSON) -> -32600
+    let .Some(inv_resp) = handle_message("[1, 2, 3]") else { assert false; return }
+    let inv_root = test_parse_json(inv_resp)?
+    let .Some(inv_err) = test_obj_field(inv_root, "error") else { assert false; return }
+    assert test_i64_field(inv_err, "code") == .Some(-32600)
+
+    // Unknown method -> -32601
+    let .Some(unk_m_resp) = handle_message("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"resources/list\"}") else { assert false; return }
+    let unk_m_root = test_parse_json(unk_m_resp)?
+    assert test_i64_field(unk_m_root, "id") == .Some(7)
+    let .Some(unk_m_err) = test_obj_field(unk_m_root, "error") else { assert false; return }
+    assert test_i64_field(unk_m_err, "code") == .Some(-32601)
+
+    // Unknown tool -> -32602
+    let unk_t_req = test_build_tool_call(8, "cedar_nonexistent", "{}")?
+    let .Some(unk_t_resp) = handle_message(unk_t_req) else { assert false; return }
+    let unk_t_root = test_parse_json(unk_t_resp)?
+    assert test_i64_field(unk_t_root, "id") == .Some(8)
+    let .Some(unk_t_err) = test_obj_field(unk_t_root, "error") else { assert false; return }
+    assert test_i64_field(unk_t_err, "code") == .Some(-32602)
+    let msg = test_str_field(unk_t_err, "message") ?? ""
+    assert msg.contains("cedar_nonexistent")
+}
+
+test "mcp drain_buffer handles chunked streams, CRLF, notifications, and EOF flush" {
+    let buf = std.bytes.Bytes.new()
+
+    // Chunk 1: full initialize (CRLF) + notification + first half of ping
+    buf.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\r\n")
+    buf.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+    buf.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,")
+    let out1 = drain_buffer(mut buf, false)
+    assert out1.len() == 1
+    let r1 = test_parse_json(out1[0])?
+    assert test_i64_field(r1, "id") == .Some(1)
+    assert !buf.is_empty()
+
+    // Chunk 2: rest of ping without trailing newline, flushed at EOF
+    buf.push_str("\"method\":\"ping\"}")
+    let out2 = drain_buffer(mut buf, false)
+    assert out2.is_empty()
+    let out3 = drain_buffer(mut buf, true)
+    assert out3.len() == 1
+    let r2 = test_parse_json(out3[0])?
+    assert test_i64_field(r2, "id") == .Some(2)
+    assert buf.is_empty()
+}

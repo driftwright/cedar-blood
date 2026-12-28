@@ -1,53 +1,959 @@
 namespace cedar.cli
 
+/// Result of running a CLI command purely on in-memory strings.
+@derive(Eq, Show)
+pub struct Output {
+    pub exit_code: u8
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Property verified by the `verify` subcommand.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum VerifyProperty {
+    NeverAllow
+    MustAllow
+}
+
+/// Execution mode for the `fmt` subcommand.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FmtMode {
+    Format
+    Check
+}
+
+priv enum InputError {
+    Io(str)
+    Utf8(str)
+}
+
+priv enum ParsedCommand {
+    Immediate(Output)
+    Check { path: str, schema_path: Option<str>, as_json: bool }
+    Eval { pol_path: str, ent_path: str, req_path: str, as_json: bool }
+    Diff { old_path: str, new_path: str, ent_path: str, actions: Vec<cedar.EntityUid>, as_json: bool }
+    Partial { pol_path: str, ent_path: str, req: cedar.PartialRequest, as_json: bool }
+    Verify {
+        pol_path: str
+        ent_path: str
+        actions: Vec<cedar.EntityUid>
+        filter: cedar.RequestFilter
+        property: VerifyProperty
+        as_json: bool
+    }
+    Fmt { path: str, mode: FmtMode, as_json: bool }
+    Schema { path: str, as_json: bool }
+    Ast { path: str, as_json: bool }
+}
+
 priv fn usage() -> str {
-    "cedar-blood CLI (v0.1.0)\n\nUsage:\n  cedar-cli check <file.cedar> [--schema <file.cedarschema>]\n  cedar-cli eval <file.cedar> --entities <entities.json> --request <request.json> [--explain | --json]\n  cedar-cli diff <old.cedar> <new.cedar> --entities <entities.json> --action <EntityUid> [--action ...]\n  cedar-cli fmt <file.cedar>\n  cedar-cli ast <file.cedar>\n  cedar-cli schema <file.cedarschema>\n"
+    "cedar-blood CLI (v0.1.0)\n\nUsage:\n  cedar-cli [--json] check <file.cedar | -> [--schema <file.cedarschema>] [--json]\n  cedar-cli [--json] eval <file.cedar | -> --entities <entities.json> --request <request.json> [--explain | --json]\n  cedar-cli [--json] diff <old.cedar> <new.cedar> --entities <entities.json> --action <EntityUid> [--action ...] [--json]\n  cedar-cli [--json] partial <file.cedar | -> --entities <entities.json> [--principal <EntityUid>] [--action <EntityUid>] [--resource <EntityUid>] [--json]\n  cedar-cli [--json] verify <file.cedar | -> --entities <entities.json> --action <EntityUid> [--action ...] (--never-allow | --must-allow) [--principal-type <Path>] [--principal <EntityUid>] [--resource-type <Path>] [--resource <EntityUid>] [--json]\n  cedar-cli [--json] fmt <file.cedar | -> [--check] [--json]\n  cedar-cli [--json] schema <file.cedarschema | -> [--json]\n  cedar-cli [--json] ast <file.cedar | -> [--json]\n\nExit codes:\n  0  success / Allow / Proved / no_more_permissive / formatted cleanly\n  1  parse, schema, lint-error, JSON, or file I/O error\n  2  invalid CLI usage / unknown command or flag\n  3  authorization Deny (eval)\n  4  security regression (diff), invariant Violated (verify), or unformatted (fmt --check)\n"
 }
 
-priv fn read_file_or_report(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
-    let text = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("error: could not read `$path`")
-            return .None
+// ============================================================================
+// Formatting, identifier, and fix-hint helpers
+// ============================================================================
+
+priv fn error_kind_str(kind: cedar.ErrorKind) -> str {
+    match kind {
+        .UnexpectedChar => "UnexpectedChar"
+        .UnterminatedString => "UnterminatedString"
+        .InvalidEscape => "InvalidEscape"
+        .InvalidInteger => "InvalidInteger"
+        .UnexpectedToken => "UnexpectedToken"
+        .UnexpectedEof => "UnexpectedEof"
+        .InvalidScope => "InvalidScope"
+        .InvalidEntityUid => "InvalidEntityUid"
+        .ReservedIdentifier => "ReservedIdentifier"
+        .InvalidRelationChain => "InvalidRelationChain"
+        .DuplicateAnnotation => "DuplicateAnnotation"
+    }
+}
+
+priv fn parse_fix_hint(kind: cedar.ErrorKind) -> str {
+    match kind {
+        .UnexpectedChar => "Remove or escape the unexpected character; Cedar uses `//` for line comments (not `/* */`)."
+        .UnterminatedString => "Close the string literal with a matching `\"` on the same line."
+        .InvalidEscape => "Use valid Cedar string escapes (`\\n`, `\\r`, `\\t`, `\\\\`, `\\\"`, `\\0`, `\\xNN`, `\\u{...}`)."
+        .InvalidInteger => "Use a valid signed 64-bit integer literal within i64 range."
+        .UnexpectedToken => "Check Cedar syntax around this token; verify parentheses, commas, braces, and trailing `;`."
+        .UnexpectedEof => "Complete the truncated declaration (check for unclosed `(`, `{`, or missing `;`)."
+        .InvalidScope => "Write scope constraints in order `(principal ..., action ..., resource ...)` using `==`, `in`, `is`, or `is ... in`."
+        .InvalidEntityUid => "Format entity UIDs as `Type::\"id\"` or `Namespace::Type::\"id\"`."
+        .ReservedIdentifier => "Avoid Cedar reserved keywords (`true`, `false`, `if`, `then`, `else`, `in`, `is`, `has`, `like`) as bare identifiers; quote attribute names with `[\"...\"]`."
+        .InvalidRelationChain => "Parenthesize or split chained relational operators with `&&` or `||`."
+        .DuplicateAnnotation => "Remove the duplicate `@key` annotation on the same policy."
+    }
+}
+
+priv fn lint_code_str(code: cedar.LintCode) -> str {
+    match code {
+        .UnknownEntityType => "UnknownEntityType"
+        .UnknownAction => "UnknownAction"
+        .IncompatiblePrincipal => "IncompatiblePrincipal"
+        .IncompatibleResource => "IncompatibleResource"
+        .EmptyActionSet => "EmptyActionSet"
+        .AlwaysFalseCondition => "AlwaysFalseCondition"
+        .AlwaysTrueUnless => "AlwaysTrueUnless"
+        .DuplicatePolicyId => "DuplicatePolicyId"
+        .UnboundTemplateSlot => "UnboundTemplateSlot"
+    }
+}
+
+priv fn lint_fix_hint(code: cedar.LintCode) -> str {
+    match code {
+        .UnknownEntityType => "Declare this entity type in your `.cedarschema` file or fix the entity type name/namespace typo."
+        .UnknownAction => "Declare this action in your `.cedarschema` file (under the matching namespace) or fix the action name."
+        .IncompatiblePrincipal => "Use a principal entity type listed in the constrained action's `appliesTo.principal` in the schema, or update the schema."
+        .IncompatibleResource => "Use a resource entity type listed in the constrained action's `appliesTo.resource` in the schema, or update the schema."
+        .EmptyActionSet => "Add at least one Action UID to `action in [...]` or remove this unreachable policy."
+        .AlwaysFalseCondition => "Replace the constant-false `when` clause with a real predicate or delete this unreachable policy."
+        .AlwaysTrueUnless => "Replace the constant-true `unless` clause with a real exception predicate or delete this unreachable policy."
+        .DuplicatePolicyId => "Give each policy a unique `@id(\"...\")` annotation value across the policy set."
+        .UnboundTemplateSlot => "Link this template with concrete entity UIDs for `?principal`/`?resource` before evaluation, or replace the slot with a concrete entity UID."
+    }
+}
+
+priv fn eval_error_kind_str(kind: cedar.EvalErrorKind) -> str {
+    match kind {
+        .TypeError => "TypeError"
+        .IntegerOverflow => "IntegerOverflow"
+        .AttrNotFound => "AttrNotFound"
+        .EntityNotFound => "EntityNotFound"
+        .UnboundSlot => "UnboundSlot"
+        .UnknownExtension => "UnknownExtension"
+        .ExtensionError => "ExtensionError"
+        .ArityMismatch => "ArityMismatch"
+    }
+}
+
+priv fn effect_str(effect: cedar.Effect) -> str {
+    match effect {
+        .Permit => "permit"
+        .Forbid => "forbid"
+    }
+}
+
+priv fn outcome_str(outcome: cedar.PolicyOutcome) -> str {
+    match outcome {
+        .Satisfied => "Satisfied"
+        .NotApplicable => "NotApplicable"
+        .Errored => "Errored"
+    }
+}
+
+priv fn format_uid(uid: cedar.EntityUid) -> str {
+    let out = std.bytes.Bytes.new()
+    for ns in uid.entity_type.namespaces {
+        out.push_str(ns)
+        out.push_str("::")
+    }
+    out.push_str(uid.entity_type.basename)
+    out.push_str("::\"")
+    for i in 0..uid.id.len() {
+        let b = uid.id.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else {
+            out.push_byte(b)
         }
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("error: `$path` is not valid UTF-8")
+    }
+    out.push_byte('"')
+    out.to_str() ?? ""
+}
+
+priv fn is_reserved_keyword(s: str) -> bool {
+    s == "true" || s == "false" || s == "if" || s == "then" || s == "else"
+        || s == "in" || s == "is" || s == "has" || s == "like"
+}
+
+priv fn is_valid_ident(s: str) -> bool {
+    if s.is_empty() || is_reserved_keyword(s) {
+        return false
+    }
+    let c0 = s.byte(0)
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') {
+        return false
+    }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_type_path(s: str) -> Option<cedar.Path> {
+    if s.is_empty() {
+        return .None
+    }
+    let parts = s.split("::")
+    if parts.is_empty() {
+        return .None
+    }
+    for part in parts {
+        if !is_valid_ident(part) {
             return .None
         }
     }
-    .Some(move text)
+    let namespaces: Vec<str> = []
+    for i in 0..(parts.len() - 1) {
+        namespaces.push(parts[i].clone())
+    }
+    .Some(cedar.Path {
+        namespaces: move namespaces,
+        basename: parts[parts.len() - 1].clone(),
+    })
 }
 
-priv fn write_stdout(s: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out(s) catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("error: failed to write to stdout")
+// ============================================================================
+// JSON envelope & error builders
+// ============================================================================
+
+priv fn write_envelope(mut w: std.json.Writer, cmd: str, exit_code: u8) {
+    w.field_u64("schema_version", 1)
+    w.field_bool("ok", exit_code == 0)
+    w.field_str("command", cmd)
+    w.field_u64("exit_code", exit_code.to_u64())
+}
+
+priv fn write_eval_error(mut w: std.json.Writer, err: cedar.EvalError) {
+    w.begin_object()
+    w.field_str("kind", eval_error_kind_str(err.kind))
+    w.field_str("message", err.message)
+    w.end_object()
+}
+
+priv fn make_parse_error_output(cmd: str, label: str, src: str, err: cedar.ParseError, as_json: bool) -> Output {
+    if as_json {
+        let lc = cedar.line_col(src, err.span.start)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        write_envelope(mut w, cmd, 1)
+        w.key("error")
+        w.begin_object()
+        w.field_str("kind", error_kind_str(err.kind))
+        w.field_u64("line", lc.line)
+        w.field_u64("col", lc.col)
+        w.field_u64("start", err.span.start)
+        w.field_u64("end", err.span.end)
+        w.field_str("message", err.message)
+        w.field_str("fix_hint", parse_fix_hint(err.kind))
+        w.end_object()
+        w.end_object()
+        return Output { exit_code: 1, stdout: "${w.finish()}\n", stderr: "" }
+    }
+    let prefix = if label.is_empty() { "" } else { "$label " }
+    Output {
+        exit_code: 1,
+        stdout: "",
+        stderr: "${prefix}${cedar.format_error(src, err)}\n",
     }
 }
 
-priv fn format_finding(src: str, f: cedar.LintFinding) -> str {
+priv fn make_simple_error_output(
+    cmd: str,
+    exit_code: u8,
+    kind: str,
+    msg: str,
+    fix_hint: str,
+    as_json: bool,
+) -> Output {
+    if as_json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        write_envelope(mut w, cmd, exit_code)
+        w.key("error")
+        w.begin_object()
+        w.field_str("kind", kind)
+        w.field_str("message", msg)
+        w.field_str("fix_hint", fix_hint)
+        w.end_object()
+        w.end_object()
+        return Output { exit_code, stdout: "${w.finish()}\n", stderr: "" }
+    }
+    Output {
+        exit_code,
+        stdout: "",
+        stderr: "error: $msg\n",
+    }
+}
+
+priv fn make_input_error_output(cmd: str, err: InputError, as_json: bool) -> Output {
+    match err {
+        .Io(msg) => make_simple_error_output(
+            cmd,
+            1,
+            "IoError",
+            msg,
+            "Verify the file path exists and is readable, or pass `-` to read from stdin.",
+            as_json,
+        )
+        .Utf8(msg) => make_simple_error_output(
+            cmd,
+            1,
+            "Utf8Error",
+            msg,
+            "Ensure the input file or stdin stream is valid UTF-8 text.",
+            as_json,
+        )
+    }
+}
+
+priv fn format_finding_text(src: str, f: cedar.LintFinding) -> str {
     let lc = cedar.line_col(src, f.span.start)
     let sev = if f.severity == .Error { "error" } else { "warning" }
-    "$sev[${std.text.show(f.code)}] at ${lc.line}:${lc.col} (policy #${f.policy_index}): ${f.message}"
+    "$sev[${lint_code_str(f.code)}] at ${lc.line}:${lc.col} (policy #${f.policy_index}): ${f.message}\n  hint: ${lint_fix_hint(f.code)}"
 }
 
-priv fn run_eval(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    if args.len() < 2 {
-        std.sys.Stdio.eprintln("error: `eval` requires <file.cedar> --entities <file> --request <file>")
-        return 2
-    }
-    let pol_path = args[1]
-    let ent_path: Option<str> = .None
-    let req_path: Option<str> = .None
-    let as_json = false
+// ============================================================================
+// Pure testable command implementations
+// ============================================================================
 
-    let i: u64 = 2
-    while i < args.len() {
-        let a = args[i]
-        if a == "--entities" && i + 1 < args.len() {
-            ent_path = .Some(args[i + 1].clone())
+/// Run `check` purely on in-memory policy text and optional schema text.
+pub fn run_check_str(src: str, path_label: str, schema_src: Option<str>, as_json: bool) -> Output {
+    let set = cedar.parse_policy_set(src) catch {
+        err => return make_parse_error_output("check", "", src, err, as_json)
+    }
+
+    let schema_validated = schema_src is .Some(_)
+    let findings: Vec<cedar.LintFinding> = match schema_src {
+        .Some(ssrc) => {
+            let schema = cedar.parse_schema(ssrc) catch {
+                err => return make_parse_error_output("check", "schema", ssrc, err, as_json)
+            }
+            cedar.validate_policies(set, schema)
+        }
+        .None => cedar.lint_policies(set)
+    }
+
+    let err_count: u64 = 0
+    let warn_count: u64 = 0
+    for f in findings {
+        if f.severity == .Error { err_count += 1 } else { warn_count += 1 }
+    }
+    let exit_code: u8 = if err_count > 0 { 1 } else { 0 }
+    let count = set.policies.len()
+
+    if as_json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        write_envelope(mut w, "check", exit_code)
+        w.field_u64("policy_count", count)
+        w.field_bool("schema_validated", schema_validated)
+        w.field_u64("error_count", err_count)
+        w.field_u64("warning_count", warn_count)
+        w.key("findings")
+        w.begin_array()
+        for f in findings {
+            let lc = cedar.line_col(src, f.span.start)
+            w.begin_object()
+            w.field_str("severity", if f.severity == .Error { "error" } else { "warning" })
+            w.field_str("code", lint_code_str(f.code))
+            w.field_u64("policy_index", f.policy_index)
+            w.field_u64("line", lc.line)
+            w.field_u64("col", lc.col)
+            w.field_u64("start", f.span.start)
+            w.field_u64("end", f.span.end)
+            w.field_str("message", f.message)
+            w.field_str("fix_hint", lint_fix_hint(f.code))
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return Output { exit_code, stdout: "${w.finish()}\n", stderr: "" }
+    }
+
+    let err_buf = std.bytes.Bytes.new()
+    for f in findings {
+        err_buf.push_str(format_finding_text(src, f))
+        err_buf.push_byte('\n')
+    }
+    if err_count > 0 {
+        err_buf.push_str("failed: ")
+        err_buf.push_u64(err_count)
+        err_buf.push_str(" error(s), ")
+        err_buf.push_u64(warn_count)
+        err_buf.push_str(" warning(s) in ")
+        err_buf.push_u64(count)
+        err_buf.push_str(" policy(s)\n")
+        return Output {
+            exit_code: 1,
+            stdout: "",
+            stderr: err_buf.to_str() ?? "",
+        }
+    }
+    Output {
+        exit_code: 0,
+        stdout: "ok: $count policy(s) checked ($warn_count warning(s)) in $path_label\n",
+        stderr: err_buf.to_str() ?? "",
+    }
+}
+
+/// Run `eval` purely on in-memory policy, entities JSON, and request JSON strings.
+pub fn run_eval_str(pol_src: str, ent_src: str, req_src: str, as_json: bool) -> Output {
+    let set = cedar.parse_policy_set(pol_src) catch {
+        err => return make_parse_error_output("eval", "", pol_src, err, as_json)
+    }
+    let store = cedar.parse_entities_json(ent_src) catch {
+        err => return make_simple_error_output(
+            "eval",
+            1,
+            "JsonError",
+            "entities error: ${err.message}",
+            "Check that entities JSON is a valid array of `{uid, attrs, parents}` objects.",
+            as_json,
+        )
+    }
+    let req = cedar.parse_request_json(req_src) catch {
+        err => return make_simple_error_output(
+            "eval",
+            1,
+            "JsonError",
+            "request error: ${err.message}",
+            "Check that request JSON is an object with `principal`, `action`, `resource`, and optional `context`.",
+            as_json,
+        )
+    }
+
+    let resp = cedar.authorize(set, store, req)
+    let exit_code: u8 = if resp.decision == .Allow { 0 } else { 3 }
+
+    if as_json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        write_envelope(mut w, "eval", exit_code)
+        w.field_str("decision", if resp.decision == .Allow { "Allow" } else { "Deny" })
+
+        w.key("determining_policies")
+        w.begin_array()
+        for idx in resp.determining_policies {
+            w.u64(idx)
+        }
+        w.end_array()
+
+        w.key("errors")
+        w.begin_array()
+        for err in resp.errors {
+            write_eval_error(mut w, err)
+        }
+        w.end_array()
+
+        w.key("traces")
+        w.begin_array()
+        for trace in resp.traces {
+            w.begin_object()
+            w.field_u64("index", trace.index)
+            match trace.id {
+                .Some(id) => w.field_str("id", id)
+                .None => w.field_null("id")
+            }
+            w.field_str("effect", effect_str(trace.effect))
+            w.field_bool("scope_matched", trace.scope_matched)
+            w.field_str("outcome", outcome_str(trace.outcome))
+            match trace.error {
+                .Some(err) => {
+                    w.key("error")
+                    write_eval_error(mut w, err)
+                }
+                .None => w.field_null("error")
+            }
+            w.end_object()
+        }
+        w.end_array()
+
+        w.end_object()
+        return Output { exit_code, stdout: "${w.finish()}\n", stderr: "" }
+    }
+
+    Output {
+        exit_code,
+        stdout: cedar.format_response_explain(set, resp),
+        stderr: "",
+    }
+}
+
+priv fn write_diff_examples_json(mut w: std.json.Writer, examples: Vec<cedar.DiffExample>, max_items: u64) {
+    w.begin_array()
+    let limit = std.num.min<u64>(examples.len(), max_items)
+    for i in 0..limit {
+        let ex = examples[i]
+        w.begin_object()
+        w.field_str("principal", format_uid(ex.request.principal))
+        w.field_str("action", format_uid(ex.request.action))
+        w.field_str("resource", format_uid(ex.request.resource))
+        w.field_str("old_decision", if ex.old_response.decision == .Allow { "Allow" } else { "Deny" })
+        w.field_str("new_decision", if ex.new_response.decision == .Allow { "Allow" } else { "Deny" })
+        w.key("old_determining_policies")
+        w.begin_array()
+        for idx in ex.old_response.determining_policies {
+            w.u64(idx)
+        }
+        w.end_array()
+        w.key("new_determining_policies")
+        w.begin_array()
+        for idx in ex.new_response.determining_policies {
+            w.u64(idx)
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Run `diff` purely on in-memory old/new policies, entities JSON, and actions.
+pub fn run_diff_str(
+    old_src: str,
+    new_src: str,
+    ent_src: str,
+    actions: Vec<cedar.EntityUid>,
+    as_json: bool,
+) -> Output {
+    let old_set = cedar.parse_policy_set(old_src) catch {
+        err => return make_parse_error_output("diff", "old policy", old_src, err, as_json)
+    }
+    let new_set = cedar.parse_policy_set(new_src) catch {
+        err => return make_parse_error_output("diff", "new policy", new_src, err, as_json)
+    }
+    let store = cedar.parse_entities_json(ent_src) catch {
+        err => return make_simple_error_output(
+            "diff",
+            1,
+            "JsonError",
+            "entities error: ${err.message}",
+            "Check that entities JSON is a valid array of `{uid, attrs, parents}` objects.",
+            as_json,
+        )
+    }
+
+    let domain = cedar.AnalysisDomain.from_store(store, actions, [])
+    let report = cedar.diff_policy_sets(old_set, new_set, domain)
+    let exit_code: u8 = if report.is_no_more_permissive() { 0 } else { 4 }
+
+    let status = if report.is_equivalent() {
+        "equivalent"
+    } else if report.is_strictly_more_restrictive() {
+        "more_restrictive"
+    } else if report.newly_denied.is_empty() {
+        "regression"
+    } else {
+        "changed"
+    }
+
+    if as_json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        write_envelope(mut w, "diff", exit_code)
+        w.field_str("status", status)
+        w.field_u64("total_checked", report.total_checked)
+        w.field_u64("unchanged_allow", report.unchanged_allow)
+        w.field_u64("unchanged_deny", report.unchanged_deny)
+        w.field_u64("newly_allowed_count", report.newly_allowed.len())
+        w.field_u64("newly_denied_count", report.newly_denied.len())
+        w.key("newly_allowed")
+        write_diff_examples_json(mut w, report.newly_allowed, 50)
+        w.key("newly_denied")
+        write_diff_examples_json(mut w, report.newly_denied, 50)
+        w.end_object()
+        return Output { exit_code, stdout: "${w.finish()}\n", stderr: "" }
+    }
+
+    Output {
+        exit_code,
+        stdout: "${cedar.format_diff_report(report)}\n",
+        stderr: "",
+    }
+}
+
+priv fn push_index_list(mut out: std.bytes.Bytes, indices: Vec<u64>) {
+    if indices.is_empty() {
+        out.push_str("none")
+        return
+    }
+    for i in 0..indices.len() {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        out.push_byte('#')
+        out.push_u64(indices[i])
+    }
+}
+
+/// Run `partial` purely on in-memory policy text, entities JSON, and a `PartialRequest`.
+pub fn run_partial_str(
+    pol_src: str,
+    ent_src: str,
+    req: cedar.PartialRequest,
+    as_json: bool,
+) -> Output {
+    let set = cedar.parse_policy_set(pol_src) catch {
+        err => return make_parse_error_output("partial", "", pol_src, err, as_json)
+    }
+    let store = cedar.parse_entities_json(ent_src) catch {
+        err => return make_simple_error_output(
+            "partial",
+            1,
+            "JsonError",
+            "entities error: ${err.message}",
+            "Check that entities JSON is a valid array of `{uid, attrs, parents}` objects.",
+            as_json,
+        )
+    }
+
+    let resp = cedar.partial_authorize(set, store, req)
+    let residual_cedar = cedar.format_policy_set(cedar.PolicySet {
+        policies: resp.residual_policies.clone(),
+    })
+    let dec_str = match resp.decision {
+        .Allow => "Allow"
+        .Deny => "Deny"
+        .Residual => "Residual"
+    }
+
+    if as_json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        write_envelope(mut w, "partial", 0)
+        w.field_str("decision", dec_str)
+
+        w.key("satisfied_permits")
+        w.begin_array()
+        for idx in resp.satisfied_permits {
+            w.u64(idx)
+        }
+        w.end_array()
+
+        w.key("satisfied_forbids")
+        w.begin_array()
+        for idx in resp.satisfied_forbids {
+            w.u64(idx)
+        }
+        w.end_array()
+
+        w.field_u64("residual_count", resp.residual_policies.len())
+        w.field_str("residual_cedar", residual_cedar)
+
+        w.key("errors")
+        w.begin_array()
+        for err in resp.errors {
+            write_eval_error(mut w, err)
+        }
+        w.end_array()
+
+        w.end_object()
+        return Output { exit_code: 0, stdout: "${w.finish()}\n", stderr: "" }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("Decision: ")
+    match resp.decision {
+        .Allow => out.push_str("ALLOW\n")
+        .Deny => out.push_str("DENY\n")
+        .Residual => out.push_str("RESIDUAL\n")
+    }
+    out.push_str("Satisfied permits: ")
+    push_index_list(mut out, resp.satisfied_permits)
+    out.push_str("\nSatisfied forbids: ")
+    push_index_list(mut out, resp.satisfied_forbids)
+    out.push_str("\nResidual policies (")
+    out.push_u64(resp.residual_policies.len())
+    out.push_str("):\n")
+    if !residual_cedar.is_empty() {
+        out.push_str(residual_cedar)
+    }
+    if !resp.errors.is_empty() {
+        out.push_str("Errors (")
+        out.push_u64(resp.errors.len())
+        out.push_str("):\n")
+        for err in resp.errors {
+            out.push_str("  - ")
+            out.push_str(eval_error_kind_str(err.kind))
+            out.push_str(": ")
+            out.push_str(err.message)
+            out.push_byte('\n')
+        }
+    }
+    Output { exit_code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+/// Run `verify` purely on in-memory policy text, entities JSON, actions, and filter.
+pub fn run_verify_str(
+    pol_src: str,
+    ent_src: str,
+    actions: Vec<cedar.EntityUid>,
+    filter: cedar.RequestFilter,
+    property: VerifyProperty,
+    as_json: bool,
+) -> Output {
+    let set = cedar.parse_policy_set(pol_src) catch {
+        err => return make_parse_error_output("verify", "", pol_src, err, as_json)
+    }
+    let store = cedar.parse_entities_json(ent_src) catch {
+        err => return make_simple_error_output(
+            "verify",
+            1,
+            "JsonError",
+            "entities error: ${err.message}",
+            "Check that entities JSON is a valid array of `{uid, attrs, parents}` objects.",
+            as_json,
+        )
+    }
+
+    let domain = cedar.AnalysisDomain.from_store(store, actions, [])
+    let verdict = match property {
+        .MustAllow => cedar.verify_must_allow(set, domain, filter)
+        .NeverAllow => cedar.verify_never_allow(set, domain, filter)
+    }
+    let prop_json = match property {
+        .MustAllow => "must_allow"
+        .NeverAllow => "never_allow"
+    }
+    let prop_text = match property {
+        .MustAllow => "must-allow"
+        .NeverAllow => "never-allow"
+    }
+
+    match verdict {
+        .Proved { checked } => {
+            if as_json {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                write_envelope(mut w, "verify", 0)
+                w.field_str("property", prop_json)
+                w.field_str("verdict", "Proved")
+                w.field_u64("checked", checked)
+                w.field_null("counterexample")
+                w.key("determining_policies")
+                w.begin_array()
+                w.end_array()
+                w.end_object()
+                return Output { exit_code: 0, stdout: "${w.finish()}\n", stderr: "" }
+            }
+            Output {
+                exit_code: 0,
+                stdout: "PROVED ($prop_text): checked $checked request(s)\n",
+                stderr: "",
+            }
+        }
+        .Violated { counterexample, response, checked } => {
+            if as_json {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                write_envelope(mut w, "verify", 4)
+                w.field_str("property", prop_json)
+                w.field_str("verdict", "Violated")
+                w.field_u64("checked", checked)
+                w.key("counterexample")
+                w.begin_object()
+                w.field_str("principal", format_uid(counterexample.principal))
+                w.field_str("action", format_uid(counterexample.action))
+                w.field_str("resource", format_uid(counterexample.resource))
+                w.end_object()
+                w.key("determining_policies")
+                w.begin_array()
+                for idx in response.determining_policies {
+                    w.u64(idx)
+                }
+                w.end_array()
+                w.end_object()
+                return Output { exit_code: 4, stdout: "${w.finish()}\n", stderr: "" }
+            }
+            let out = std.bytes.Bytes.new()
+            out.push_str("VIOLATED (")
+            out.push_str(prop_text)
+            out.push_str("): checked ")
+            out.push_u64(checked)
+            out.push_str(" request(s)\nCounterexample: principal=")
+            out.push_str(format_uid(counterexample.principal))
+            out.push_str(", action=")
+            out.push_str(format_uid(counterexample.action))
+            out.push_str(", resource=")
+            out.push_str(format_uid(counterexample.resource))
+            out.push_str("\nDecision: ")
+            out.push_str(if response.decision == .Allow { "ALLOW" } else { "DENY" })
+            out.push_str("\nDetermining policies: ")
+            push_index_list(mut out, response.determining_policies)
+            out.push_byte('\n')
+            Output { exit_code: 4, stdout: out.to_str() ?? "", stderr: "" }
+        }
+    }
+}
+
+/// Run `fmt` purely on an in-memory policy string.
+pub fn run_fmt_str(src: str, path_label: str, mode: FmtMode, as_json: bool) -> Output {
+    let set = cedar.parse_policy_set(src) catch {
+        err => return make_parse_error_output("fmt", "", src, err, as_json)
+    }
+    let formatted = cedar.format_policy_set(set)
+    let changed = formatted != src
+    let check_only = mode == .Check
+    let exit_code: u8 = if check_only && changed { 4 } else { 0 }
+
+    if as_json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        write_envelope(mut w, "fmt", exit_code)
+        w.field_bool("changed", changed)
+        w.field_str("formatted", formatted)
+        w.end_object()
+        return Output { exit_code, stdout: "${w.finish()}\n", stderr: "" }
+    }
+
+    if check_only {
+        if changed {
+            return Output {
+                exit_code: 4,
+                stdout: "",
+                stderr: "needs formatting: $path_label\n",
+            }
+        }
+        return Output {
+            exit_code: 0,
+            stdout: "ok: formatted cleanly ($path_label)\n",
+            stderr: "",
+        }
+    }
+
+    Output { exit_code: 0, stdout: move formatted, stderr: "" }
+}
+
+/// Run `schema` purely on an in-memory `.cedarschema` string.
+pub fn run_schema_str(src: str, as_json: bool) -> Output {
+    let schema = cedar.parse_schema(src) catch {
+        err => return make_parse_error_output("schema", "", src, err, as_json)
+    }
+    let ns_count = schema.namespaces.len()
+    let ent_count: u64 = 0
+    let act_count: u64 = 0
+    let typ_count: u64 = 0
+    for ns in schema.namespaces {
+        ent_count += ns.entity_types.len()
+        act_count += ns.actions.len()
+        typ_count += ns.common_types.len()
+    }
+
+    if as_json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        write_envelope(mut w, "schema", 0)
+        w.field_u64("namespaces", ns_count)
+        w.field_u64("entity_types", ent_count)
+        w.field_u64("actions", act_count)
+        w.field_u64("common_types", typ_count)
+        w.end_object()
+        return Output { exit_code: 0, stdout: "${w.finish()}\n", stderr: "" }
+    }
+
+    Output {
+        exit_code: 0,
+        stdout: "ok: schema parsed ($ns_count namespace(s), $ent_count entity type(s), $act_count action(s), $typ_count common type(s))\n",
+        stderr: "",
+    }
+}
+
+/// Run `ast` purely on an in-memory policy string.
+pub fn run_ast_str(src: str, as_json: bool) -> Output {
+    let set = cedar.parse_policy_set(src) catch {
+        err => return make_parse_error_output("ast", "", src, err, as_json)
+    }
+    let ast_text = std.text.show(set)
+    let count = set.policies.len()
+
+    if as_json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        write_envelope(mut w, "ast", 0)
+        w.field_u64("policy_count", count)
+        w.field_str("ast", ast_text)
+        w.end_object()
+        return Output { exit_code: 0, stdout: "${w.finish()}\n", stderr: "" }
+    }
+
+    Output { exit_code: 0, stdout: "$ast_text\n", stderr: "" }
+}
+
+// ============================================================================
+// Pure CLI argument parser
+// ============================================================================
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn usage_error(cmd: str, msg: str, as_json: bool) -> Output {
+    make_simple_error_output(
+        cmd,
+        2,
+        "UsageError",
+        msg,
+        "Run `cedar-cli --help` to see exact command syntax and required flags.",
+        as_json,
+    )
+}
+
+priv fn parse_check_args(sub_args: Vec<str>, initial_json: bool) -> ParsedCommand {
+    let as_json = initial_json || has_flag(sub_args, "--json")
+    let path_opt: Option<str> = .None
+    let schema_opt: Option<str> = .None
+
+    let i: u64 = 0
+    while i < sub_args.len() {
+        let a = sub_args[i]
+        if a == "--json" {
+            as_json = true
+            i += 1
+        } else if a == "--schema" {
+            if i + 1 >= sub_args.len() {
+                return .Immediate(usage_error("check", "`--schema` requires <file.cedarschema>", as_json))
+            }
+            schema_opt = .Some(sub_args[i + 1].clone())
             i += 2
-        } else if a == "--request" && i + 1 < args.len() {
-            req_path = .Some(args[i + 1].clone())
+        } else if a != "-" && a.starts_with("-") {
+            return .Immediate(usage_error("check", "unknown option `$a` for `check`", as_json))
+        } else if path_opt is .None {
+            path_opt = .Some(a.clone())
+            i += 1
+        } else {
+            return .Immediate(usage_error("check", "unexpected extra argument `$a` for `check`", as_json))
+        }
+    }
+
+    let .Some(path) = path_opt else {
+        return .Immediate(usage_error("check", "`check` requires <file.cedar | -> [--schema <file.cedarschema>]", as_json))
+    }
+    .Check { path: move path, schema_path: move schema_opt, as_json }
+}
+
+priv fn parse_eval_args(sub_args: Vec<str>, initial_json: bool) -> ParsedCommand {
+    let as_json = initial_json
+    let err_json = initial_json || has_flag(sub_args, "--json")
+    let pol_opt: Option<str> = .None
+    let ent_opt: Option<str> = .None
+    let req_opt: Option<str> = .None
+
+    let i: u64 = 0
+    while i < sub_args.len() {
+        let a = sub_args[i]
+        if a == "--entities" {
+            if i + 1 >= sub_args.len() {
+                return .Immediate(usage_error("eval", "`--entities` requires <entities.json>", err_json))
+            }
+            ent_opt = .Some(sub_args[i + 1].clone())
+            i += 2
+        } else if a == "--request" {
+            if i + 1 >= sub_args.len() {
+                return .Immediate(usage_error("eval", "`--request` requires <request.json>", err_json))
+            }
+            req_opt = .Some(sub_args[i + 1].clone())
             i += 2
         } else if a == "--json" {
             as_json = true
@@ -55,211 +961,622 @@ priv fn run_eval(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         } else if a == "--explain" {
             as_json = false
             i += 1
+        } else if a != "-" && a.starts_with("-") {
+            return .Immediate(usage_error("eval", "unknown option `$a` for `eval`", err_json))
+        } else if pol_opt is .None {
+            pol_opt = .Some(a.clone())
+            i += 1
         } else {
-            std.sys.Stdio.eprintln("error: unknown or incomplete option `$a` for `eval`")
-            return 2
+            return .Immediate(usage_error("eval", "unexpected extra argument `$a` for `eval`", err_json))
         }
     }
 
-    let .Some(ep) = ent_path else {
-        std.sys.Stdio.eprintln("error: `eval` requires --entities <entities.json>")
-        return 2
+    let .Some(pol_path) = pol_opt else {
+        return .Immediate(usage_error("eval", "`eval` requires <file.cedar | -> --entities <file> --request <file>", as_json))
     }
-    let .Some(rp) = req_path else {
-        std.sys.Stdio.eprintln("error: `eval` requires --request <request.json>")
-        return 2
+    let .Some(ent_path) = ent_opt else {
+        return .Immediate(usage_error("eval", "`eval` requires --entities <entities.json>", as_json))
     }
-
-    let .Some(pol_src) = read_file_or_report(pol_path) else { return 1 }
-    let .Some(ent_src) = read_file_or_report(ep) else { return 1 }
-    let .Some(req_src) = read_file_or_report(rp) else { return 1 }
-
-    let set = cedar.parse_policy_set(pol_src) catch {
-        err => {
-            std.sys.Stdio.eprintln(cedar.format_error(pol_src, err))
-            return 1
-        }
+    let .Some(req_path) = req_opt else {
+        return .Immediate(usage_error("eval", "`eval` requires --request <request.json>", as_json))
     }
-    let store = cedar.parse_entities_json(ent_src) catch {
-        err => {
-            std.sys.Stdio.eprintln("entities error: ${err.message}")
-            return 1
-        }
-    }
-    let req = cedar.parse_request_json(req_src) catch {
-        err => {
-            std.sys.Stdio.eprintln("request error: ${err.message}")
-            return 1
-        }
-    }
-
-    let resp = cedar.authorize(set, store, req)
-    if as_json {
-        write_stdout("${cedar.format_response_json(resp)}\n")
-    } else {
-        write_stdout(cedar.format_response_explain(set, resp))
-    }
-    if resp.decision == .Allow { 0 } else { 3 }
+    .Eval { pol_path: move pol_path, ent_path: move ent_path, req_path: move req_path, as_json }
 }
 
-priv fn run_diff(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    if args.len() < 3 {
-        std.sys.Stdio.eprintln("error: `diff` requires <old.cedar> <new.cedar> --entities <file> --action <EntityUid>")
-        return 2
-    }
-    let old_path = args[1]
-    let new_path = args[2]
-    let ent_path: Option<str> = .None
+priv fn parse_diff_args(sub_args: Vec<str>, initial_json: bool) -> ParsedCommand {
+    let as_json = initial_json || has_flag(sub_args, "--json")
+    let old_opt: Option<str> = .None
+    let new_opt: Option<str> = .None
+    let ent_opt: Option<str> = .None
     let actions: Vec<cedar.EntityUid> = []
 
-    let i: u64 = 3
-    while i < args.len() {
-        let a = args[i]
-        if a == "--entities" && i + 1 < args.len() {
-            ent_path = .Some(args[i + 1].clone())
+    let i: u64 = 0
+    while i < sub_args.len() {
+        let a = sub_args[i]
+        if a == "--json" {
+            as_json = true
+            i += 1
+        } else if a == "--entities" {
+            if i + 1 >= sub_args.len() {
+                return .Immediate(usage_error("diff", "`--entities` requires <entities.json>", as_json))
+            }
+            ent_opt = .Some(sub_args[i + 1].clone())
             i += 2
-        } else if a == "--action" && i + 1 < args.len() {
-            let uid = cedar.parse_entity_uid_str(args[i + 1]) catch {
-                err => {
-                    std.sys.Stdio.eprintln("invalid --action UID: ${err.message}")
-                    return 2
-                }
+        } else if a == "--action" {
+            if i + 1 >= sub_args.len() {
+                return .Immediate(usage_error("diff", "`--action` requires <EntityUid>", as_json))
+            }
+            let uid = cedar.parse_entity_uid_str(sub_args[i + 1]) catch {
+                err => return .Immediate(usage_error("diff", "invalid --action UID: ${err.message}", as_json))
             }
             actions.push(move uid)
             i += 2
+        } else if a != "-" && a.starts_with("-") {
+            return .Immediate(usage_error("diff", "unknown option `$a` for `diff`", as_json))
+        } else if old_opt is .None {
+            old_opt = .Some(a.clone())
+            i += 1
+        } else if new_opt is .None {
+            new_opt = .Some(a.clone())
+            i += 1
         } else {
-            std.sys.Stdio.eprintln("error: unknown or incomplete option `$a` for `diff`")
-            return 2
+            return .Immediate(usage_error("diff", "unexpected extra argument `$a` for `diff`", as_json))
         }
     }
 
-    let .Some(ep) = ent_path else {
-        std.sys.Stdio.eprintln("error: `diff` requires --entities <entities.json>")
-        return 2
+    let .Some(old_path) = old_opt else {
+        return .Immediate(usage_error("diff", "`diff` requires <old.cedar> <new.cedar> --entities <file> --action <EntityUid>", as_json))
+    }
+    let .Some(new_path) = new_opt else {
+        return .Immediate(usage_error("diff", "`diff` requires <old.cedar> <new.cedar> --entities <file> --action <EntityUid>", as_json))
+    }
+    let .Some(ent_path) = ent_opt else {
+        return .Immediate(usage_error("diff", "`diff` requires --entities <entities.json>", as_json))
     }
     if actions.is_empty() {
-        std.sys.Stdio.eprintln("error: `diff` requires at least one --action <EntityUid>")
-        return 2
+        return .Immediate(usage_error("diff", "`diff` requires at least one --action <EntityUid>", as_json))
     }
-
-    let .Some(old_src) = read_file_or_report(old_path) else { return 1 }
-    let .Some(new_src) = read_file_or_report(new_path) else { return 1 }
-    let .Some(ent_src) = read_file_or_report(ep) else { return 1 }
-
-    let old_set = cedar.parse_policy_set(old_src) catch {
-        err => {
-            std.sys.Stdio.eprintln("old policy ${cedar.format_error(old_src, err)}")
-            return 1
-        }
+    .Diff {
+        old_path: move old_path,
+        new_path: move new_path,
+        ent_path: move ent_path,
+        actions: move actions,
+        as_json,
     }
-    let new_set = cedar.parse_policy_set(new_src) catch {
-        err => {
-            std.sys.Stdio.eprintln("new policy ${cedar.format_error(new_src, err)}")
-            return 1
-        }
-    }
-    let store = cedar.parse_entities_json(ent_src) catch {
-        err => {
-            std.sys.Stdio.eprintln("entities error: ${err.message}")
-            return 1
-        }
-    }
-
-    let domain = cedar.AnalysisDomain.from_store(store, actions, [])
-    let report = cedar.diff_policy_sets(old_set, new_set, domain)
-    write_stdout("${cedar.format_diff_report(report)}\n")
-    if report.is_no_more_permissive() { 0 } else { 4 }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let args = std.os.args()
-    if args.len() < 2 {
-        write_stdout(usage())
-        return if args.len() == 0 { 0 } else { 2 }
-    }
-    let cmd = args[0]
+priv fn parse_partial_args(sub_args: Vec<str>, initial_json: bool) -> ParsedCommand {
+    let as_json = initial_json || has_flag(sub_args, "--json")
+    let pol_opt: Option<str> = .None
+    let ent_opt: Option<str> = .None
+    let principal_opt: Option<cedar.EntityUid> = .None
+    let action_opt: Option<cedar.EntityUid> = .None
+    let resource_opt: Option<cedar.EntityUid> = .None
 
-    if cmd == "eval" {
-        return run_eval(args)
-    }
-    if cmd == "diff" {
-        return run_diff(args)
-    }
-
-    let path = args[1]
-
-    if cmd == "schema" {
-        let .Some(src) = read_file_or_report(path) else { return 1 }
-        let schema = cedar.parse_schema(src) catch {
-            err => {
-                std.sys.Stdio.eprintln(cedar.format_error(src, err))
-                return 1
+    let i: u64 = 0
+    while i < sub_args.len() {
+        let a = sub_args[i]
+        if a == "--json" {
+            as_json = true
+            i += 1
+        } else if a == "--entities" {
+            if i + 1 >= sub_args.len() {
+                return .Immediate(usage_error("partial", "`--entities` requires <entities.json>", as_json))
             }
+            ent_opt = .Some(sub_args[i + 1].clone())
+            i += 2
+        } else if a == "--principal" {
+            if i + 1 >= sub_args.len() {
+                return .Immediate(usage_error("partial", "`--principal` requires <EntityUid>", as_json))
+            }
+            let uid = cedar.parse_entity_uid_str(sub_args[i + 1]) catch {
+                err => return .Immediate(usage_error("partial", "invalid --principal UID: ${err.message}", as_json))
+            }
+            principal_opt = .Some(move uid)
+            i += 2
+        } else if a == "--action" {
+            if i + 1 >= sub_args.len() {
+                return .Immediate(usage_error("partial", "`--action` requires <EntityUid>", as_json))
+            }
+            let uid = cedar.parse_entity_uid_str(sub_args[i + 1]) catch {
+                err => return .Immediate(usage_error("partial", "invalid --action UID: ${err.message}", as_json))
+            }
+            action_opt = .Some(move uid)
+            i += 2
+        } else if a == "--resource" {
+            if i + 1 >= sub_args.len() {
+                return .Immediate(usage_error("partial", "`--resource` requires <EntityUid>", as_json))
+            }
+            let uid = cedar.parse_entity_uid_str(sub_args[i + 1]) catch {
+                err => return .Immediate(usage_error("partial", "invalid --resource UID: ${err.message}", as_json))
+            }
+            resource_opt = .Some(move uid)
+            i += 2
+        } else if a != "-" && a.starts_with("-") {
+            return .Immediate(usage_error("partial", "unknown option `$a` for `partial`", as_json))
+        } else if pol_opt is .None {
+            pol_opt = .Some(a.clone())
+            i += 1
+        } else {
+            return .Immediate(usage_error("partial", "unexpected extra argument `$a` for `partial`", as_json))
         }
-        let ent_count: u64 = 0
-        let act_count: u64 = 0
-        let typ_count: u64 = 0
-        for ns in schema.namespaces {
-            ent_count += ns.entity_types.len()
-            act_count += ns.actions.len()
-            typ_count += ns.common_types.len()
-        }
-        write_stdout(
-            "ok: schema parsed (${schema.namespaces.len()} namespace(s), $ent_count entity type(s), $act_count action(s), $typ_count common type(s))\n",
-        )
-        return 0
     }
 
-    let .Some(src) = read_file_or_report(path) else { return 1 }
-    let set = cedar.parse_policy_set(src) catch {
-        err => {
-            std.sys.Stdio.eprintln(cedar.format_error(src, err))
-            return 1
+    let .Some(pol_path) = pol_opt else {
+        return .Immediate(usage_error("partial", "`partial` requires <file.cedar | -> --entities <entities.json>", as_json))
+    }
+    let .Some(ent_path) = ent_opt else {
+        return .Immediate(usage_error("partial", "`partial` requires --entities <entities.json>", as_json))
+    }
+
+    .Partial {
+        pol_path: move pol_path,
+        ent_path: move ent_path,
+        req: cedar.PartialRequest {
+            principal: move principal_opt,
+            action: move action_opt,
+            resource: move resource_opt,
+            context: .None,
+        },
+        as_json,
+    }
+}
+
+priv fn parse_verify_args(sub_args: Vec<str>, initial_json: bool) -> ParsedCommand {
+    let as_json = initial_json || has_flag(sub_args, "--json")
+    let pol_opt: Option<str> = .None
+    let ent_opt: Option<str> = .None
+    let actions: Vec<cedar.EntityUid> = []
+    let never_allow = false
+    let must_allow = false
+    let principal_type: Option<cedar.Path> = .None
+    let principal_uid: Option<cedar.EntityUid> = .None
+    let resource_type: Option<cedar.Path> = .None
+    let resource_uid: Option<cedar.EntityUid> = .None
+
+    let i: u64 = 0
+    while i < sub_args.len() {
+        let a = sub_args[i]
+        if a == "--json" {
+            as_json = true
+            i += 1
+        } else if a == "--never-allow" {
+            never_allow = true
+            i += 1
+        } else if a == "--must-allow" {
+            must_allow = true
+            i += 1
+        } else if a == "--entities" {
+            if i + 1 >= sub_args.len() {
+                return .Immediate(usage_error("verify", "`--entities` requires <entities.json>", as_json))
+            }
+            ent_opt = .Some(sub_args[i + 1].clone())
+            i += 2
+        } else if a == "--action" {
+            if i + 1 >= sub_args.len() {
+                return .Immediate(usage_error("verify", "`--action` requires <EntityUid>", as_json))
+            }
+            let uid = cedar.parse_entity_uid_str(sub_args[i + 1]) catch {
+                err => return .Immediate(usage_error("verify", "invalid --action UID: ${err.message}", as_json))
+            }
+            actions.push(move uid)
+            i += 2
+        } else if a == "--principal-type" {
+            if i + 1 >= sub_args.len() {
+                return .Immediate(usage_error("verify", "`--principal-type` requires <Path>", as_json))
+            }
+            let .Some(p) = parse_type_path(sub_args[i + 1]) else {
+                return .Immediate(usage_error("verify", "invalid --principal-type path `${sub_args[i + 1]}`", as_json))
+            }
+            principal_type = .Some(move p)
+            i += 2
+        } else if a == "--principal" {
+            if i + 1 >= sub_args.len() {
+                return .Immediate(usage_error("verify", "`--principal` requires <EntityUid>", as_json))
+            }
+            let uid = cedar.parse_entity_uid_str(sub_args[i + 1]) catch {
+                err => return .Immediate(usage_error("verify", "invalid --principal UID: ${err.message}", as_json))
+            }
+            principal_uid = .Some(move uid)
+            i += 2
+        } else if a == "--resource-type" {
+            if i + 1 >= sub_args.len() {
+                return .Immediate(usage_error("verify", "`--resource-type` requires <Path>", as_json))
+            }
+            let .Some(p) = parse_type_path(sub_args[i + 1]) else {
+                return .Immediate(usage_error("verify", "invalid --resource-type path `${sub_args[i + 1]}`", as_json))
+            }
+            resource_type = .Some(move p)
+            i += 2
+        } else if a == "--resource" {
+            if i + 1 >= sub_args.len() {
+                return .Immediate(usage_error("verify", "`--resource` requires <EntityUid>", as_json))
+            }
+            let uid = cedar.parse_entity_uid_str(sub_args[i + 1]) catch {
+                err => return .Immediate(usage_error("verify", "invalid --resource UID: ${err.message}", as_json))
+            }
+            resource_uid = .Some(move uid)
+            i += 2
+        } else if a != "-" && a.starts_with("-") {
+            return .Immediate(usage_error("verify", "unknown option `$a` for `verify`", as_json))
+        } else if pol_opt is .None {
+            pol_opt = .Some(a.clone())
+            i += 1
+        } else {
+            return .Immediate(usage_error("verify", "unexpected extra argument `$a` for `verify`", as_json))
         }
+    }
+
+    let .Some(pol_path) = pol_opt else {
+        return .Immediate(usage_error("verify", "`verify` requires <file.cedar | -> --entities <file> --action <EntityUid> (--never-allow | --must-allow)", as_json))
+    }
+    let .Some(ent_path) = ent_opt else {
+        return .Immediate(usage_error("verify", "`verify` requires --entities <entities.json>", as_json))
+    }
+    if actions.is_empty() {
+        return .Immediate(usage_error("verify", "`verify` requires at least one --action <EntityUid>", as_json))
+    }
+    if never_allow == must_allow {
+        return .Immediate(usage_error("verify", "`verify` requires exactly one of `--never-allow` or `--must-allow`", as_json))
+    }
+
+    .Verify {
+        pol_path: move pol_path,
+        ent_path: move ent_path,
+        actions: move actions,
+        filter: cedar.RequestFilter {
+            principal_type: move principal_type,
+            principal_uid: move principal_uid,
+            action_uid: .None,
+            resource_type: move resource_type,
+            resource_uid: move resource_uid,
+        },
+        property: if must_allow { .MustAllow } else { .NeverAllow },
+        as_json,
+    }
+}
+
+priv fn parse_fmt_args(sub_args: Vec<str>, initial_json: bool) -> ParsedCommand {
+    let as_json = initial_json || has_flag(sub_args, "--json")
+    let mode: FmtMode = .Format
+    let path_opt: Option<str> = .None
+
+    for a in sub_args {
+        if a == "--json" {
+            as_json = true
+        } else if a == "--check" {
+            mode = .Check
+        } else if a != "-" && a.starts_with("-") {
+            return .Immediate(usage_error("fmt", "unknown option `$a` for `fmt`", as_json))
+        } else if path_opt is .None {
+            path_opt = .Some(a.clone())
+        } else {
+            return .Immediate(usage_error("fmt", "unexpected extra argument `$a` for `fmt`", as_json))
+        }
+    }
+
+    let .Some(path) = path_opt else {
+        return .Immediate(usage_error("fmt", "`fmt` requires <file.cedar | -> [--check]", as_json))
+    }
+    .Fmt { path: move path, mode, as_json }
+}
+
+priv fn parse_single_path_args(cmd: str, sub_args: Vec<str>, initial_json: bool, usage_msg: str) -> ParsedCommand {
+    let as_json = initial_json || has_flag(sub_args, "--json")
+    let path_opt: Option<str> = .None
+
+    for a in sub_args {
+        if a == "--json" {
+            as_json = true
+        } else if a != "-" && a.starts_with("-") {
+            return .Immediate(usage_error(cmd, "unknown option `$a` for `$cmd`", as_json))
+        } else if path_opt is .None {
+            path_opt = .Some(a.clone())
+        } else {
+            return .Immediate(usage_error(cmd, "unexpected extra argument `$a` for `$cmd`", as_json))
+        }
+    }
+
+    let .Some(path) = path_opt else {
+        return .Immediate(usage_error(cmd, usage_msg, as_json))
+    }
+    if cmd == "schema" {
+        .Schema { path: move path, as_json }
+    } else {
+        .Ast { path: move path, as_json }
+    }
+}
+
+priv fn parse_args(args: Vec<str>) -> ParsedCommand {
+    if args.is_empty() {
+        return .Immediate(Output { exit_code: 0, stdout: usage(), stderr: "" })
+    }
+
+    let initial_json = false
+    let cmd_idx: u64 = 0
+    while cmd_idx < args.len() && args[cmd_idx] == "--json" {
+        initial_json = true
+        cmd_idx += 1
+    }
+
+    if cmd_idx >= args.len() {
+        return .Immediate(usage_error("cli", "missing subcommand", initial_json))
+    }
+
+    let cmd = args[cmd_idx]
+    let sub_args: Vec<str> = []
+    for i in (cmd_idx + 1)..args.len() {
+        sub_args.push(args[i].clone())
+    }
+
+    if cmd == "-h" || cmd == "--help" {
+        let as_json = initial_json || has_flag(sub_args, "--json")
+        if as_json {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            write_envelope(mut w, "help", 0)
+            w.field_str("usage", usage())
+            w.end_object()
+            return .Immediate(Output { exit_code: 0, stdout: "${w.finish()}\n", stderr: "" })
+        }
+        return .Immediate(Output { exit_code: 0, stdout: usage(), stderr: "" })
     }
 
     if cmd == "check" {
-        let findings: Vec<cedar.LintFinding> = if args.len() >= 4 && args[2] == "--schema" {
-            let schema_path = args[3]
-            let .Some(schema_src) = read_file_or_report(schema_path) else { return 1 }
-            let schema = cedar.parse_schema(schema_src) catch {
-                err => {
-                    std.sys.Stdio.eprintln(cedar.format_error(schema_src, err))
-                    return 1
-                }
-            }
-            cedar.validate_policies(set, schema)
-        } else {
-            cedar.lint_policies(set)
-        }
-
-        let err_count: u64 = 0
-        let warn_count: u64 = 0
-        for f in findings {
-            std.sys.Stdio.eprintln(format_finding(src, f))
-            if f.severity == .Error { err_count += 1 } else { warn_count += 1 }
-        }
-        let count = set.policies.len()
-        if err_count > 0 {
-            std.sys.Stdio.eprintln("failed: $err_count error(s), $warn_count warning(s) in $count policy(s)")
-            return 1
-        }
-        write_stdout("ok: $count policy(s) checked ($warn_count warning(s)) in $path\n")
-        return 0
+        return parse_check_args(sub_args, initial_json)
     }
-
+    if cmd == "eval" {
+        return parse_eval_args(sub_args, initial_json)
+    }
+    if cmd == "diff" {
+        return parse_diff_args(sub_args, initial_json)
+    }
+    if cmd == "partial" {
+        return parse_partial_args(sub_args, initial_json)
+    }
+    if cmd == "verify" {
+        return parse_verify_args(sub_args, initial_json)
+    }
     if cmd == "fmt" {
-        let formatted = cedar.format_policy_set(set)
-        write_stdout(formatted)
-        return 0
+        return parse_fmt_args(sub_args, initial_json)
     }
-
+    if cmd == "schema" {
+        return parse_single_path_args("schema", sub_args, initial_json, "`schema` requires <file.cedarschema | ->")
+    }
     if cmd == "ast" {
-        write_stdout("${std.text.show(set)}\n")
-        return 0
+        return parse_single_path_args("ast", sub_args, initial_json, "`ast` requires <file.cedar | ->")
     }
 
-    std.sys.Stdio.eprintln("error: unknown command `$cmd`")
-    write_stdout(usage())
-    2
+    let as_json = initial_json || has_flag(sub_args, "--json")
+    if as_json {
+        return .Immediate(usage_error(cmd, "unknown command `$cmd`", true))
+    }
+    .Immediate(Output {
+        exit_code: 2,
+        stdout: usage(),
+        stderr: "error: unknown command `$cmd`\n",
+    })
+}
+
+// ============================================================================
+// Pure in-memory dispatch (VM-testable) & Host I/O dispatch
+// ============================================================================
+
+priv fn read_from_map(path: str, files: Map<str, str>, stdin_text: str) -> str fails { InputError } {
+    if path == "-" {
+        return stdin_text.clone()
+    }
+    let .Some(text) = files.lookup(path) else {
+        fail .Io("could not read `$path`")
+    }
+    text
+}
+
+/// Dispatch CLI arguments purely against an in-memory file map and stdin text.
+priv fn dispatch_in_memory(args: Vec<str>, files: Map<str, str>, stdin_text: str) -> Output {
+    match parse_args(args) {
+        .Immediate(out) => out
+        .Check { path, schema_path, as_json } => {
+            let src = read_from_map(path, files, stdin_text) catch {
+                err => return make_input_error_output("check", err, as_json)
+            }
+            let schema_src: Option<str> = match schema_path {
+                .Some(sp) => {
+                    let s = read_from_map(sp, files, stdin_text) catch {
+                        err => return make_input_error_output("check", err, as_json)
+                    }
+                    .Some(move s)
+                }
+                .None => .None
+            }
+            run_check_str(src, path, schema_src, as_json)
+        }
+        .Eval { pol_path, ent_path, req_path, as_json } => {
+            let pol_src = read_from_map(pol_path, files, stdin_text) catch {
+                err => return make_input_error_output("eval", err, as_json)
+            }
+            let ent_src = read_from_map(ent_path, files, stdin_text) catch {
+                err => return make_input_error_output("eval", err, as_json)
+            }
+            let req_src = read_from_map(req_path, files, stdin_text) catch {
+                err => return make_input_error_output("eval", err, as_json)
+            }
+            run_eval_str(pol_src, ent_src, req_src, as_json)
+        }
+        .Diff { old_path, new_path, ent_path, actions, as_json } => {
+            let old_src = read_from_map(old_path, files, stdin_text) catch {
+                err => return make_input_error_output("diff", err, as_json)
+            }
+            let new_src = read_from_map(new_path, files, stdin_text) catch {
+                err => return make_input_error_output("diff", err, as_json)
+            }
+            let ent_src = read_from_map(ent_path, files, stdin_text) catch {
+                err => return make_input_error_output("diff", err, as_json)
+            }
+            run_diff_str(old_src, new_src, ent_src, actions, as_json)
+        }
+        .Partial { pol_path, ent_path, req, as_json } => {
+            let pol_src = read_from_map(pol_path, files, stdin_text) catch {
+                err => return make_input_error_output("partial", err, as_json)
+            }
+            let ent_src = read_from_map(ent_path, files, stdin_text) catch {
+                err => return make_input_error_output("partial", err, as_json)
+            }
+            run_partial_str(pol_src, ent_src, req, as_json)
+        }
+        .Verify { pol_path, ent_path, actions, filter, property, as_json } => {
+            let pol_src = read_from_map(pol_path, files, stdin_text) catch {
+                err => return make_input_error_output("verify", err, as_json)
+            }
+            let ent_src = read_from_map(ent_path, files, stdin_text) catch {
+                err => return make_input_error_output("verify", err, as_json)
+            }
+            run_verify_str(pol_src, ent_src, actions, filter, property, as_json)
+        }
+        .Fmt { path, mode, as_json } => {
+            let src = read_from_map(path, files, stdin_text) catch {
+                err => return make_input_error_output("fmt", err, as_json)
+            }
+            run_fmt_str(src, path, mode, as_json)
+        }
+        .Schema { path, as_json } => {
+            let src = read_from_map(path, files, stdin_text) catch {
+                err => return make_input_error_output("schema", err, as_json)
+            }
+            run_schema_str(src, as_json)
+        }
+        .Ast { path, as_json } => {
+            let src = read_from_map(path, files, stdin_text) catch {
+                err => return make_input_error_output("ast", err, as_json)
+            }
+            run_ast_str(src, as_json)
+        }
+    }
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    if s.is_empty() {
+        return
+    }
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("error: failed to write to stdout")
+    }
+}
+
+priv fn emit_output(out: Output) -> u8 needs { std.sys.Stdio } {
+    write_stdout(out.stdout)
+    if !out.stderr.is_empty() {
+        let trimmed = if out.stderr.ends_with("\n") {
+            let s: view str = out.stderr[0..(out.stderr.len() - 1)]
+            s.to_owned()
+        } else {
+            out.stderr.clone()
+        }
+        std.sys.Stdio.eprintln(trimmed)
+    }
+    out.exit_code
+}
+
+priv fn read_input_source(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { InputError } {
+    if path == "-" {
+        let raw = std.sys.Stdio.read_all_bytes(16_777_216) catch {
+            std.sys.IoError { .. } => fail .Io("could not read from stdin `-`")
+        }
+        let text = raw.to_str() catch {
+            std.Malformed { .. } => fail .Utf8("stdin `-` is not valid UTF-8")
+        }
+        return text
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail .Io("could not read `$path`")
+        std.Malformed { .. } => fail .Utf8("`$path` is not valid UTF-8")
+    }
+    text
+}
+
+/// Dispatch CLI arguments against `std.sys.Fs` and `std.sys.Stdio` and return the exit code.
+pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let out = match parse_args(args) {
+        .Immediate(immediate) => immediate
+        .Check { path, schema_path, as_json } => {
+            let src = read_input_source(path) catch {
+                err => return emit_output(make_input_error_output("check", err, as_json))
+            }
+            let schema_src: Option<str> = match schema_path {
+                .Some(sp) => {
+                    let s = read_input_source(sp) catch {
+                        err => return emit_output(make_input_error_output("check", err, as_json))
+                    }
+                    .Some(move s)
+                }
+                .None => .None
+            }
+            run_check_str(src, path, schema_src, as_json)
+        }
+        .Eval { pol_path, ent_path, req_path, as_json } => {
+            let pol_src = read_input_source(pol_path) catch {
+                err => return emit_output(make_input_error_output("eval", err, as_json))
+            }
+            let ent_src = read_input_source(ent_path) catch {
+                err => return emit_output(make_input_error_output("eval", err, as_json))
+            }
+            let req_src = read_input_source(req_path) catch {
+                err => return emit_output(make_input_error_output("eval", err, as_json))
+            }
+            run_eval_str(pol_src, ent_src, req_src, as_json)
+        }
+        .Diff { old_path, new_path, ent_path, actions, as_json } => {
+            let old_src = read_input_source(old_path) catch {
+                err => return emit_output(make_input_error_output("diff", err, as_json))
+            }
+            let new_src = read_input_source(new_path) catch {
+                err => return emit_output(make_input_error_output("diff", err, as_json))
+            }
+            let ent_src = read_input_source(ent_path) catch {
+                err => return emit_output(make_input_error_output("diff", err, as_json))
+            }
+            run_diff_str(old_src, new_src, ent_src, actions, as_json)
+        }
+        .Partial { pol_path, ent_path, req, as_json } => {
+            let pol_src = read_input_source(pol_path) catch {
+                err => return emit_output(make_input_error_output("partial", err, as_json))
+            }
+            let ent_src = read_input_source(ent_path) catch {
+                err => return emit_output(make_input_error_output("partial", err, as_json))
+            }
+            run_partial_str(pol_src, ent_src, req, as_json)
+        }
+        .Verify { pol_path, ent_path, actions, filter, property, as_json } => {
+            let pol_src = read_input_source(pol_path) catch {
+                err => return emit_output(make_input_error_output("verify", err, as_json))
+            }
+            let ent_src = read_input_source(ent_path) catch {
+                err => return emit_output(make_input_error_output("verify", err, as_json))
+            }
+            run_verify_str(pol_src, ent_src, actions, filter, property, as_json)
+        }
+        .Fmt { path, mode, as_json } => {
+            let src = read_input_source(path) catch {
+                err => return emit_output(make_input_error_output("fmt", err, as_json))
+            }
+            run_fmt_str(src, path, mode, as_json)
+        }
+        .Schema { path, as_json } => {
+            let src = read_input_source(path) catch {
+                err => return emit_output(make_input_error_output("schema", err, as_json))
+            }
+            run_schema_str(src, as_json)
+        }
+        .Ast { path, as_json } => {
+            let src = read_input_source(path) catch {
+                err => return emit_output(make_input_error_output("ast", err, as_json))
+            }
+            run_ast_str(src, as_json)
+        }
+    }
+    emit_output(out)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    dispatch(std.os.args())
 }

@@ -17,196 +17,283 @@ priv fn is_digit(c: u8) -> bool {
 }
 
 priv fn keyword_or_ident(word: view str) -> TokenKind {
-    if word == "true" { return .KwTrue }
-    if word == "false" { return .KwFalse }
-    if word == "if" { return .KwIf }
-    if word == "then" { return .KwThen }
-    if word == "else" { return .KwElse }
-    if word == "in" { return .KwIn }
-    if word == "is" { return .KwIs }
-    if word == "has" { return .KwHas }
-    if word == "like" { return .KwLike }
-    .Ident
+    match word.len() {
+        2 => {
+            if word == "if" { return .KwIf }
+            if word == "in" { return .KwIn }
+            if word == "is" { return .KwIs }
+            .Ident
+        }
+        3 => if word == "has" { .KwHas } else { .Ident }
+        4 => {
+            if word == "true" { return .KwTrue }
+            if word == "then" { return .KwThen }
+            if word == "else" { return .KwElse }
+            if word == "like" { return .KwLike }
+            .Ident
+        }
+        5 => if word == "false" { .KwFalse } else { .Ident }
+        _ => .Ident
+    }
+}
+
+priv fn token_static_text(kind: TokenKind) -> str {
+    match kind {
+        .KwTrue => "true"
+        .KwFalse => "false"
+        .KwIf => "if"
+        .KwThen => "then"
+        .KwElse => "else"
+        .KwIn => "in"
+        .KwIs => "is"
+        .KwHas => "has"
+        .KwLike => "like"
+        .LParen => "("
+        .RParen => ")"
+        .LBrace => "{"
+        .RBrace => "}"
+        .LBracket => "["
+        .RBracket => "]"
+        .Comma => ","
+        .Semi => ";"
+        .Colon => ":"
+        .ColonColon => "::"
+        .Dot => "."
+        .At => "@"
+        .Question => "?"
+        .EqEq => "=="
+        .BangEq => "!="
+        .Lt => "<"
+        .LtEq => "<="
+        .Gt => ">"
+        .GtEq => ">="
+        .AndAnd => "&&"
+        .OrOr => "||"
+        .Bang => "!"
+        .Plus => "+"
+        .Minus => "-"
+        .Star => "*"
+        _ => ""
+    }
+}
+
+/// Scan the next token starting at byte offset `i`, advancing `i` to the token's end
+/// and writing the token's start offset into `tok_start`. Shared by `lex` and `Parser`.
+priv fn lex_next(src: str, mut i: u64, mut tok_start: u64) -> TokenKind fails { ParseError } {
+    let n = src.len()
+
+    // Skip whitespace and `//` line comments
+    while i < n {
+        let c = src.byte(i)
+        if is_ws(c) {
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n {
+            let next = src.byte(i + 1)
+            if next == '/' {
+                i += 2
+                while i < n && src.byte(i) != '\n' {
+                    i += 1
+                }
+                continue
+            }
+            if next == '*' {
+                fail ParseError.new(
+                    .UnexpectedChar,
+                    Span.new(i, i + 2),
+                    "Cedar does not support `/* ... */` block comments; use `//` line comments",
+                )
+            }
+        }
+        break
+    }
+
+    if i >= n {
+        tok_start = n
+        return .Eof
+    }
+
+    tok_start = i
+    let c = src.byte(i)
+
+    // Identifiers and reserved keywords
+    if is_ident_start(c) {
+        i += 1
+        while i < n && is_ident_cont(src.byte(i)) {
+            i += 1
+        }
+        let slice: view str = src[tok_start..i]
+        return keyword_or_ident(slice)
+    }
+
+    // Integer literal (unsigned digit sequence; unary minus handled by parser)
+    if is_digit(c) {
+        i += 1
+        while i < n && is_digit(src.byte(i)) {
+            i += 1
+        }
+        return .IntLit
+    }
+
+    // String literal: "..." (raw inner bytes stored; escapes validated by parser)
+    if c == '"' {
+        i += 1
+        while i < n {
+            let b = src.byte(i)
+            if b == '\\' {
+                if i + 1 >= n {
+                    fail ParseError.new(
+                        .UnterminatedString,
+                        Span.new(tok_start, n),
+                        "unterminated string literal after escape",
+                    )
+                }
+                i += 2
+            } else if b == '"' {
+                i += 1
+                return .StrLit
+            } else if b == '\n' || b == '\r' {
+                fail ParseError.new(
+                    .UnterminatedString,
+                    Span.new(tok_start, i),
+                    "unterminated string literal before newline",
+                )
+            } else {
+                i += 1
+            }
+        }
+        fail ParseError.new(
+            .UnterminatedString,
+            Span.new(tok_start, n),
+            "unterminated string literal",
+        )
+    }
+
+    // Single- and two-character operators and delimiters
+    let has_next = i + 1 < n
+    match c {
+        '(' => { i += 1; .LParen }
+        ')' => { i += 1; .RParen }
+        '{' => { i += 1; .LBrace }
+        '}' => { i += 1; .RBrace }
+        '[' => { i += 1; .LBracket }
+        ']' => { i += 1; .RBracket }
+        ',' => { i += 1; .Comma }
+        ';' => { i += 1; .Semi }
+        '.' => { i += 1; .Dot }
+        '@' => { i += 1; .At }
+        '?' => { i += 1; .Question }
+        '+' => { i += 1; .Plus }
+        '-' => { i += 1; .Minus }
+        '*' => { i += 1; .Star }
+        ':' => {
+            if has_next && src.byte(i + 1) == ':' {
+                i += 2
+                .ColonColon
+            } else {
+                i += 1
+                .Colon
+            }
+        }
+        '=' => {
+            if has_next && src.byte(i + 1) == '=' {
+                i += 2
+                .EqEq
+            } else {
+                fail ParseError.new(
+                    .UnexpectedChar,
+                    Span.new(tok_start, i + 1),
+                    "unexpected character in Cedar input",
+                )
+            }
+        }
+        '!' => {
+            if has_next && src.byte(i + 1) == '=' {
+                i += 2
+                .BangEq
+            } else {
+                i += 1
+                .Bang
+            }
+        }
+        '<' => {
+            if has_next && src.byte(i + 1) == '=' {
+                i += 2
+                .LtEq
+            } else {
+                i += 1
+                .Lt
+            }
+        }
+        '>' => {
+            if has_next && src.byte(i + 1) == '=' {
+                i += 2
+                .GtEq
+            } else {
+                i += 1
+                .Gt
+            }
+        }
+        '&' => {
+            if has_next && src.byte(i + 1) == '&' {
+                i += 2
+                .AndAnd
+            } else {
+                fail ParseError.new(
+                    .UnexpectedChar,
+                    Span.new(tok_start, i + 1),
+                    "unexpected character in Cedar input",
+                )
+            }
+        }
+        '|' => {
+            if has_next && src.byte(i + 1) == '|' {
+                i += 2
+                .OrOr
+            } else {
+                fail ParseError.new(
+                    .UnexpectedChar,
+                    Span.new(tok_start, i + 1),
+                    "unexpected character in Cedar input",
+                )
+            }
+        }
+        _ => {
+            fail ParseError.new(
+                .UnexpectedChar,
+                Span.new(tok_start, i + 1),
+                "unexpected character in Cedar input",
+            )
+        }
+    }
 }
 
 /// Lex a Cedar source string into a flat token stream terminated by `TokenKind.Eof`.
 /// String literal tokens store their raw inner contents (between quotes) so the parser
 /// can distinguish normal Cedar string escapes from `like` pattern escapes (`\*`).
 pub fn lex(src: str) -> Vec<Token> fails { ParseError } {
-    let tokens: Vec<Token> = []
     let n = src.len()
+    let tokens = Vec.with_capacity<Token>((n >> 2) + 4)
     let i: u64 = 0
+    let start: u64 = 0
 
-    while i < n {
-        let c = src.byte(i)
-
-        // Skip ASCII whitespace
-        if is_ws(c) {
-            i += 1
-            continue
-        }
-
-        // Line comment: // ... \n
-        if c == '/' && i + 1 < n && src.byte(i + 1) == '/' {
-            i += 2
-            while i < n && src.byte(i) != '\n' {
-                i += 1
-            }
-            continue
-        }
-
-        // Block comment check (not valid in Cedar)
-        if c == '/' && i + 1 < n && src.byte(i + 1) == '*' {
-            fail ParseError.new(
-                .UnexpectedChar,
-                Span.new(i, i + 2),
-                "Cedar does not support `/* ... */` block comments; use `//` line comments",
-            )
-        }
-
-        // Identifiers and reserved keywords
-        if is_ident_start(c) {
-            let start = i
-            i += 1
-            while i < n && is_ident_cont(src.byte(i)) {
-                i += 1
-            }
+    loop {
+        let kind = lex_next(src, mut i, mut start)?
+        let text = if kind is .Ident | .IntLit {
             let slice: view str = src[start..i]
-            let kind = keyword_or_ident(slice)
-            tokens.push(Token { kind, span: Span.new(start, i), text: slice.to_owned() })
-            continue
+            slice.to_owned()
+        } else if kind == .StrLit {
+            let inner: view str = src[(start + 1)..(i - 1)]
+            inner.to_owned()
+        } else {
+            token_static_text(kind)
         }
-
-        // Integer literal (unsigned digit sequence; unary minus handled by parser)
-        if is_digit(c) {
-            let start = i
-            i += 1
-            while i < n && is_digit(src.byte(i)) {
-                i += 1
-            }
-            let slice: view str = src[start..i]
-            tokens.push(Token { kind: .IntLit, span: Span.new(start, i), text: slice.to_owned() })
-            continue
-        }
-
-        // String literal: "..." (raw inner bytes stored; escapes validated by parser)
-        if c == '"' {
-            let start = i
-            i += 1
-            let closed = false
-            while i < n {
-                let b = src.byte(i)
-                if b == '\\' {
-                    if i + 1 >= n {
-                        fail ParseError.new(
-                            .UnterminatedString,
-                            Span.new(start, n),
-                            "unterminated string literal after escape",
-                        )
-                    }
-                    i += 2
-                } else if b == '"' {
-                    let inner: view str = src[(start + 1)..i]
-                    i += 1
-                    tokens.push(Token {
-                        kind: .StrLit,
-                        span: Span.new(start, i),
-                        text: inner.to_owned(),
-                    })
-                    closed = true
-                    break
-                } else if b == '\n' || b == '\r' {
-                    fail ParseError.new(
-                        .UnterminatedString,
-                        Span.new(start, i),
-                        "unterminated string literal before newline",
-                    )
-                } else {
-                    i += 1
-                }
-            }
-            if !closed {
-                fail ParseError.new(
-                    .UnterminatedString,
-                    Span.new(start, n),
-                    "unterminated string literal",
-                )
-            }
-            continue
-        }
-
-        // Two-character operators
-        if i + 1 < n {
-            let next = src.byte(i + 1)
-            if c == ':' && next == ':' {
-                tokens.push(Token { kind: .ColonColon, span: Span.new(i, i + 2), text: "::" })
-                i += 2
-                continue
-            }
-            if c == '=' && next == '=' {
-                tokens.push(Token { kind: .EqEq, span: Span.new(i, i + 2), text: "==" })
-                i += 2
-                continue
-            }
-            if c == '!' && next == '=' {
-                tokens.push(Token { kind: .BangEq, span: Span.new(i, i + 2), text: "!=" })
-                i += 2
-                continue
-            }
-            if c == '<' && next == '=' {
-                tokens.push(Token { kind: .LtEq, span: Span.new(i, i + 2), text: "<=" })
-                i += 2
-                continue
-            }
-            if c == '>' && next == '=' {
-                tokens.push(Token { kind: .GtEq, span: Span.new(i, i + 2), text: ">=" })
-                i += 2
-                continue
-            }
-            if c == '&' && next == '&' {
-                tokens.push(Token { kind: .AndAnd, span: Span.new(i, i + 2), text: "&&" })
-                i += 2
-                continue
-            }
-            if c == '|' && next == '|' {
-                tokens.push(Token { kind: .OrOr, span: Span.new(i, i + 2), text: "||" })
-                i += 2
-                continue
-            }
-        }
-
-        // Single-character tokens
-        let start = i
-        i += 1
-        match c {
-            '(' => tokens.push(Token { kind: .LParen, span: Span.new(start, i), text: "(" })
-            ')' => tokens.push(Token { kind: .RParen, span: Span.new(start, i), text: ")" })
-            '{' => tokens.push(Token { kind: .LBrace, span: Span.new(start, i), text: "{" })
-            '}' => tokens.push(Token { kind: .RBrace, span: Span.new(start, i), text: "}" })
-            '[' => tokens.push(Token { kind: .LBracket, span: Span.new(start, i), text: "[" })
-            ']' => tokens.push(Token { kind: .RBracket, span: Span.new(start, i), text: "]" })
-            ',' => tokens.push(Token { kind: .Comma, span: Span.new(start, i), text: "," })
-            ';' => tokens.push(Token { kind: .Semi, span: Span.new(start, i), text: ";" })
-            ':' => tokens.push(Token { kind: .Colon, span: Span.new(start, i), text: ":" })
-            '.' => tokens.push(Token { kind: .Dot, span: Span.new(start, i), text: "." })
-            '@' => tokens.push(Token { kind: .At, span: Span.new(start, i), text: "@" })
-            '?' => tokens.push(Token { kind: .Question, span: Span.new(start, i), text: "?" })
-            '<' => tokens.push(Token { kind: .Lt, span: Span.new(start, i), text: "<" })
-            '>' => tokens.push(Token { kind: .Gt, span: Span.new(start, i), text: ">" })
-            '!' => tokens.push(Token { kind: .Bang, span: Span.new(start, i), text: "!" })
-            '+' => tokens.push(Token { kind: .Plus, span: Span.new(start, i), text: "+" })
-            '-' => tokens.push(Token { kind: .Minus, span: Span.new(start, i), text: "-" })
-            '*' => tokens.push(Token { kind: .Star, span: Span.new(start, i), text: "*" })
-            _ => {
-                fail ParseError.new(
-                    .UnexpectedChar,
-                    Span.new(start, i),
-                    "unexpected character in Cedar input",
-                )
-            }
+        tokens.push(Token { kind, span: Span.new(start, i), text })
+        if kind == .Eof {
+            break
         }
     }
 
-    tokens.push(Token { kind: .Eof, span: Span.new(n, n), text: "" })
     tokens
 }

@@ -1,0 +1,15 @@
+/// `cedar.ffi`: native C-ABI shared library (`cdylib`) exposing Cedar policy
+/// formatting, linting, schema validation, and request evaluation with zero
+/// capabilities (`caps: []`) and an auto-generated C11 header (`--emit-header`).
+Package {
+    name: "cedar.ffi"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "cedar", caps: [] }
+    ]
+    caps: []
+    ffi: Ffi {
+        symbols: ["cedar_ffi_*"]
+    }
+}

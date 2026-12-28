@@ -1,0 +1,203 @@
+namespace cedar.ffi
+
+priv fn copy_to_out(msg: str, mut out: [u8]) -> Option<u64> {
+    let n = msg.len()
+    if n > out.len() || n > 2_000_000_000 {
+        return .None
+    }
+    for i in 0..n {
+        out[i] = msg.byte(i)
+    }
+    .Some(n)
+}
+
+priv fn write_ok(msg: str, mut out: [u8]) -> i32 {
+    let .Some(n) = copy_to_out(msg, mut out) else {
+        return -1
+    }
+    n.to_i32()
+}
+
+priv fn write_err(msg: str, mut out: [u8]) -> i32 {
+    let .Some(n) = copy_to_out(msg, mut out) else {
+        return -1
+    }
+    if n == 0 {
+        return -1
+    }
+    -(n.to_i32())
+}
+
+priv fn format_finding(src: str, f: cedar.LintFinding) -> str {
+    let lc = cedar.line_col(src, f.span.start)
+    let sev = if f.severity == .Error { "error" } else { "warning" }
+    "$sev[${std.text.show(f.code)}] at ${lc.line}:${lc.col} (policy #${f.policy_index}): ${f.message}"
+}
+
+priv fn fmt_inner(src: [u8], mut out: [u8]) -> i32 {
+    let text = std.text.from_utf8_slice(src) catch {
+        std.Malformed { .. } => {
+            return write_err("error: input is not valid UTF-8", mut out)
+        }
+    }
+    let set = cedar.parse_policy_set(text) catch {
+        err => {
+            return write_err(cedar.format_error(text, err), mut out)
+        }
+    }
+    let formatted = cedar.format_policy_set(set)
+    write_ok(formatted, mut out)
+}
+
+priv fn check_inner(pol: [u8], schema: [u8], mut out: [u8]) -> i32 {
+    let pol_text = std.text.from_utf8_slice(pol) catch {
+        std.Malformed { .. } => {
+            return write_err("error: policies input is not valid UTF-8", mut out)
+        }
+    }
+    let set = cedar.parse_policy_set(pol_text) catch {
+        err => {
+            return write_err("policy ${cedar.format_error(pol_text, err)}", mut out)
+        }
+    }
+
+    let has_schema = false
+    let ns_count: u64 = 0
+    let ent_count: u64 = 0
+    let act_count: u64 = 0
+
+    let findings: Vec<cedar.LintFinding> = if schema.len() > 0 {
+        let schema_text = std.text.from_utf8_slice(schema) catch {
+            std.Malformed { .. } => {
+                return write_err("error: schema input is not valid UTF-8", mut out)
+            }
+        }
+        if !schema_text.trim().is_empty() {
+            let parsed_schema = cedar.parse_schema(schema_text) catch {
+                err => {
+                    return write_err("schema ${cedar.format_error(schema_text, err)}", mut out)
+                }
+            }
+            has_schema = true
+            ns_count = parsed_schema.namespaces.len()
+            for ns in parsed_schema.namespaces {
+                ent_count += ns.entity_types.len()
+                act_count += ns.actions.len()
+            }
+            cedar.validate_policies(set, parsed_schema)
+        } else {
+            cedar.lint_policies(set)
+        }
+    } else {
+        cedar.lint_policies(set)
+    }
+
+    let report = std.bytes.Bytes.new()
+    let err_count: u64 = 0
+    let warn_count: u64 = 0
+
+    for f in findings {
+        report.push_str(format_finding(pol_text, f))
+        report.push_byte('\n')
+        if f.severity == .Error {
+            err_count += 1
+        } else {
+            warn_count += 1
+        }
+    }
+
+    let pol_count = set.policies.len()
+    if !findings.is_empty() {
+        report.push_str("---\n")
+    }
+    let mode_summary = if has_schema {
+        "schema validated: $ns_count namespace(s), $ent_count entity type(s), $act_count action(s)"
+    } else {
+        "lint only (no schema)"
+    }
+
+    if err_count > 0 {
+        report.push_str("failed: $err_count error(s), $warn_count warning(s) in $pol_count policy(s) ($mode_summary)\n")
+        let s = report.to_str() ?? "failed: validation errors"
+        return write_err(s, mut out)
+    }
+
+    report.push_str("ok: $pol_count policy(s) checked — 0 error(s), $warn_count warning(s) ($mode_summary)\n")
+    let s = report.to_str() ?? "ok"
+    write_ok(s, mut out)
+}
+
+priv fn eval_inner(pol: [u8], entities: [u8], request: [u8], as_json: bool, mut out: [u8]) -> i32 {
+    let pol_text = std.text.from_utf8_slice(pol) catch {
+        std.Malformed { .. } => return write_err("error: policies input is not valid UTF-8", mut out)
+    }
+    let ent_text = std.text.from_utf8_slice(entities) catch {
+        std.Malformed { .. } => return write_err("error: entities input is not valid UTF-8", mut out)
+    }
+    let req_text = std.text.from_utf8_slice(request) catch {
+        std.Malformed { .. } => return write_err("error: request input is not valid UTF-8", mut out)
+    }
+    let set = cedar.parse_policy_set(pol_text) catch {
+        err => return write_err("policy ${cedar.format_error(pol_text, err)}", mut out)
+    }
+    let store = cedar.parse_entities_json(ent_text) catch {
+        err => return write_err("entities error: ${err.message}", mut out)
+    }
+    let req = cedar.parse_request_json(req_text) catch {
+        err => return write_err("request error: ${err.message}", mut out)
+    }
+    let resp = cedar.authorize(set, store, req)
+    let rendered = if as_json {
+        cedar.format_response_json(resp)
+    } else {
+        cedar.format_response_explain(set, resp)
+    }
+    write_ok(rendered, mut out)
+}
+
+/// Write the `cedar-blood` library version string into `out`.
+///
+/// Returns bytes written (`>= 0`) on success, or `-1` if `out` is too small.
+@export("cedar_ffi_version")
+pub fn ffi_version(mut out: [u8]) -> i32 {
+    write_ok("cedar-blood 0.1.0", mut out)
+}
+
+/// Parse and format a Cedar policy set into canonical Cedar syntax.
+///
+/// Returns bytes written (`>= 0`) on success, `-len` when an error message of `len`
+/// UTF-8 bytes was written to `out`, or `-1` if `out` is too small.
+@export("cedar_ffi_fmt")
+pub fn ffi_fmt(src: [u8], mut out: [u8]) -> i32 {
+    fmt_inner(src, mut out)
+}
+
+/// Parse, lint, and optionally schema-validate a Cedar policy set.
+///
+/// Pass an empty `schema` slice (`(NULL, 0)`) to run policy lints without schema validation.
+/// Returns bytes written (`>= 0`) when 0 errors were found, `-len` when an error report
+/// of `len` UTF-8 bytes was written to `out`, or `-1` if `out` is too small.
+@export("cedar_ffi_check")
+pub fn ffi_check(pol: [u8], schema: [u8], mut out: [u8]) -> i32 {
+    check_inner(pol, schema, mut out)
+}
+
+/// Evaluate a Cedar authorization request JSON against policies and entities JSON,
+/// writing a human-readable explanation and per-policy trace into `out`.
+///
+/// Returns bytes written (`>= 0`) on evaluation success, `-len` on parse/JSON error
+/// written to `out`, or `-1` if `out` is too small.
+@export("cedar_ffi_eval_explain")
+pub fn ffi_eval_explain(pol: [u8], entities: [u8], request: [u8], mut out: [u8]) -> i32 {
+    eval_inner(pol, entities, request, false, mut out)
+}
+
+/// Evaluate a Cedar authorization request JSON against policies and entities JSON,
+/// writing a structured JSON authorization response into `out`.
+///
+/// Returns bytes written (`>= 0`) on evaluation success, `-len` on parse/JSON error
+/// written to `out`, or `-1` if `out` is too small.
+@export("cedar_ffi_eval_json")
+pub fn ffi_eval_json(pol: [u8], entities: [u8], request: [u8], mut out: [u8]) -> i32 {
+    eval_inner(pol, entities, request, true, mut out)
+}

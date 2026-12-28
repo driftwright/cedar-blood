@@ -29,22 +29,64 @@ priv fn val_vec_contains(items: Vec<Value>, needle: Value) -> bool {
     false
 }
 
+/// Borrow a value by key in a Cedar record entry list without cloning.
+pub fn value_record_get_view(entries: Vec<ValueEntry>, key: str) -> Option<view Value> {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return .Some(entries[i].value)
+        }
+    }
+    .None
+}
+
 /// Look up a key in a Cedar record entry list.
 pub fn value_record_get(entries: Vec<ValueEntry>, key: str) -> Option<Value> {
-    for entry in entries {
-        if entry.key == key {
-            return .Some(entry.value.clone())
-        }
+    if value_record_get_view(entries, key) is .Some(v) {
+        return .Some(v.to_owned())
     }
     .None
 }
 
 /// Construct a deduplicated Cedar `Value.Set` using `value_eq`.
 pub fn value_set_from(items: Vec<Value>) -> Value {
-    let out: Vec<Value> = []
+    if items.is_empty() {
+        return .Set([])
+    }
+    let out: Vec<Value> = Vec.with_capacity<Value>(items.len())
     for item in items {
         if !val_vec_contains(out, item) {
             out.push(item.clone())
+        }
+    }
+    .Set(move out)
+}
+
+/// Construct a deduplicated Cedar `Value.Set` by consuming `items` without cloning elements.
+pub fn value_set_from_owned(move items: Vec<Value>) -> Value {
+    let n = items.len()
+    if n <= 1 {
+        return .Set(move items)
+    }
+    let has_dup = false
+    for i in 1..n {
+        for j in 0..i {
+            if value_eq(items[i], items[j]) {
+                has_dup = true
+                break
+            }
+        }
+        if has_dup {
+            break
+        }
+    }
+    if !has_dup {
+        return .Set(move items)
+    }
+    let out: Vec<Value> = Vec.with_capacity<Value>(n)
+    items.reverse()
+    while (try items.pop()).ok() is .Some(item) {
+        if !val_vec_contains(out, item) {
+            out.push(move item)
         }
     }
     .Set(move out)
@@ -59,11 +101,17 @@ pub fn value_eq(a: Value, b: Value) -> bool {
         .Bool(x) => if b is .Bool(y) { x == y } else { false }
         .Long(x) => if b is .Long(y) { x == y } else { false }
         .Str(x) => if b is .Str(y) { x == y } else { false }
-        .Entity(x) => if b is .Entity(y) { x == y } else { false }
+        .Entity(x) => if b is .Entity(y) { x.id == y.id && x.entity_type == y.entity_type } else { false }
         .Ip(x) => if b is .Ip(y) { x == y } else { false }
         .Dec(x) => if b is .Dec(y) { x == y } else { false }
         .Set(xs) => {
             let .Set(ys) = b else { return false }
+            if xs.is_empty() {
+                return ys.is_empty()
+            }
+            if ys.is_empty() {
+                return false
+            }
             for x in xs {
                 if !val_vec_contains(ys, x) {
                     return false
@@ -78,15 +126,29 @@ pub fn value_eq(a: Value, b: Value) -> bool {
         }
         .Record(xs) => {
             let .Record(ys) = b else { return false }
+            if xs.is_empty() {
+                return ys.is_empty()
+            }
+            if ys.is_empty() {
+                return false
+            }
             for ex in xs {
-                let .Some(yv) = value_record_get(ys, ex.key) else { return false }
+                let .Some(yv) = value_record_get_view(ys, ex.key) else { return false }
                 if !value_eq(ex.value, yv) {
                     return false
                 }
             }
-            for ey in ys {
-                let .Some(xv) = value_record_get(xs, ey.key) else { return false }
-                if !value_eq(xv, ey.value) {
+            for j in 0..ys.len() {
+                let ey = ys[j]
+                let .Some(xv) = value_record_get_view(xs, ey.key) else { return false }
+                let is_dup = for k in 0..j {
+                    if ys[k].key == ey.key {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if is_dup && !value_eq(xv, ey.value) {
                     return false
                 }
             }
@@ -128,59 +190,141 @@ priv fn val_find_segment(text: str, start: u64, end: u64, needle: str) -> Option
     .None
 }
 
+priv fn val_pat_seg_len(pattern: Vec<PatternElem>, p_start: u64, p_end: u64) -> u64 {
+    let total: u64 = 0
+    for i in p_start..p_end {
+        if pattern[i] is .Literal(lit) {
+            total += lit.len()
+        }
+    }
+    total
+}
+
+priv fn val_pat_seg_eq_at(text: str, offset: u64, pattern: Vec<PatternElem>, p_start: u64, p_end: u64) -> bool {
+    let cur = offset
+    for i in p_start..p_end {
+        if pattern[i] is .Literal(lit) {
+            if !val_bytes_eq_at(text, cur, lit) {
+                return false
+            }
+            cur += lit.len()
+        }
+    }
+    true
+}
+
+priv fn val_pat_seg_first_byte(pattern: Vec<PatternElem>, p_start: u64, p_end: u64) -> u8 {
+    for i in p_start..p_end {
+        if pattern[i] is .Literal(lit) {
+            if !lit.is_empty() {
+                return lit.byte(0)
+            }
+        }
+    }
+    0
+}
+
+priv fn val_pat_seg_find(
+    text: str,
+    start: u64,
+    end: u64,
+    pattern: Vec<PatternElem>,
+    p_start: u64,
+    p_end: u64,
+    seg_len: u64,
+) -> Option<u64> {
+    if seg_len == 0 {
+        return .Some(start)
+    }
+    if end < start || end - start < seg_len {
+        return .None
+    }
+    if p_end == p_start + 1 {
+        if pattern[p_start] is .Literal(lit) {
+            return val_find_segment(text, start, end, lit)
+        }
+    }
+    let last = end - seg_len
+    let first_byte = val_pat_seg_first_byte(pattern, p_start, p_end)
+    let pos = start
+    while pos <= last {
+        if text.byte(pos) == first_byte && val_pat_seg_eq_at(text, pos, pattern, p_start, p_end) {
+            return .Some(pos)
+        }
+        pos += 1
+    }
+    .None
+}
+
 /// Exact Cedar `like` wildcard matcher over `PatternElem`.
-/// Splits on `*` wildcards and performs deterministic leftmost non-overlapping
-/// segment matching in polynomial time (immune to exponential backtracking).
+/// Matches directly over `pattern` with zero heap allocations and deterministic
+/// leftmost non-overlapping segment scanning in polynomial time.
 pub fn match_like(text: str, pattern: Vec<PatternElem>) -> bool {
-    let segments: Vec<str> = []
-    let cur = std.bytes.Bytes.new()
-    let has_wildcard = false
-    for elem in pattern {
-        match elem {
-            .Wildcard => {
-                let s = cur.to_str() ?? ""
-                segments.push(move s)
-                cur.clear()
-                has_wildcard = true
-            }
-            .Literal(lit) => {
-                cur.push_str(lit)
-            }
+    let plen = pattern.len()
+    if plen == 0 {
+        return text.is_empty()
+    }
+    if plen == 1 {
+        match pattern[0] {
+            .Wildcard => return true
+            .Literal(lit) => return text == lit
         }
     }
-    let tail = cur.to_str() ?? ""
-    segments.push(move tail)
 
-    if !has_wildcard {
-        return text == segments[0]
-    }
-
-    let seg_count = segments.len()
-    let prefix = segments[0]
-    let suffix = segments[seg_count - 1]
-
-    if text.len() < prefix.len() || !val_bytes_eq_at(text, 0, prefix) {
-        return false
-    }
-    let pos = prefix.len()
-
-    if text.len() - pos < suffix.len() {
-        return false
-    }
-    let end = text.len() - suffix.len()
-    if !val_bytes_eq_at(text, end, suffix) {
-        return false
-    }
-
-    for idx in 1..(seg_count - 1) {
-        let seg = segments[idx]
-        if seg.is_empty() {
-            continue
+    let first_wild = plen
+    for i in 0..plen {
+        if pattern[i] is .Wildcard {
+            first_wild = i
+            break
         }
-        let .Some(found) = val_find_segment(text, pos, end, seg) else {
+    }
+    if first_wild == plen {
+        let total_len = val_pat_seg_len(pattern, 0, plen)
+        if text.len() != total_len {
             return false
         }
-        pos = found + seg.len()
+        return val_pat_seg_eq_at(text, 0, pattern, 0, plen)
+    }
+
+    let prefix_len = val_pat_seg_len(pattern, 0, first_wild)
+    if text.len() < prefix_len || !val_pat_seg_eq_at(text, 0, pattern, 0, first_wild) {
+        return false
+    }
+    let pos = prefix_len
+
+    let last_wild = first_wild
+    let r = plen
+    while r > first_wild {
+        r -= 1
+        if pattern[r] is .Wildcard {
+            last_wild = r
+            break
+        }
+    }
+
+    let suffix_len = val_pat_seg_len(pattern, last_wild + 1, plen)
+    if text.len() - pos < suffix_len {
+        return false
+    }
+    let end = text.len() - suffix_len
+    if suffix_len > 0 && !val_pat_seg_eq_at(text, end, pattern, last_wild + 1, plen) {
+        return false
+    }
+
+    let idx = first_wild + 1
+    while idx < last_wild {
+        let seg_end = idx
+        while seg_end < last_wild && !(pattern[seg_end] is .Wildcard) {
+            seg_end += 1
+        }
+        let seg_len = val_pat_seg_len(pattern, idx, seg_end)
+        if seg_len > 0 {
+            let .Some(found) = val_pat_seg_find(text, pos, end, pattern, idx, seg_end, seg_len) else {
+                return false
+            }
+            pos = found + seg_len
+        }
+        idx = seg_end + 1
     }
     true
 }

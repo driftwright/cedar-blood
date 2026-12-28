@@ -1,0 +1,106 @@
+name: Deploy Playground to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: "0.0.23"
+
+jobs:
+  build:
+    name: Build WASM Playground
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang and lld (wasm-ld)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld curl ca-certificates gzip
+          clang --version
+          wasm-ld --version
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          host="linux-x86_64"
+          archive="blood-${ver}-${host}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          dir="${HOME}/.local/blood"
+
+          rm -rf "${dir}"
+          mkdir -p "${HOME}/.local"
+          tmp="$(mktemp -d "${HOME}/.local/blood.XXXXXX")"
+          cleanup() {
+            rc=$?
+            if [ -d "${tmp}/install/std-store" ]; then
+              find -P "${tmp}/install/std-store" -type d -exec chmod u+w {} + || true
+            fi
+            rm -rf "${tmp}" || true
+            return "${rc}"
+          }
+          trap cleanup EXIT
+
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+
+          (
+            cd "${tmp}"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            sha256sum -c archive.sha256
+          )
+
+          mkdir -p "${tmp}/install"
+          tar -xzf "${tmp}/${archive}" -C "${tmp}/install"
+          if [ ! -x "${tmp}/install/blood" ] || [ ! -s "${tmp}/install/std-store/sysroot.k2" ]; then
+            echo "error: expected blood binary and std-store/sysroot.k2 in archive" >&2
+            exit 1
+          fi
+
+          mv "${tmp}/install" "${dir}"
+          echo "${dir}" >> "${GITHUB_PATH}"
+          "${dir}/blood" --version
+
+      - name: Build web/cedar.wasm
+        run: |
+          set -euo pipefail
+          blood build cedar.wasm --target wasm32-unknown-unknown --emit cdylib --opt z --lto full -o web/cedar.wasm
+          raw_bytes="$(wc -c < web/cedar.wasm)"
+          gzip_bytes="$(gzip -9 -c web/cedar.wasm | wc -c)"
+          awk -v raw="${raw_bytes}" -v gz="${gzip_bytes}" \
+            'BEGIN { printf "web/cedar.wasm size: %d bytes (%.1f KiB) raw | %d bytes (%.1f KiB) gzipped\n", raw, raw/1024, gz, gz/1024 }'
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

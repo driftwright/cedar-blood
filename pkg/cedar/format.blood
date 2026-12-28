@@ -1,46 +1,73 @@
 namespace cedar
 
+@inline(never)
+priv fn fmt_push_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+}
+
+@inline(never)
+priv fn fmt_push_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(b)
+}
+
 priv fn hex_digit(v: u8) -> u8 {
     if v < 10 { '0' + v } else { 'a' + (v - 10) }
 }
 
-priv fn push_escaped_str(mut out: std.bytes.Bytes, s: str, escape_star: bool) {
-    out.push_byte('"')
-    for i in 0..s.len() {
+priv fn push_escaped_inner(mut out: std.bytes.Bytes, s: str, escape_star: bool) {
+    let n = s.len()
+    let run_start: u64 = 0
+    for i in 0..n {
         let b = s.byte(i)
-        match b {
-            '"' => out.push_str("\\\"")
-            '\\' => out.push_str("\\\\")
-            '\n' => out.push_str("\\n")
-            '\r' => out.push_str("\\r")
-            '\t' => out.push_str("\\t")
-            '\0' => out.push_str("\\0")
-            '*' if escape_star => out.push_str("\\*")
-            _ => {
-                if b < 0x20 || b == 0x7F {
-                    out.push_str("\\x")
-                    out.push_byte(hex_digit(b >> 4))
-                    out.push_byte(hex_digit(b & 0x0F))
-                } else {
-                    out.push_byte(b)
+        let needs_escape = b < 0x20 || b == 0x7F || b == '"' || b == '\\' || (escape_star && b == '*')
+        if needs_escape {
+            if i > run_start {
+                let seg: view str = s[run_start..i]
+                fmt_push_str(mut out, seg)
+            }
+            match b {
+                '"' => fmt_push_str(mut out, "\\\"")
+                '\\' => fmt_push_str(mut out, "\\\\")
+                '\n' => fmt_push_str(mut out, "\\n")
+                '\r' => fmt_push_str(mut out, "\\r")
+                '\t' => fmt_push_str(mut out, "\\t")
+                '\0' => fmt_push_str(mut out, "\\0")
+                '*' => fmt_push_str(mut out, "\\*")
+                _ => {
+                    fmt_push_str(mut out, "\\x")
+                    fmt_push_byte(mut out, hex_digit(b >> 4))
+                    fmt_push_byte(mut out, hex_digit(b & 0x0F))
                 }
             }
+            run_start = i + 1
         }
     }
-    out.push_byte('"')
+    if run_start < n {
+        let tail: view str = s[run_start..n]
+        fmt_push_str(mut out, tail)
+    }
+}
+
+priv fn push_escaped_str(mut out: std.bytes.Bytes, s: str, escape_star: bool) {
+    fmt_push_byte(mut out, '"')
+    push_escaped_inner(mut out, s, escape_star)
+    fmt_push_byte(mut out, '"')
 }
 
 priv fn is_simple_ident(s: str) -> bool {
-    if s.is_empty() { return false }
-    if s == "true" || s == "false" || s == "if" || s == "then" || s == "else"
-        || s == "in" || s == "is" || s == "has" || s == "like" {
-        return false
-    }
+    let n = s.len()
+    if n == 0 { return false }
     let c0 = s.byte(0)
     if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') {
         return false
     }
-    for i in 1..s.len() {
+    if n >= 2 && n <= 5 {
+        if s == "true" || s == "false" || s == "if" || s == "then" || s == "else"
+            || s == "in" || s == "is" || s == "has" || s == "like" {
+            return false
+        }
+    }
+    for i in 1..n {
         let c = s.byte(i)
         let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
         if !ok { return false }
@@ -50,23 +77,20 @@ priv fn is_simple_ident(s: str) -> bool {
 
 priv fn push_path(mut out: std.bytes.Bytes, path: Path) {
     for ns in path.namespaces {
-        out.push_str(ns)
-        out.push_str("::")
+        fmt_push_str(mut out, ns)
+        fmt_push_str(mut out, "::")
     }
-    out.push_str(path.basename)
+    fmt_push_str(mut out, path.basename)
 }
 
 priv fn push_entity_uid(mut out: std.bytes.Bytes, uid: EntityUid) {
     push_path(mut out, uid.entity_type)
-    out.push_str("::")
+    fmt_push_str(mut out, "::")
     push_escaped_str(mut out, uid.id, false)
 }
 
 priv fn push_slot(mut out: std.bytes.Bytes, slot: SlotId) {
-    match slot {
-        .Principal => out.push_str("?principal")
-        .Resource => out.push_str("?resource")
-    }
+    fmt_push_str(mut out, if slot is .Principal { "?principal" } else { "?resource" })
 }
 
 priv fn push_entity_or_slot(mut out: std.bytes.Bytes, target: EntityOrSlot) {
@@ -104,33 +128,57 @@ priv fn expr_prec(e: Expr) -> u8 {
     }
 }
 
+priv fn binary_op_str(op: BinaryOp) -> str {
+    match op {
+        .Or => " || "
+        .And => " && "
+        .Eq => " == "
+        .Neq => " != "
+        .Lt => " < "
+        .Lte => " <= "
+        .Gt => " > "
+        .Gte => " >= "
+        .In => " in "
+        .Add => " + "
+        .Sub => " - "
+        .Mul => " * "
+    }
+}
+
+priv fn push_expr_list(mut out: std.bytes.Bytes, items: Vec<Expr>) {
+    for i in 0..items.len() {
+        if i > 0 { fmt_push_str(mut out, ", ") }
+        push_expr_prec(mut out, items[i], 0)
+    }
+}
+
 priv fn push_expr_prec(mut out: std.bytes.Bytes, expr: Expr, min_prec: u8) {
     let p = expr_prec(expr)
     let wrap = p < min_prec
-    if wrap { out.push_byte('(') }
+    if wrap { fmt_push_byte(mut out, '(') }
     push_expr_raw(mut out, expr)
-    if wrap { out.push_byte(')') }
+    if wrap { fmt_push_byte(mut out, ')') }
 }
 
 priv fn push_expr_raw(mut out: std.bytes.Bytes, expr: Expr) {
     match expr {
-        .BoolLit(b) => out.push_str(if b { "true" } else { "false" })
+        .BoolLit(b) => fmt_push_str(mut out, if b { "true" } else { "false" })
         .IntLit(n) => out.push_i64(n)
         .StrLit(s) => push_escaped_str(mut out, s, false)
-        .Var(v) => match v {
-            .Principal => out.push_str("principal")
-            .Action => out.push_str("action")
-            .Resource => out.push_str("resource")
-            .Context => out.push_str("context")
-        }
+        .Var(v) => fmt_push_str(mut out, match v {
+            .Principal => "principal"
+            .Action => "action"
+            .Resource => "resource"
+            .Context => "context"
+        })
         .Slot(s) => push_slot(mut out, s)
         .EntityUid(uid) => push_entity_uid(mut out, uid)
         .If { cond, then_expr, else_expr } => {
-            out.push_str("if ")
+            fmt_push_str(mut out, "if ")
             push_expr_prec(mut out, cond.view(), 0)
-            out.push_str(" then ")
+            fmt_push_str(mut out, " then ")
             push_expr_prec(mut out, then_expr.view(), 0)
-            out.push_str(" else ")
+            fmt_push_str(mut out, " else ")
             push_expr_prec(mut out, else_expr.view(), 0)
         }
         .Binary { op, lhs, rhs } => {
@@ -138,36 +186,23 @@ priv fn push_expr_raw(mut out: std.bytes.Bytes, expr: Expr) {
             let left_min = if p == 3 { 4 } else { p }
             let right_min = if p == 3 { 4 } else { p + 1 }
             push_expr_prec(mut out, lhs.view(), left_min)
-            match op {
-                .Or => out.push_str(" || ")
-                .And => out.push_str(" && ")
-                .Eq => out.push_str(" == ")
-                .Neq => out.push_str(" != ")
-                .Lt => out.push_str(" < ")
-                .Lte => out.push_str(" <= ")
-                .Gt => out.push_str(" > ")
-                .Gte => out.push_str(" >= ")
-                .In => out.push_str(" in ")
-                .Add => out.push_str(" + ")
-                .Sub => out.push_str(" - ")
-                .Mul => out.push_str(" * ")
-            }
+            fmt_push_str(mut out, binary_op_str(op))
             push_expr_prec(mut out, rhs.view(), right_min)
         }
         .Unary { op, expr: inner } => {
             match op {
                 .Not => {
-                    out.push_byte('!')
+                    fmt_push_byte(mut out, '!')
                     push_expr_prec(mut out, inner.view(), 6)
                 }
                 .Neg => {
-                    out.push_byte('-')
+                    fmt_push_byte(mut out, '-')
                     // Avoid merging `-` with an inner negative int literal (e.g. `-(-1)`)
                     let needs_paren = inner.view() is .IntLit(_) | .Unary { op: .Neg, .. }
                     if needs_paren {
-                        out.push_byte('(')
+                        fmt_push_byte(mut out, '(')
                         push_expr_raw(mut out, inner.view())
-                        out.push_byte(')')
+                        fmt_push_byte(mut out, ')')
                     } else {
                         push_expr_prec(mut out, inner.view(), 6)
                     }
@@ -176,232 +211,187 @@ priv fn push_expr_raw(mut out: std.bytes.Bytes, expr: Expr) {
         }
         .Has { target, attrs } => {
             push_expr_prec(mut out, target.view(), 4)
-            out.push_str(" has ")
+            fmt_push_str(mut out, " has ")
             for i in 0..attrs.len() {
-                if i > 0 { out.push_byte('.') }
+                if i > 0 { fmt_push_byte(mut out, '.') }
                 if i == 0 && !is_simple_ident(attrs[i]) {
                     push_escaped_str(mut out, attrs[i], false)
                 } else {
-                    out.push_str(attrs[i])
+                    fmt_push_str(mut out, attrs[i])
                 }
             }
         }
         .Like { target, pattern } => {
             push_expr_prec(mut out, target.view(), 4)
-            out.push_str(" like \"")
+            fmt_push_str(mut out, " like \"")
             for elem in pattern {
                 match elem {
-                    .Wildcard => out.push_byte('*')
-                    .Literal(s) => {
-                        for i in 0..s.len() {
-                            let b = s.byte(i)
-                            match b {
-                                '"' => out.push_str("\\\"")
-                                '\\' => out.push_str("\\\\")
-                                '\n' => out.push_str("\\n")
-                                '\r' => out.push_str("\\r")
-                                '\t' => out.push_str("\\t")
-                                '\0' => out.push_str("\\0")
-                                '*' => out.push_str("\\*")
-                                _ => {
-                                    if b < 0x20 || b == 0x7F {
-                                        out.push_str("\\x")
-                                        out.push_byte(hex_digit(b >> 4))
-                                        out.push_byte(hex_digit(b & 0x0F))
-                                    } else {
-                                        out.push_byte(b)
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    .Wildcard => fmt_push_byte(mut out, '*')
+                    .Literal(s) => push_escaped_inner(mut out, s, true)
                 }
             }
-            out.push_byte('"')
+            fmt_push_byte(mut out, '"')
         }
         .Is { target, entity_type, in_entity } => {
             push_expr_prec(mut out, target.view(), 4)
-            out.push_str(" is ")
+            fmt_push_str(mut out, " is ")
             push_path(mut out, entity_type)
             if in_entity is .Some(ent) {
-                out.push_str(" in ")
+                fmt_push_str(mut out, " in ")
                 push_expr_prec(mut out, ent.view(), 4)
             }
         }
         .GetAttr { target, attr } => {
             push_expr_prec(mut out, target.view(), 7)
             if is_simple_ident(attr) {
-                out.push_byte('.')
-                out.push_str(attr)
+                fmt_push_byte(mut out, '.')
+                fmt_push_str(mut out, attr)
             } else {
-                out.push_byte('[')
+                fmt_push_byte(mut out, '[')
                 push_escaped_str(mut out, attr, false)
-                out.push_byte(']')
+                fmt_push_byte(mut out, ']')
             }
         }
         .Call { func, args } => {
             push_path(mut out, func)
-            out.push_byte('(')
-            for i in 0..args.len() {
-                if i > 0 { out.push_str(", ") }
-                push_expr_prec(mut out, args[i], 0)
-            }
-            out.push_byte(')')
+            fmt_push_byte(mut out, '(')
+            push_expr_list(mut out, args)
+            fmt_push_byte(mut out, ')')
         }
         .MethodCall { receiver, method, args } => {
             push_expr_prec(mut out, receiver.view(), 7)
-            out.push_byte('.')
-            out.push_str(method)
-            out.push_byte('(')
-            for i in 0..args.len() {
-                if i > 0 { out.push_str(", ") }
-                push_expr_prec(mut out, args[i], 0)
-            }
-            out.push_byte(')')
+            fmt_push_byte(mut out, '.')
+            fmt_push_str(mut out, method)
+            fmt_push_byte(mut out, '(')
+            push_expr_list(mut out, args)
+            fmt_push_byte(mut out, ')')
         }
         .Set(items) => {
-            out.push_byte('[')
-            for i in 0..items.len() {
-                if i > 0 { out.push_str(", ") }
-                push_expr_prec(mut out, items[i], 0)
-            }
-            out.push_byte(']')
+            fmt_push_byte(mut out, '[')
+            push_expr_list(mut out, items)
+            fmt_push_byte(mut out, ']')
         }
         .Record(entries) => {
-            out.push_byte('{')
+            fmt_push_byte(mut out, '{')
             if !entries.is_empty() {
-                out.push_byte(' ')
+                fmt_push_byte(mut out, ' ')
                 for i in 0..entries.len() {
-                    if i > 0 { out.push_str(", ") }
+                    if i > 0 { fmt_push_str(mut out, ", ") }
                     if is_simple_ident(entries[i].key) {
-                        out.push_str(entries[i].key)
+                        fmt_push_str(mut out, entries[i].key)
                     } else {
                         push_escaped_str(mut out, entries[i].key, false)
                     }
-                    out.push_str(": ")
+                    fmt_push_str(mut out, ": ")
                     push_expr_prec(mut out, entries[i].value, 0)
                 }
-                out.push_byte(' ')
+                fmt_push_byte(mut out, ' ')
             }
-            out.push_byte('}')
+            fmt_push_byte(mut out, '}')
         }
     }
+}
+
+priv fn push_scope_eq(mut out: std.bytes.Bytes, t: EntityOrSlot) {
+    fmt_push_str(mut out, " == ")
+    push_entity_or_slot(mut out, t)
+}
+
+priv fn push_scope_in(mut out: std.bytes.Bytes, t: EntityOrSlot) {
+    fmt_push_str(mut out, " in ")
+    push_entity_or_slot(mut out, t)
+}
+
+priv fn push_scope_is(mut out: std.bytes.Bytes, ty: Path) {
+    fmt_push_str(mut out, " is ")
+    push_path(mut out, ty)
+}
+
+priv fn push_scope_is_in(mut out: std.bytes.Bytes, ty: Path, t: EntityOrSlot) {
+    push_scope_is(mut out, ty)
+    push_scope_in(mut out, t)
 }
 
 priv fn push_policy(mut out: std.bytes.Bytes, policy: Policy) {
     for ann in policy.annotations {
-        out.push_byte('@')
-        out.push_str(ann.key)
+        fmt_push_byte(mut out, '@')
+        fmt_push_str(mut out, ann.key)
         if ann.value is .Some(v) {
-            out.push_byte('(')
+            fmt_push_byte(mut out, '(')
             push_escaped_str(mut out, v, false)
-            out.push_byte(')')
+            fmt_push_byte(mut out, ')')
         }
-        out.push_byte('\n')
+        fmt_push_byte(mut out, '\n')
     }
-    match policy.effect {
-        .Permit => out.push_str("permit (\n")
-        .Forbid => out.push_str("forbid (\n")
-    }
-    out.push_str("    principal")
+    fmt_push_str(mut out, if policy.effect is .Permit { "permit (\n    principal" } else { "forbid (\n    principal" })
     match policy.principal {
         .Any => ()
-        .Eq(t) => {
-            out.push_str(" == ")
-            push_entity_or_slot(mut out, t)
-        }
-        .In(t) => {
-            out.push_str(" in ")
-            push_entity_or_slot(mut out, t)
-        }
-        .Is(ty) => {
-            out.push_str(" is ")
-            push_path(mut out, ty)
-        }
-        .IsIn { entity_type, target } => {
-            out.push_str(" is ")
-            push_path(mut out, entity_type)
-            out.push_str(" in ")
-            push_entity_or_slot(mut out, target)
-        }
+        .Eq(t) => push_scope_eq(mut out, t)
+        .In(t) => push_scope_in(mut out, t)
+        .Is(ty) => push_scope_is(mut out, ty)
+        .IsIn { entity_type, target } => push_scope_is_in(mut out, entity_type, target)
     }
-    out.push_str(",\n    action")
+    fmt_push_str(mut out, ",\n    action")
     match policy.action {
         .Any => ()
         .Eq(uid) => {
-            out.push_str(" == ")
+            fmt_push_str(mut out, " == ")
             push_entity_uid(mut out, uid)
         }
         .In(uid) => {
-            out.push_str(" in ")
+            fmt_push_str(mut out, " in ")
             push_entity_uid(mut out, uid)
         }
         .InSet(uids) => {
-            out.push_str(" in [")
+            fmt_push_str(mut out, " in [")
             for i in 0..uids.len() {
-                if i > 0 { out.push_str(", ") }
+                if i > 0 { fmt_push_str(mut out, ", ") }
                 push_entity_uid(mut out, uids[i])
             }
-            out.push_byte(']')
+            fmt_push_byte(mut out, ']')
         }
     }
-    out.push_str(",\n    resource")
+    fmt_push_str(mut out, ",\n    resource")
     match policy.resource {
         .Any => ()
-        .Eq(t) => {
-            out.push_str(" == ")
-            push_entity_or_slot(mut out, t)
-        }
-        .In(t) => {
-            out.push_str(" in ")
-            push_entity_or_slot(mut out, t)
-        }
-        .Is(ty) => {
-            out.push_str(" is ")
-            push_path(mut out, ty)
-        }
-        .IsIn { entity_type, target } => {
-            out.push_str(" is ")
-            push_path(mut out, entity_type)
-            out.push_str(" in ")
-            push_entity_or_slot(mut out, target)
-        }
+        .Eq(t) => push_scope_eq(mut out, t)
+        .In(t) => push_scope_in(mut out, t)
+        .Is(ty) => push_scope_is(mut out, ty)
+        .IsIn { entity_type, target } => push_scope_is_in(mut out, entity_type, target)
     }
-    out.push_str("\n)")
+    fmt_push_str(mut out, "\n)")
     for cond in policy.conditions {
-        match cond.kind {
-            .When => out.push_str("\nwhen {\n    ")
-            .Unless => out.push_str("\nunless {\n    ")
-        }
+        fmt_push_str(mut out, if cond.kind is .When { "\nwhen {\n    " } else { "\nunless {\n    " })
         push_expr_prec(mut out, cond.body, 0)
-        out.push_str("\n}")
+        fmt_push_str(mut out, "\n}")
     }
-    out.push_byte(';')
+    fmt_push_byte(mut out, ';')
 }
 
 /// Format a standalone Cedar expression into canonical Cedar syntax.
 pub fn format_expr(expr: Expr) -> str {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(64)
     push_expr_prec(mut out, expr, 0)
-    out.to_str() ?? ""
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) ?? ""
 }
 
 /// Format a single Cedar policy into canonical Cedar syntax.
 pub fn format_policy(policy: Policy) -> str {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(256 + policy.conditions.len() * 64)
     push_policy(mut out, policy)
-    out.to_str() ?? ""
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) ?? ""
 }
 
 /// Format a full Cedar policy set into canonical Cedar syntax.
 pub fn format_policy_set(set: PolicySet) -> str {
-    let out = std.bytes.Bytes.new()
+    if set.policies.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(set.policies.len() * 384)
     for i in 0..set.policies.len() {
-        if i > 0 { out.push_str("\n\n") }
+        if i > 0 { fmt_push_str(mut out, "\n\n") }
         push_policy(mut out, set.policies[i])
     }
-    if !set.policies.is_empty() {
-        out.push_byte('\n')
-    }
-    out.to_str() ?? ""
+    fmt_push_byte(mut out, '\n')
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) ?? ""
 }

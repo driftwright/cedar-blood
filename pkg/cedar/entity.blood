@@ -19,10 +19,23 @@ pub fn EntityStore.new() -> EntityStore {
     EntityStore { entities: [] }
 }
 
+priv fn ent_uid_eq(a: EntityUid, b: EntityUid) -> bool {
+    a.id == b.id && a.entity_type == b.entity_type
+}
+
+priv fn ent_find_index(store: EntityStore, uid: EntityUid) -> Option<u64> {
+    for i in 0..store.entities.len() {
+        if ent_uid_eq(store.entities[i].uid, uid) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 /// Insert an entity into the store, replacing any existing entity with the same `uid`.
 pub fn EntityStore.insert(mut store: EntityStore, move entity: Entity) {
     for existing in mut store.entities {
-        if existing.uid == entity.uid {
+        if ent_uid_eq(existing.uid, entity.uid) {
             existing = move entity
             return
         }
@@ -32,41 +45,102 @@ pub fn EntityStore.insert(mut store: EntityStore, move entity: Entity) {
 
 /// Borrow an entity by its `EntityUid`, if present in the store.
 pub fn EntityStore.get_view(store: EntityStore, uid: EntityUid) -> Option<view Entity> {
-    for i in 0..store.entities.len() {
-        if store.entities[i].uid == uid {
-            return store.entities.get_view(i)
-        }
+    if ent_find_index(store, uid) is .Some(i) {
+        return store.entities.get_view(i)
     }
     .None
 }
 
-priv fn ent_uid_in_list(list: Vec<EntityUid>, uid: EntityUid) -> bool {
+priv fn ent_u64_in_list(list: Vec<u64>, target: u64) -> bool {
     for item in list {
-        if item == uid {
+        if item == target {
             return true
         }
     }
     false
 }
 
+priv fn ent_arr_contains(buf: [u64; 16], len: u64, target: u64) -> bool {
+    for i in 0..len {
+        if buf[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ent_enqueue(
+    mut sbuf: [u64; 16],
+    mut slen: u64,
+    mut overflow: Vec<u64>,
+    mut spilled: bool,
+    p_idx: u64,
+) {
+    if !spilled {
+        if ent_arr_contains(sbuf, slen, p_idx) {
+            return
+        }
+        if slen < 16 {
+            sbuf[slen] = p_idx
+            slen += 1
+            return
+        }
+        overflow = Vec.with_capacity<u64>(32)
+        for i in 0..16 {
+            overflow.push(sbuf[i])
+        }
+        overflow.push(p_idx)
+        spilled = true
+        return
+    }
+    if !ent_u64_in_list(overflow, p_idx) {
+        overflow.push(p_idx)
+    }
+}
+
 /// Return whether `child in ancestor` holds in the entity hierarchy.
 /// Reflexive (`child == ancestor` is always `true`) and transitive over `parents`,
 /// with cycle protection so cyclic parent graphs always terminate.
 pub fn EntityStore.is_in(store: EntityStore, child: EntityUid, ancestor: EntityUid) -> bool {
-    if child == ancestor {
+    if ent_uid_eq(child, ancestor) {
         return true
     }
-    let visited: Vec<EntityUid> = [child.clone()]
-    let stack: Vec<EntityUid> = [child.clone()]
-    while (try stack.pop()).ok() is .Some(curr) {
-        if store.get_view(curr) is .Some(ent) {
-            for p in ent.parents {
-                if p == ancestor {
-                    return true
-                }
-                if !ent_uid_in_list(visited, p) {
-                    visited.push(p.clone())
-                    stack.push(p.clone())
+    let .Some(start_idx) = ent_find_index(store, child) else {
+        return false
+    }
+    let start_parents = store.entities[start_idx].parents
+    if start_parents.is_empty() {
+        return false
+    }
+    for p in start_parents {
+        if ent_uid_eq(p, ancestor) {
+            return true
+        }
+    }
+    // Multi-hop BFS over entity indices: stack-buffered up to 16 visited nodes
+    // (zero heap allocation), spilling to `Vec<u64>` only for larger graphs.
+    let sbuf: [u64; 16] = [0; 16]
+    let slen: u64 = 0
+    let overflow: Vec<u64> = []
+    let spilled = false
+    for p in start_parents {
+        if ent_find_index(store, p) is .Some(p_idx) {
+            if p_idx != start_idx && !store.entities[p_idx].parents.is_empty() {
+                ent_enqueue(mut sbuf, mut slen, mut overflow, mut spilled, p_idx)
+            }
+        }
+    }
+    let head: u64 = 0
+    while head < (if spilled { overflow.len() } else { slen }) {
+        let curr_idx = if spilled { overflow[head] } else { sbuf[head] }
+        head += 1
+        for p in store.entities[curr_idx].parents {
+            if ent_uid_eq(p, ancestor) {
+                return true
+            }
+            if ent_find_index(store, p) is .Some(p_idx) {
+                if p_idx != start_idx && !store.entities[p_idx].parents.is_empty() {
+                    ent_enqueue(mut sbuf, mut slen, mut overflow, mut spilled, p_idx)
                 }
             }
         }

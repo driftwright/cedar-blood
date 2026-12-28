@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.23"
+
+jobs:
+  build-linux-and-wasm:
+    name: Build Linux & WASM Release Artifacts
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang and lld (wasm-ld)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld curl ca-certificates gzip tar
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          host="linux-x86_64"
+          archive="blood-${ver}-${host}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          dir="${HOME}/.local/blood"
+
+          rm -rf "${dir}"
+          mkdir -p "${HOME}/.local"
+          tmp="$(mktemp -d "${HOME}/.local/blood.XXXXXX")"
+          trap 'rm -rf "${tmp}"' EXIT
+
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "${tmp}" && grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256 && sha256sum -c archive.sha256)
+
+          mkdir -p "${tmp}/install"
+          tar -xzf "${tmp}/${archive}" -C "${tmp}/install"
+          mv "${tmp}/install" "${dir}"
+          echo "${dir}" >> "${GITHUB_PATH}"
+          "${dir}/blood" --version
+
+      - name: Verify check, lint, and tests
+        run: |
+          blood check
+          blood lint
+          blood test
+
+      - name: Build release artifacts
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          mkdir -p dist/linux dist/wasm
+
+          blood build cedar.cli.main -o dist/linux/cedar-cli
+          blood build cedar.mcp.main -o dist/linux/cedar-mcp
+          blood build cedar.ffi --emit cdylib --emit-header dist/linux/cedar_ffi.h -o dist/linux/libcedar_ffi.so
+          cp LICENSE README.md dist/linux/
+          tar -czf "dist/cedar-blood-${tag}-linux-x86_64.tar.gz" -C dist/linux .
+
+          blood build cedar.wasm --target wasm32-unknown-unknown --emit cdylib --opt z --lto full -o dist/wasm/cedar.wasm
+          cp web/index.html LICENSE dist/wasm/
+          tar -czf "dist/cedar-blood-${tag}-wasm.tar.gz" -C dist/wasm .
+          cp dist/wasm/cedar.wasm "dist/cedar-${tag}.wasm"
+
+          (cd dist && sha256sum "cedar-blood-${tag}-linux-x86_64.tar.gz" "cedar-blood-${tag}-wasm.tar.gz" "cedar-${tag}.wasm" > SHA256SUMS-linux.txt)
+          ls -lh dist/
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if ! gh release view "${tag}" >/dev/null 2>&1; then
+            gh release create "${tag}" --title "cedar-blood ${tag}" --generate-notes
+          fi
+          gh release upload "${tag}" \
+            "dist/cedar-blood-${tag}-linux-x86_64.tar.gz" \
+            "dist/cedar-blood-${tag}-wasm.tar.gz" \
+            "dist/cedar-${tag}.wasm" \
+            "dist/SHA256SUMS-linux.txt" \
+            --clobber

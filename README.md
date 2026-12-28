@@ -88,7 +88,13 @@ See [`docs/agent-guide.md#2-mcp-server-integration-cedar-mcp`](docs/agent-guide.
 
 ### 3. `pkg/cedar` — Pure-Blood Library (`caps: []`)
 
-Import `Dep { name: "cedar", caps: [] }` in any Blood package for zero-capability parsing (`parse_policy_set`, `parse_schema`), formatting (`format_policy_set`), linting/validation (`lint_policies`, `validate_policies`), evaluation (`authorize`, `format_response_json`, `format_response_explain`), partial evaluation (`partial_authorize`), and formal analysis (`verify_never_allow`, `verify_must_allow`, `find_shadowed_permits`, `diff_policy_sets`).
+Add directly to any Blood project:
+
+```sh
+blood pkg add github:driftwright/cedar-blood@v0.1.0 --path pkg/cedar
+```
+
+Import `Dep { name: "cedar", caps: [] }` in any Blood package for zero-capability parsing (`parse_policy_set`, `parse_schema`), formatting (`format_policy_set`), linting/validation (`lint_policies`, `validate_policies`), evaluation (`authorize`, `format_response_json`, `format_response_explain`), template linking (`link_policy_set`), partial evaluation (`partial_authorize`), and formal analysis (`verify_never_allow`, `verify_must_allow`, `find_shadowed_permits`, `diff_policy_sets`).
 
 ### 4. `cedar.wasm` — Freestanding WebAssembly (`caps: []`)
 

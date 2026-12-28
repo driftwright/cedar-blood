@@ -10,7 +10,7 @@ A pure-Blood, zero-capability (`caps: []`) [Cedar 4.x](https://www.cedarpolicy.c
 | [`AGENTS.md`](AGENTS.md) | Repo build/test commands, capability invariants, and Blood v0.0.23 coding rules |
 | [`skills/cedar-blood/SKILL.md`](skills/cedar-blood/SKILL.md) | Executable agent skill: safe policy-edit loop, CLI `--json` contract, MCP tools, Cedar gotchas |
 | [`docs/agent-guide.md`](docs/agent-guide.md) | Step-by-step autonomous playbook: exit-code branching, MCP JSON-RPC, regression gates, embedding |
-| [`docs/architecture.md`](docs/architecture.md) | Capability isolation model, M1–M6 pipeline, evaluation semantics, and WASM/C-ABI conventions |
+| [`docs/architecture.md`](docs/architecture.md) | Capability isolation model, module pipeline, evaluation semantics, and WASM/C-ABI conventions |
 
 **Copy-paste prompt for coding agents:**
 
@@ -165,15 +165,6 @@ blood build cedar.ffi --emit cdylib --emit-header target/cedar_ffi.h -o target/l
 ```
 
 ---
-
-## Roadmap
-
-- [x] **M1 — Syntax, AST & Formatter (`caps: []`):** Full Cedar 4.x lexer, recursive-descent parser with spans & diagnostics, canonical formatter, unit + shrinking `std.Tape` property tests, and official Cedar corpus round-trip tests.
-- [x] **M2 — Evaluator, Extensions, JSON & Explainable Traces (`caps: []`):** Full Cedar evaluation engine, cycle-safe `EntityStore`, pure-Blood `ipaddr` & `decimal` extensions, official Cedar JSON entity/request loader, and `PolicyTrace` / `--explain` / `--json` diagnostics.
-- [x] **M3 — Schema Parser & Static Validator/Linter (`caps: []`):** Human-readable `.cedarschema` parser, schema-aware policy validator, static lints (all 9 `LintCode` diagnostics), and CLI integration (`check --schema`, `schema`).
-- [x] **M4 — Partial Evaluation & Formal Policy Analyzer (`caps: []`):** Error-sound partial evaluator emitting simplified residual Cedar policies, exhaustive finite-domain invariant prover (`verify_never_allow`, `verify_must_allow`), shadowed-permit detector, and `diff_policy_sets` regression checker.
-- [x] **M5 — Tiny WebAssembly & Interactive Playground (`caps: []`):** Freestanding `wasm32-unknown-unknown` cdylib (`cedar_fmt`, `cedar_check`, `cedar_ast`, `cedar_eval`) with zero host imports + zero-dependency browser playground (`web/index.html`).
-- [x] **M6 — Runtime & Agent Ecosystem:** Stdio JSON-RPC 2.0 MCP server (`cedar.mcp`, `caps: [.Stdio]`), native C-ABI shared library + C11 header (`cedar.ffi`, `caps: []`), and agent-first `cedar-cli --json` (`check`, `eval`, `diff`, `partial`, `verify`, `fmt`, `schema`, `ast`) with `fix_hint` diagnostics, stdin support, and deterministic exit codes `0`–`4`.
 
 ## License
 

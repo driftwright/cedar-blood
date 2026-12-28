@@ -6,11 +6,11 @@ Capability boundaries are enforced statically by the Blood compiler (`toolchain:
 
 ## Docs
 
-- [README.md](README.md): Project overview, agent quick-links, capability table, build/test commands, and M1–M6 roadmap.
+- [README.md](README.md): Project overview, agent quick-links, capability table, and build/test commands.
 - [AGENTS.md](AGENTS.md): Repository rules for coding agents (capability ceilings, Blood v0.0.23 conventions, inner loop & finish gate, architectural invariants).
 - [skills/cedar-blood/SKILL.md](skills/cedar-blood/SKILL.md): Installable Agent Skill for editing, validating, diffing, verifying, and embedding Cedar policies with `cedar-blood`.
 - [docs/agent-guide.md](docs/agent-guide.md): End-to-end agent workflows (safe policy-edit loop, `cedar-mcp` JSON-RPC integration, formal regression gating, partial evaluation, and Blood/WASM/Python ctypes embedding).
-- [docs/architecture.md](docs/architecture.md): Capability isolation diagram, M1–M6 module map, Cedar evaluation & partial-eval semantics, WASM/C-ABI calling conventions, and testing strategy.
+- [docs/architecture.md](docs/architecture.md): Capability isolation diagram, module map, Cedar evaluation & partial-eval semantics, WASM/C-ABI calling conventions, and testing strategy.
 - [pkg/cedar-ffi/README.md](pkg/cedar-ffi/README.md): Native C-ABI build guide, generated `cedar_ffi.h` prototypes, trap handling, and Python `ctypes` example.
 
 ## Packages & Targets

@@ -220,12 +220,6 @@ priv fn sch_lex(src: str) -> Vec<SchToken> fails { ParseError } {
                     tokens.push(SchToken { kind: .StrLit, span: Span.new(start, i) })
                     closed = true
                     break
-                } else if b == '\n' || b == '\r' {
-                    fail ParseError.new(
-                        .UnterminatedString,
-                        Span.new(start, i),
-                        "unterminated string literal before newline in schema",
-                    )
                 } else {
                     i += 1
                 }
@@ -474,13 +468,35 @@ priv fn sch_parse_path_list(mut p: SchParser, src: str) -> Vec<Path> fails { Par
     paths
 }
 
-/// Parse an action parent UID in `action ... in [...]`: either `Path::"id"` or shorthand `"id"`.
-priv fn sch_parse_action_uid(mut p: SchParser, src: str) -> EntityUid fails { ParseError } {
+/// Parse either a bracketed list `[Path, ...]` or a single unbracketed `Path`.
+priv fn sch_parse_path_or_list(mut p: SchParser, src: str) -> Vec<Path> fails { ParseError } {
+    if sch_peek_kind(p) == .LBracket {
+        return sch_parse_path_list(mut p, src)?
+    }
+    [sch_parse_path(mut p, src)?]
+}
+
+/// Parse an action parent UID in `action ... in [...]` or `action ... in ...`:
+/// either a full EntityUid (`Action::"id"` / `Ns::Action::"id"`) or a shorthand
+/// bare identifier or string literal resolved in `current_ns`.
+priv fn sch_parse_action_uid(mut p: SchParser, src: str, current_ns: Vec<str>) -> EntityUid fails { ParseError } {
     if sch_peek_kind(p) == .StrLit {
         let id = sch_expect_string(mut p, src)?
-        return EntityUid { entity_type: Path.single("Action"), id }
+        return EntityUid {
+            entity_type: Path { namespaces: current_ns.clone(), basename: "Action" },
+            id,
+        }
+    }
+    if sch_peek_kind(p) != .Ident {
+        fail sch_unexpected(p, "action parent name or entity UID")
     }
     let ty = sch_parse_path(mut p, src)?
+    if sch_peek_kind(p) != .ColonColon && ty.namespaces.is_empty() {
+        return EntityUid {
+            entity_type: Path { namespaces: current_ns.clone(), basename: "Action" },
+            id: move ty.basename,
+        }
+    }
     let _ = sch_expect(mut p, .ColonColon)?
     let id = sch_expect_string(mut p, src)?
     EntityUid { entity_type: move ty, id }
@@ -538,11 +554,7 @@ priv fn sch_parse_entity_decl(
     let member_of: Vec<Path> = []
     if sch_peek_kind(p) == .Ident && sch_peek_text(p, src) == "in" {
         let _ = sch_bump(mut p)
-        if sch_peek_kind(p) == .LBracket {
-            member_of = sch_parse_path_list(mut p, src)?
-        } else {
-            member_of.push(sch_parse_path(mut p, src)?)
-        }
+        member_of = sch_parse_path_or_list(mut p, src)?
     }
 
     // Optional `= { ... }`, `= TypeName`, or `{ ... }`
@@ -664,13 +676,13 @@ priv fn sch_parse_applies_to(
                 fail ParseError.new(.UnexpectedToken, key_tok.span, "duplicate `principal` in `appliesTo`")
             }
             seen_principal = true
-            principal_types = sch_parse_path_list(mut p, src)?
+            principal_types = sch_parse_path_or_list(mut p, src)?
         } else if key_view == "resource" {
             if seen_resource {
                 fail ParseError.new(.UnexpectedToken, key_tok.span, "duplicate `resource` in `appliesTo`")
             }
             seen_resource = true
-            resource_types = sch_parse_path_list(mut p, src)?
+            resource_types = sch_parse_path_or_list(mut p, src)?
         } else if key_view == "context" {
             if seen_context {
                 fail ParseError.new(.UnexpectedToken, key_tok.span, "duplicate `context` in `appliesTo`")
@@ -709,6 +721,7 @@ priv fn sch_parse_action_decl(
     mut p: SchParser,
     src: str,
     ns_idx: u64,
+    current_ns: Vec<str>,
     mut out_actions: Vec<ActionDecl>,
 ) fails { ParseError } {
     let _ = sch_bump(mut p) // `action`
@@ -719,14 +732,14 @@ priv fn sch_parse_action_decl(
         extra_names.push(sch_parse_name_or_string(mut p, src)?)
     }
 
-    // Optional `in [...]` or `in Action::"parent"`
+    // Optional `in [...]` or `in Parent` / `in Action::"parent"`
     let member_of: Vec<EntityUid> = []
     if sch_peek_kind(p) == .Ident && sch_peek_text(p, src) == "in" {
         let _ = sch_bump(mut p)
         if sch_peek_kind(p) == .LBracket {
             let _ = sch_bump(mut p)
             while sch_peek_kind(p) != .RBracket {
-                member_of.push(sch_parse_action_uid(mut p, src)?)
+                member_of.push(sch_parse_action_uid(mut p, src, current_ns)?)
                 if sch_peek_kind(p) == .Comma {
                     let _ = sch_bump(mut p)
                 } else {
@@ -735,7 +748,7 @@ priv fn sch_parse_action_decl(
             }
             let _ = sch_expect(mut p, .RBracket)?
         } else {
-            member_of.push(sch_parse_action_uid(mut p, src)?)
+            member_of.push(sch_parse_action_uid(mut p, src, current_ns)?)
         }
     }
 
@@ -837,6 +850,7 @@ priv fn sch_parse_decl_into(
     mut p: SchParser,
     src: str,
     ns_idx: u64,
+    current_ns: Vec<str>,
     mut entities: Vec<EntityTypeDecl>,
     mut actions: Vec<ActionDecl>,
     mut common_types: Vec<CommonTypeDecl>,
@@ -848,7 +862,7 @@ priv fn sch_parse_decl_into(
     if kw == "entity" {
         sch_parse_entity_decl(mut p, src, ns_idx, mut entities)?
     } else if kw == "action" {
-        sch_parse_action_decl(mut p, src, ns_idx, mut actions)?
+        sch_parse_action_decl(mut p, src, ns_idx, current_ns, mut actions)?
     } else if kw == "type" {
         sch_parse_common_type_decl(mut p, src, mut common_types)?
     } else {
@@ -1066,7 +1080,7 @@ pub fn parse_schema(src: str) -> Schema fails { ParseError } {
                         "nested `namespace` declarations are not allowed in Cedar schemas",
                     )
                 }
-                sch_parse_decl_into(mut p, src, ns_idx, mut entities, mut actions, mut common_types)?
+                sch_parse_decl_into(mut p, src, ns_idx, ns_name, mut entities, mut actions, mut common_types)?
             }
             let _ = sch_expect(mut p, .RBrace)?
             namespaces.push(NamespaceDecl {
@@ -1090,10 +1104,11 @@ pub fn parse_schema(src: str) -> Schema fails { ParseError } {
                     new_idx
                 }
             }
+            let root_ns: Vec<str> = []
             let entities = std.mem.replace(mut namespaces[idx].entity_types, [])
             let actions = std.mem.replace(mut namespaces[idx].actions, [])
             let common_types = std.mem.replace(mut namespaces[idx].common_types, [])
-            sch_parse_decl_into(mut p, src, idx, mut entities, mut actions, mut common_types)?
+            sch_parse_decl_into(mut p, src, idx, root_ns, mut entities, mut actions, mut common_types)?
             namespaces[idx].entity_types = move entities
             namespaces[idx].actions = move actions
             namespaces[idx].common_types = move common_types

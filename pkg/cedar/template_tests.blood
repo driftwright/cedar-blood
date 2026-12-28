@@ -1,0 +1,665 @@
+namespace cedar
+
+priv fn tplt_uid(ty: str, id: str) -> EntityUid {
+    EntityUid { entity_type: Path.single(ty), id: id.clone() }
+}
+
+priv fn tplt_ns_uid(ns: str, ty: str, id: str) -> EntityUid {
+    EntityUid {
+        entity_type: Path { namespaces: [ns.clone()], basename: ty.clone() },
+        id: id.clone(),
+    }
+}
+
+priv fn tplt_policy_id(policy: Policy) -> Option<str> {
+    for ann in policy.annotations {
+        if ann.key == "id" {
+            if ann.value is .Some(v) {
+                return .Some(v.clone())
+            }
+        }
+    }
+    .None
+}
+
+test "template: policy_has_slots across scopes and expressions" {
+    let ps = parse_policy_set("""
+        @id("static")
+        permit (principal == User::"alice", action == Action::"view", resource in Hotel::"G")
+        when { resource.owner == principal };
+
+        @id("principal-slot")
+        permit (principal == ?principal, action, resource);
+
+        @id("resource-slot")
+        permit (principal, action, resource in ?resource);
+
+        @id("is-in-slot")
+        permit (principal is User in ?principal, action, resource is Photo in ?resource);
+
+        @id("cond-when-slot")
+        permit (principal, action, resource)
+        when { resource.editors.contains(?principal) && resource in ?resource };
+
+        @id("cond-unless-slot")
+        forbid (principal, action, resource)
+        unless { principal is User in ?principal };
+    """)?
+
+    assert !policy_has_slots(ps.policies[0])
+    assert policy_has_slots(ps.policies[1])
+    assert policy_has_slots(ps.policies[2])
+    assert policy_has_slots(ps.policies[3])
+    assert policy_has_slots(ps.policies[4])
+    assert policy_has_slots(ps.policies[5])
+}
+
+test "template: link_policy principal-only, resource-only, both, and @id replacement" {
+    // Principal-only template (without existing @id)
+    let p_only = parse_policy_set("""
+        @advice("Keep secret")
+        permit (principal == ?principal, action == Action::"read", resource);
+    """)?
+    let linked_p = link_policy(p_only.policies[0], TemplateLink {
+        template_id: "p-only",
+        link_id: "alice-read",
+        principal: .Some(tplt_uid("User", "Alice")),
+        resource: .None,
+    })?
+    assert !policy_has_slots(linked_p)
+    assert tplt_policy_id(linked_p) == .Some("alice-read")
+    assert linked_p.annotations.len() == 2
+    assert linked_p.principal == .Eq(.Entity(tplt_uid("User", "Alice")))
+
+    // Resource-only template (replaces existing @id)
+    let r_only = parse_policy_set("""
+        @id("res-tpl")
+        permit (principal is User, action == Action::"view", resource is Reservation in ?resource);
+    """)?
+    let linked_r = link_policy(r_only.policies[0], TemplateLink {
+        template_id: "res-tpl",
+        link_id: "hotel-g-view",
+        principal: .None,
+        resource: .Some(tplt_uid("Hotel", "G")),
+    })?
+    assert !policy_has_slots(linked_r)
+    assert tplt_policy_id(linked_r) == .Some("hotel-g-view")
+    assert linked_r.annotations.len() == 1
+    assert linked_r.resource == .IsIn {
+        entity_type: Path.single("Reservation"),
+        target: .Entity(tplt_uid("Hotel", "G")),
+    }
+
+    // Both slots
+    let both = parse_policy_set("""
+        @id("both-tpl")
+        permit (principal in ?principal, action == Action::"edit", resource == ?resource);
+    """)?
+    let linked_both = link_policy(both.policies[0], TemplateLink {
+        template_id: "both-tpl",
+        link_id: "team-doc1",
+        principal: .Some(tplt_uid("Group", "Editors")),
+        resource: .Some(tplt_uid("Document", "doc1")),
+    })?
+    assert !policy_has_slots(linked_both)
+    assert tplt_policy_id(linked_both) == .Some("team-doc1")
+    assert linked_both.principal == .In(.Entity(tplt_uid("Group", "Editors")))
+    assert linked_both.resource == .Eq(.Entity(tplt_uid("Document", "doc1")))
+}
+
+test "template: link_policy substitutes slots inside when/unless expressions" {
+    let ps = parse_policy_set("""
+        @id("expr-tpl")
+        permit (principal, action == Action::"access", resource)
+        when {
+            (if principal == ?principal then resource in ?resource else false) &&
+            [?principal].contains(principal) &&
+            { owner: ?principal, target: ?resource }.owner == principal &&
+            resource is Document in ?resource
+        }
+        unless {
+            !(principal == ?principal)
+        };
+    """)?
+
+    assert policy_has_slots(ps.policies[0])
+
+    let linked = link_policy(ps.policies[0], TemplateLink {
+        template_id: "expr-tpl",
+        link_id: "alice-folder1",
+        principal: .Some(tplt_uid("User", "Alice")),
+        resource: .Some(tplt_uid("Folder", "F1")),
+    })?
+    assert !policy_has_slots(linked)
+    assert tplt_policy_id(linked) == .Some("alice-folder1")
+
+    let store = parse_entities_json("""
+    [
+      { "uid": { "type": "User", "id": "Alice" }, "attrs": {}, "parents": [] },
+      { "uid": { "type": "User", "id": "Bob" }, "attrs": {}, "parents": [] },
+      { "uid": { "type": "Folder", "id": "F1" }, "attrs": {}, "parents": [] },
+      { "uid": { "type": "Document", "id": "D1" }, "attrs": {}, "parents": [{ "type": "Folder", "id": "F1" }] }
+    ]
+    """)?
+    let concrete = PolicySet { policies: [move linked] }
+
+    let req_allow = Request {
+        principal: tplt_uid("User", "Alice"),
+        action: tplt_uid("Action", "access"),
+        resource: tplt_uid("Document", "D1"),
+        context: [],
+    }
+    let resp_allow = authorize(concrete, store, req_allow)
+    assert resp_allow.decision == .Allow
+    assert resp_allow.errors.is_empty()
+
+    let req_deny = Request {
+        principal: tplt_uid("User", "Bob"),
+        action: tplt_uid("Action", "access"),
+        resource: tplt_uid("Document", "D1"),
+        context: [],
+    }
+    let resp_deny = authorize(concrete, store, req_deny)
+    assert resp_deny.decision == .Deny
+    assert resp_deny.errors.is_empty()
+}
+
+test "template: link_policy fails with UnboundSlot when required slot is missing" {
+    let ps = parse_policy_set("""
+        @id("needs-both")
+        permit (principal == ?principal, action, resource in ?resource);
+
+        @id("needs-cond-resource")
+        permit (principal == ?principal, action, resource)
+        when { resource == ?resource };
+    """)?
+
+    let r1 = try link_policy(ps.policies[0], TemplateLink {
+        template_id: "needs-both",
+        link_id: "bad-1",
+        principal: .None,
+        resource: .Some(tplt_uid("Hotel", "G")),
+    })
+    match r1 {
+        .Err(err) => assert err.kind == .UnboundSlot
+        .Ok(_) => assert false
+    }
+
+    let r2 = try link_policy(ps.policies[0], TemplateLink {
+        template_id: "needs-both",
+        link_id: "bad-2",
+        principal: .Some(tplt_uid("User", "Alice")),
+        resource: .None,
+    })
+    match r2 {
+        .Err(err) => assert err.kind == .UnboundSlot
+        .Ok(_) => assert false
+    }
+
+    let r3 = try link_policy(ps.policies[1], TemplateLink {
+        template_id: "needs-cond-resource",
+        link_id: "bad-3",
+        principal: .Some(tplt_uid("User", "Alice")),
+        resource: .None,
+    })
+    match r3 {
+        .Err(err) => assert err.kind == .UnboundSlot
+        .Ok(_) => assert false
+    }
+}
+
+test "template: link_policy_set retains static policies, links multiple copies, errors on missing template" {
+    let ps = parse_policy_set("""
+        @id("static-forbid")
+        forbid (principal == User::"Banned", action, resource);
+
+        @id("grant-view")
+        permit (principal == ?principal, action == Action::"view", resource == ?resource);
+
+        @id("unused-template")
+        permit (principal == ?principal, action == Action::"delete", resource == ?resource);
+    """)?
+
+    let links: Vec<TemplateLink> = [
+        TemplateLink {
+            template_id: "grant-view",
+            link_id: "alice-doc1",
+            principal: .Some(tplt_uid("User", "Alice")),
+            resource: .Some(tplt_uid("Doc", "1")),
+        },
+        TemplateLink {
+            template_id: "grant-view",
+            link_id: "bob-doc2",
+            principal: .Some(tplt_uid("User", "Bob")),
+            resource: .Some(tplt_uid("Doc", "2")),
+        },
+    ]
+
+    let concrete = link_policy_set(ps, links)?
+    // 1 static policy + 2 linked policies; unused-template dropped
+    assert concrete.policies.len() == 3
+    assert tplt_policy_id(concrete.policies[0]) == .Some("static-forbid")
+    assert tplt_policy_id(concrete.policies[1]) == .Some("alice-doc1")
+    assert tplt_policy_id(concrete.policies[2]) == .Some("bob-doc2")
+    assert !policy_has_slots(concrete.policies[0])
+    assert !policy_has_slots(concrete.policies[1])
+    assert !policy_has_slots(concrete.policies[2])
+
+    // Missing template ID fails with EntityNotFound
+    let bad_links: Vec<TemplateLink> = [
+        TemplateLink {
+            template_id: "does-not-exist",
+            link_id: "broken",
+            principal: .Some(tplt_uid("User", "Alice")),
+            resource: .None,
+        },
+    ]
+    let bad_res = try link_policy_set(ps, bad_links)
+    match bad_res {
+        .Err(err) => assert err.kind == .EntityNotFound
+        .Ok(_) => assert false
+    }
+}
+
+test "template: parse_template_links_json alternative keys and UID encodings" {
+    let src = """
+    [
+      {
+        "template_id": "T1",
+        "link_id": "L1",
+        "args": {
+          "principal": { "type": "User", "id": "Alice" },
+          "resource": { "__entity": { "type": "Hotel", "id": "G" } }
+        }
+      },
+      {
+        "template_id": "T2",
+        "link_id": "L2",
+        "args": {
+          "?principal": "Taxpreparer::Professional::\\"Alice\\""
+        }
+      },
+      {
+        "template_id": "T3",
+        "link_id": "L3",
+        "args": {}
+      }
+    ]
+    """
+    let links = parse_template_links_json(src)?
+    assert links.len() == 3
+
+    assert links[0].template_id == "T1"
+    assert links[0].link_id == "L1"
+    assert links[0].principal == .Some(tplt_uid("User", "Alice"))
+    assert links[0].resource == .Some(tplt_uid("Hotel", "G"))
+
+    assert links[1].template_id == "T2"
+    assert links[1].link_id == "L2"
+    assert links[1].principal == .Some(tplt_ns_uid("Taxpreparer", "Professional", "Alice"))
+    assert links[1].resource == .None
+
+    assert links[2].template_id == "T3"
+    assert links[2].link_id == "L3"
+    assert links[2].principal == .None
+    assert links[2].resource == .None
+
+    // Reject malformed inputs
+    assert (try parse_template_links_json("{}")).is_err()
+    assert (try parse_template_links_json("[{\"template_id\": \"T1\"}]")).is_err()
+    assert (try parse_template_links_json("[{\"link_id\": \"L1\"}]")).is_err()
+    assert (try parse_template_links_json("[{\"template_id\": \"T1\", \"link_id\": \"L1\", \"args\": {\"?action\": \"Action::\\\"view\\\"\"}}]")).is_err()
+    assert (try parse_template_links_json("[{\"template_id\": \"T1\", \"link_id\": \"L1\", \"args\": {\"?principal\": \"User::\\\"A\\\"\", \"principal\": \"User::\\\"B\\\"\"}}]")).is_err()
+    assert (try parse_template_links_json("[{\"template_id\": \"T1\", \"link_id\": \"L1\", \"extra\": \"nope\"}]")).is_err()
+    assert (try parse_template_links_json("[] trailing")).is_err()
+}
+
+test "template: hotel_chains/templated end-to-end JSON + link_policy_set + authorize" {
+    let policies_src = """
+    @id("ViewReservation")
+    permit (
+      principal == ?principal,
+      action in [Action::"viewReservation"],
+      resource in ?resource
+    );
+
+    @id("MemberReservation")
+    permit (
+      principal == ?principal,
+      action in
+        [Action::"viewReservation",
+         Action::"updateReservation",
+         Action::"createReservation"],
+      resource in ?resource
+    );
+
+    @id("AdminReservation")
+    permit (
+      principal == ?principal,
+      action in
+        [Action::"viewReservation",
+         Action::"updateReservation",
+         Action::"createReservation",
+         Action::"grantAccessReservation"],
+      resource in ?resource
+    );
+
+    @id("ViewPropertyOrHotel")
+    permit (
+      principal == ?principal,
+      action in [Action::"viewHotel", Action::"viewProperty"],
+      resource in ?resource
+    );
+
+    @id("MemberPropertyOrHotel")
+    permit (
+      principal == ?principal,
+      action in
+        [Action::"viewHotel",
+         Action::"updateHotel",
+         Action::"createHotel",
+         Action::"viewProperty",
+         Action::"updateProperty",
+         Action::"createProperty"],
+      resource in ?resource
+    );
+
+    @id("AdminPropertyOrHotel")
+    permit (
+      principal == ?principal,
+      action in
+        [Action::"viewHotel",
+         Action::"updateHotel",
+         Action::"createHotel",
+         Action::"grantAccessHotel",
+         Action::"viewProperty",
+         Action::"updateProperty",
+         Action::"createProperty",
+         Action::"grantAccessProperty"],
+      resource in ?resource
+    );
+    """
+
+    let linked_json = """
+    [
+        {
+            "template_id": "ViewReservation",
+            "link_id": "AliceViewG",
+            "args": {
+                "?principal": "User::\\"Alice\\"",
+                "?resource": "Hotel::\\"G\\""
+            }
+        },
+        {
+            "template_id": "MemberReservation",
+            "link_id": "AliceMemberGreen",
+            "args": {
+                "?principal": "User::\\"Alice\\"",
+                "?resource": "Property::\\"Green\\""
+            }
+        },
+        {
+            "template_id": "AdminReservation",
+            "link_id": "BobAdminRRes",
+            "args": {
+                "?principal": "User::\\"Bob\\"",
+                "?resource": "Hotel::\\"R\\""
+            }
+        },
+        {
+            "template_id": "AdminPropertyOrHotel",
+            "link_id": "BobAdminRProp",
+            "args": {
+                "?principal": "User::\\"Bob\\"",
+                "?resource": "Hotel::\\"R\\""
+            }
+        },
+        {
+            "template_id": "AdminReservation",
+            "link_id": "BobAdminGreenRes",
+            "args": {
+                "?principal": "User::\\"Bob\\"",
+                "?resource": "Property::\\"Green\\""
+            }
+        },
+        {
+            "template_id": "AdminPropertyOrHotel",
+            "link_id": "BobAdminGreenProp",
+            "args": {
+                "?principal": "User::\\"Bob\\"",
+                "?resource": "Property::\\"Green\\""
+            }
+        }
+    ]
+    """
+
+    let entities_json = """
+    [
+        { "uid": { "type": "User", "id": "Alice" }, "attrs": {}, "parents": [] },
+        { "uid": { "type": "User", "id": "Bob" }, "attrs": {}, "parents": [] },
+        { "uid": { "type": "Hotel", "id": "R" }, "attrs": {}, "parents": [] },
+        { "uid": { "type": "Hotel", "id": "G" }, "attrs": {}, "parents": [] },
+        { "uid": { "type": "Property", "id": "Red" }, "attrs": {}, "parents": [{ "type": "Hotel", "id": "R" }] },
+        { "uid": { "type": "Property", "id": "Green" }, "attrs": {}, "parents": [{ "type": "Hotel", "id": "G" }] },
+        { "uid": { "type": "Property", "id": "Gray" }, "attrs": {}, "parents": [{ "type": "Hotel", "id": "G" }] },
+        {
+            "uid": { "type": "Reservation", "id": "Green-Res1" },
+            "attrs": {},
+            "parents": [{ "type": "Property", "id": "Green" }, { "type": "Hotel", "id": "G" }]
+        },
+        {
+            "uid": { "type": "Reservation", "id": "Gray-Res1" },
+            "attrs": {},
+            "parents": [{ "type": "Property", "id": "Gray" }, { "type": "Hotel", "id": "G" }]
+        },
+        {
+            "uid": { "type": "Reservation", "id": "Red-Res1" },
+            "attrs": {},
+            "parents": [{ "type": "Property", "id": "Red" }, { "type": "Hotel", "id": "R" }]
+        }
+    ]
+    """
+
+    let raw_policies = parse_policy_set(policies_src)?
+    let links = parse_template_links_json(linked_json)?
+    assert links.len() == 6
+
+    let policy_set = link_policy_set(raw_policies, links)?
+    assert policy_set.policies.len() == 6
+    let store = parse_entities_json(entities_json)?
+
+    // ALLOW: Alice view Gray-Res1 (via AliceViewG)
+    let r1 = authorize(policy_set, store, parse_request_json("""
+    {
+        "principal": "User::\\"Alice\\"",
+        "action": "Action::\\"viewReservation\\"",
+        "resource": "Reservation::\\"Gray-Res1\\"",
+        "context": {}
+    }
+    """)?)
+    assert r1.decision == .Allow
+    assert r1.errors.is_empty()
+    assert r1.traces[0].id == .Some("AliceViewG")
+    assert r1.determining_policies == [0]
+
+    // ALLOW: Alice update Green-Res1 (via AliceMemberGreen)
+    let r2 = authorize(policy_set, store, parse_request_json("""
+    {
+        "principal": "User::\\"Alice\\"",
+        "action": "Action::\\"updateReservation\\"",
+        "resource": "Reservation::\\"Green-Res1\\"",
+        "context": {}
+    }
+    """)?)
+    assert r2.decision == .Allow
+    assert r2.errors.is_empty()
+    assert r2.determining_policies == [1]
+
+    // ALLOW: Bob update Red-Res1 (via BobAdminRRes)
+    let r3 = authorize(policy_set, store, parse_request_json("""
+    {
+        "principal": "User::\\"Bob\\"",
+        "action": "Action::\\"updateReservation\\"",
+        "resource": "Reservation::\\"Red-Res1\\"",
+        "context": {}
+    }
+    """)?)
+    assert r3.decision == .Allow
+    assert r3.errors.is_empty()
+
+    // ALLOW: Bob view Green-Res1 (via BobAdminGreenRes)
+    let r4 = authorize(policy_set, store, parse_request_json("""
+    {
+        "principal": "User::\\"Bob\\"",
+        "action": "Action::\\"viewReservation\\"",
+        "resource": "Reservation::\\"Green-Res1\\"",
+        "context": {}
+    }
+    """)?)
+    assert r4.decision == .Allow
+    assert r4.errors.is_empty()
+
+    // DENY: Alice update Gray-Res1 (only has ViewReservation on Hotel G)
+    let r5 = authorize(policy_set, store, parse_request_json("""
+    {
+        "principal": "User::\\"Alice\\"",
+        "action": "Action::\\"updateReservation\\"",
+        "resource": "Reservation::\\"Gray-Res1\\"",
+        "context": {}
+    }
+    """)?)
+    assert r5.decision == .Deny
+    assert r5.errors.is_empty()
+
+    // DENY: Bob update Gray-Res1 (admin on R and Green, not Gray)
+    let r6 = authorize(policy_set, store, parse_request_json("""
+    {
+        "principal": "User::\\"Bob\\"",
+        "action": "Action::\\"updateReservation\\"",
+        "resource": "Reservation::\\"Gray-Res1\\"",
+        "context": {}
+    }
+    """)?)
+    assert r6.decision == .Deny
+    assert r6.errors.is_empty()
+}
+
+test "template: tax_preparer mixed static + linked policy end-to-end and empty links array" {
+    let empty_links = parse_template_links_json("  [  ]  ")?
+    assert empty_links.is_empty()
+
+    let policies_src = """
+    permit (
+      principal,
+      action == Taxpreparer::Action::"viewDocument",
+      resource
+    )
+    when {
+      principal.assigned_orgs.contains({
+        organization: resource.owner.organization,
+        serviceline: resource.serviceline,
+        location: resource.location
+      })
+    };
+
+    @id("adhoc-access")
+    permit (
+      principal == ?principal,
+      action == Taxpreparer::Action::"viewDocument",
+      resource == ?resource
+    );
+
+    forbid (
+      principal,
+      action == Taxpreparer::Action::"viewDocument",
+      resource
+    )
+    unless {
+      context.consent.client == resource.owner &&
+      context.consent.team_region_list.contains(principal.location)
+    };
+    """
+
+    let linked_json = """
+    [
+        {
+            "template_id": "adhoc-access",
+            "link_id": "AliceView",
+            "args": {
+                "?principal": "Taxpreparer::Professional::\\"Alice\\"",
+                "?resource": "Taxpreparer::Document::\\"DEF\\""
+            }
+        }
+    ]
+    """
+
+    let entities_json = """
+    [
+      {
+        "uid": { "type": "Taxpreparer::Professional", "id": "Alice" },
+        "attrs": { "location": "US", "assigned_orgs": [] },
+        "parents": []
+      },
+      {
+        "uid": { "type": "Taxpreparer::Client", "id": "Client1" },
+        "attrs": { "organization": "Org1" },
+        "parents": []
+      },
+      {
+        "uid": { "type": "Taxpreparer::Document", "id": "DEF" },
+        "attrs": {
+          "owner": { "__entity": { "type": "Taxpreparer::Client", "id": "Client1" } },
+          "serviceline": "Tax",
+          "location": "US"
+        },
+        "parents": []
+      }
+    ]
+    """
+
+    let raw_ps = parse_policy_set(policies_src)?
+    let links = parse_template_links_json(linked_json)?
+    let concrete = link_policy_set(raw_ps, links)?
+    assert concrete.policies.len() == 3
+    assert tplt_policy_id(concrete.policies[2]) == .Some("AliceView")
+
+    let store = parse_entities_json(entities_json)?
+
+    // Allowed via linked AliceView + consent satisfied
+    let allow_req = parse_request_json("""
+    {
+      "principal": "Taxpreparer::Professional::\\"Alice\\"",
+      "action": "Taxpreparer::Action::\\"viewDocument\\"",
+      "resource": "Taxpreparer::Document::\\"DEF\\"",
+      "context": {
+        "consent": {
+          "client": { "__entity": { "type": "Taxpreparer::Client", "id": "Client1" } },
+          "team_region_list": ["US"]
+        }
+      }
+    }
+    """)?
+    let allow_resp = authorize(concrete, store, allow_req)
+    assert allow_resp.decision == .Allow
+    assert allow_resp.errors.is_empty()
+    assert allow_resp.determining_policies == [2]
+
+    // Denied by static forbid when consent region does not match
+    let deny_req = parse_request_json("""
+    {
+      "principal": "Taxpreparer::Professional::\\"Alice\\"",
+      "action": "Taxpreparer::Action::\\"viewDocument\\"",
+      "resource": "Taxpreparer::Document::\\"DEF\\"",
+      "context": {
+        "consent": {
+          "client": { "__entity": { "type": "Taxpreparer::Client", "id": "Client1" } },
+          "team_region_list": ["EU"]
+        }
+      }
+    }
+    """)?
+    let deny_resp = authorize(concrete, store, deny_req)
+    assert deny_resp.decision == .Deny
+    assert deny_resp.errors.is_empty()
+    assert deny_resp.determining_policies == [1]
+}

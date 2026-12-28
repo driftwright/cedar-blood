@@ -346,7 +346,10 @@ test "json: parse_entities_json rejects invalid inputs" {
     // JSON null rejected
     assert (try parse_entities_json("[{\"uid\": \"User::\\\"a\\\"\", \"attrs\": {\"x\": null}, \"parents\": []}]")).is_err()
     // Unknown extension function
-    assert (try parse_entities_json("[{\"uid\": \"User::\\\"a\\\"\", \"attrs\": {\"x\": {\"__extn\": {\"fn\": \"datetime\", \"arg\": \"2026-01-01\"}}}, \"parents\": []}]")).is_err()
+    assert (try parse_entities_json("[{\"uid\": \"User::\\\"a\\\"\", \"attrs\": {\"x\": {\"__extn\": {\"fn\": \"bogus_ext\", \"arg\": \"123\"}}}, \"parents\": []}]")).is_err()
+    // Invalid datetime and duration arguments
+    assert (try parse_entities_json("[{\"uid\": \"User::\\\"a\\\"\", \"attrs\": {\"x\": {\"__extn\": {\"fn\": \"datetime\", \"arg\": \"not-a-date\"}}}, \"parents\": []}]")).is_err()
+    assert (try parse_entities_json("[{\"uid\": \"User::\\\"a\\\"\", \"attrs\": {\"x\": {\"__extn\": {\"fn\": \"duration\", \"arg\": \"5weeks\"}}}, \"parents\": []}]")).is_err()
     // Invalid IP argument
     assert (try parse_entities_json("[{\"uid\": \"User::\\\"a\\\"\", \"attrs\": {\"x\": {\"__extn\": {\"fn\": \"ip\", \"arg\": \"999.1.1.1\"}}}, \"parents\": []}]")).is_err()
     // Invalid decimal argument

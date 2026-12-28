@@ -16,6 +16,8 @@ pub enum Value {
     Entity(EntityUid)
     Ip(IpAddr)
     Dec(Decimal)
+    Dt(Datetime)
+    Dur(Duration)
     Set(Vec<Value>)
     Record(Vec<ValueEntry>)
 }
@@ -104,6 +106,8 @@ pub fn value_eq(a: Value, b: Value) -> bool {
         .Entity(x) => if b is .Entity(y) { x.id == y.id && x.entity_type == y.entity_type } else { false }
         .Ip(x) => if b is .Ip(y) { x == y } else { false }
         .Dec(x) => if b is .Dec(y) { x == y } else { false }
+        .Dt(x) => if b is .Dt(y) { x == y } else { false }
+        .Dur(x) => if b is .Dur(y) { x == y } else { false }
         .Set(xs) => {
             let .Set(ys) = b else { return false }
             if xs.is_empty() {

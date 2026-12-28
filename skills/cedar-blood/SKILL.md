@@ -39,7 +39,7 @@ When `ok` is `false`, inspect `error.fix_hint` or `findings[].fix_hint`, patch t
 | Command | Invocation |
 |---|---|
 | `check` | `cedar-cli check <file.cedar \| -> [--schema <file.cedarschema>] [--json]` |
-| `eval` | `cedar-cli eval <file.cedar \| -> --entities <ent.json> --request <req.json> [--explain \| --json]` |
+| `eval` | `cedar-cli eval <file.cedar \| -> --entities <ent.json> --request <req.json> [--schema <s.cedarschema>] [--links <links.json>] [--explain \| --json]` |
 | `diff` | `cedar-cli diff <old.cedar> <new.cedar> --entities <ent.json> --action <Uid> [--action ...] [--json]` |
 | `partial` | `cedar-cli partial <file.cedar \| -> --entities <ent.json> [--principal <Uid>] [--action <Uid>] [--resource <Uid>] [--json]` |
 | `verify` | `cedar-cli verify <file.cedar \| -> --entities <ent.json> --action <Uid> [--action ...] (--never-allow \| --must-allow) [--principal-type <Path>] [--principal <Uid>] [--resource-type <Path>] [--resource <Uid>] [--json]` |
@@ -82,7 +82,7 @@ Build: `blood build cedar.mcp.main -o target/cedar-mcp`. Capabilities: `[.Stdio]
 |---|---|---|---|
 | `cedar_fmt` | `policy` | — | Canonical formatted Cedar policy set |
 | `cedar_check` | `policy` | `schema` | Lint/schema findings + `ok:` / `failed:` summary (`isError: true` on errors) |
-| `cedar_eval` | `policy`, `entities`, `request` | `format` (`"explain"` default \| `"json"`) | Human-readable trace or `format_response_json` JSON |
+| `cedar_eval` | `policy`, `entities`, `request` | `schema`, `links`, `format` (`"explain"` default \| `"json"`) | Human-readable trace or `format_response_json` JSON (supports schema-guided JSON & template links) |
 | `cedar_partial_eval` | `policy`, `entities` | `principal`, `action`, `resource` (UID strings) | `Decision: ALLOW\|DENY\|RESIDUAL`, satisfied indices, errors, formatted residual policies |
 | `cedar_diff` | `old_policy`, `new_policy`, `entities`, `actions` (`string[]`) | — | Exhaustive diff report (`newly_allowed` / `newly_denied` / summary) |
 

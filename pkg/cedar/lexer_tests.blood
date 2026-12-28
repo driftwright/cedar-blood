@@ -156,18 +156,41 @@ test "lex unterminated strings" {
     let e3 = m1t_lex_err("\"abc\\\"")
     assert e3.kind == .UnterminatedString
 
-    // Raw newline inside string
-    let r4 = try lex("\"line1\nline2\"")
+    // Unterminated multiline string at EOF
+    let r4 = try lex("\"line1\nline2")
     assert r4.is_err()
-    let e4 = m1t_lex_err("\"line1\nline2\"")
+    let e4 = m1t_lex_err("\"line1\nline2")
     assert e4.kind == .UnterminatedString
-    assert e4.span == Span.new(0, 6)
+    assert e4.span == Span.new(0, 12)
+}
 
-    // Raw CR inside string
-    let r5 = try lex("\"line1\rline2\"")
-    assert r5.is_err()
-    let e5 = m1t_lex_err("\"line1\rline2\"")
-    assert e5.kind == .UnterminatedString
+test "lex multiline string literals and line_col tracking" {
+    // Raw LF and CRLF inside double-quoted string literals are valid in Cedar
+    let lf_toks = lex("\"line 1\nline 2\"")?
+    assert lf_toks.len() == 2
+    assert lf_toks[0].kind == .StrLit
+    assert lf_toks[0].text == "line 1\nline 2"
+    assert decode_string(lf_toks[0].text, lf_toks[0].span)? == "line 1\nline 2"
+
+    let crlf_toks = lex("\"a\r\nb\rc\"")?
+    assert crlf_toks.len() == 2
+    assert crlf_toks[0].kind == .StrLit
+    assert decode_string(crlf_toks[0].text, crlf_toks[0].span)? == "a\r\nb\rc"
+
+    // Real-world multiline annotation string + exact line_col tracking across lines
+    let src = "@createPolicyWhen(\"line 1\nline 2\")\npermit(principal, action, resource);"
+    let toks = lex(src)?
+    assert toks[0].kind == .At
+    assert toks[1].kind == .Ident && toks[1].text == "createPolicyWhen"
+    assert toks[2].kind == .LParen
+    assert toks[3].kind == .StrLit
+    assert decode_string(toks[3].text, toks[3].span)? == "line 1\nline 2"
+    assert toks[4].kind == .RParen
+    assert toks[5].kind == .Ident && toks[5].text == "permit"
+
+    assert line_col(src, toks[3].span.start) == LineCol { line: 1, col: 19 }
+    assert line_col(src, toks[4].span.start) == LineCol { line: 2, col: 8 }
+    assert line_col(src, toks[5].span.start) == LineCol { line: 3, col: 1 }
 }
 
 test "lex keeps raw string escapes for parser decoding" {

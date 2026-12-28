@@ -1,0 +1,784 @@
+namespace cedar
+
+/// Instantiation binding for a Cedar policy template (`?principal` and/or `?resource` slots).
+@derive(Eq, Show)
+pub struct TemplateLink {
+    pub template_id: str
+    pub link_id: str
+    pub principal: Option<EntityUid>
+    pub resource: Option<EntityUid>
+}
+
+// ============================================================================
+// Slot detection
+// ============================================================================
+
+priv fn tpl_entity_or_slot_has_slot(target: EntityOrSlot) -> bool {
+    target is .Slot(_)
+}
+
+priv fn tpl_principal_has_slots(c: PrincipalConstraint) -> bool {
+    match c {
+        .Any | .Is(_) => false
+        .Eq(t) => tpl_entity_or_slot_has_slot(t)
+        .In(t) => tpl_entity_or_slot_has_slot(t)
+        .IsIn { target, .. } => tpl_entity_or_slot_has_slot(target)
+    }
+}
+
+priv fn tpl_resource_has_slots(c: ResourceConstraint) -> bool {
+    match c {
+        .Any | .Is(_) => false
+        .Eq(t) => tpl_entity_or_slot_has_slot(t)
+        .In(t) => tpl_entity_or_slot_has_slot(t)
+        .IsIn { target, .. } => tpl_entity_or_slot_has_slot(target)
+    }
+}
+
+priv fn tpl_expr_has_slots(expr: Expr) -> bool {
+    match expr {
+        .BoolLit(_) | .IntLit(_) | .StrLit(_) | .Var(_) | .EntityUid(_) => false
+        .Slot(_) => true
+        .If { cond, then_expr, else_expr } => {
+            tpl_expr_has_slots(cond.view())
+                || tpl_expr_has_slots(then_expr.view())
+                || tpl_expr_has_slots(else_expr.view())
+        }
+        .Binary { lhs, rhs, .. } => {
+            tpl_expr_has_slots(lhs.view()) || tpl_expr_has_slots(rhs.view())
+        }
+        .Unary { expr: inner, .. } => tpl_expr_has_slots(inner.view())
+        .Has { target, .. } => tpl_expr_has_slots(target.view())
+        .Like { target, .. } => tpl_expr_has_slots(target.view())
+        .Is { target, in_entity, .. } => {
+            if tpl_expr_has_slots(target.view()) {
+                return true
+            }
+            if in_entity is .Some(in_box) {
+                tpl_expr_has_slots(in_box.view())
+            } else {
+                false
+            }
+        }
+        .GetAttr { target, .. } => tpl_expr_has_slots(target.view())
+        .Call { args, .. } => {
+            for arg in args {
+                if tpl_expr_has_slots(arg) {
+                    return true
+                }
+            }
+            false
+        }
+        .MethodCall { receiver, args, .. } => {
+            if tpl_expr_has_slots(receiver.view()) {
+                return true
+            }
+            for arg in args {
+                if tpl_expr_has_slots(arg) {
+                    return true
+                }
+            }
+            false
+        }
+        .Set(items) => {
+            for item in items {
+                if tpl_expr_has_slots(item) {
+                    return true
+                }
+            }
+            false
+        }
+        .Record(entries) => {
+            for entry in entries {
+                if tpl_expr_has_slots(entry.value) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Return `true` if `policy` references `?principal` or `?resource` in its
+/// principal/resource scope constraints or anywhere inside its conditions.
+pub fn policy_has_slots(policy: Policy) -> bool {
+    if tpl_principal_has_slots(policy.principal) || tpl_resource_has_slots(policy.resource) {
+        return true
+    }
+    for cond in policy.conditions {
+        if tpl_expr_has_slots(cond.body) {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Template linking
+// ============================================================================
+
+priv fn tpl_resolve_slot(slot: SlotId, link: TemplateLink) -> EntityUid fails { EvalError } {
+    match slot {
+        .Principal => {
+            let .Some(p) = link.principal else {
+                fail EvalError.new(
+                    .UnboundSlot,
+                    "missing `?principal` value when linking template `${link.template_id}` as `${link.link_id}`",
+                )
+            }
+            p.clone()
+        }
+        .Resource => {
+            let .Some(r) = link.resource else {
+                fail EvalError.new(
+                    .UnboundSlot,
+                    "missing `?resource` value when linking template `${link.template_id}` as `${link.link_id}`",
+                )
+            }
+            r.clone()
+        }
+    }
+}
+
+priv fn tpl_link_entity_or_slot(target: EntityOrSlot, link: TemplateLink) -> EntityOrSlot fails { EvalError } {
+    match target {
+        .Entity(uid) => .Entity(uid.clone())
+        .Slot(slot) => .Entity(tpl_resolve_slot(slot, link)?)
+    }
+}
+
+priv fn tpl_link_principal(c: PrincipalConstraint, link: TemplateLink) -> PrincipalConstraint fails { EvalError } {
+    match c {
+        .Any => .Any
+        .Eq(t) => .Eq(tpl_link_entity_or_slot(t, link)?)
+        .In(t) => .In(tpl_link_entity_or_slot(t, link)?)
+        .Is(ty) => .Is(ty.clone())
+        .IsIn { entity_type, target } => .IsIn {
+            entity_type: entity_type.clone(),
+            target: tpl_link_entity_or_slot(target, link)?,
+        }
+    }
+}
+
+priv fn tpl_link_resource(c: ResourceConstraint, link: TemplateLink) -> ResourceConstraint fails { EvalError } {
+    match c {
+        .Any => .Any
+        .Eq(t) => .Eq(tpl_link_entity_or_slot(t, link)?)
+        .In(t) => .In(tpl_link_entity_or_slot(t, link)?)
+        .Is(ty) => .Is(ty.clone())
+        .IsIn { entity_type, target } => .IsIn {
+            entity_type: entity_type.clone(),
+            target: tpl_link_entity_or_slot(target, link)?,
+        }
+    }
+}
+
+priv fn tpl_link_expr(expr: Expr, link: TemplateLink) -> Expr fails { EvalError } {
+    match expr {
+        .BoolLit(b) => .BoolLit(b)
+        .IntLit(n) => .IntLit(n)
+        .StrLit(s) => .StrLit(s.clone())
+        .Var(v) => .Var(v)
+        .Slot(slot) => .EntityUid(tpl_resolve_slot(slot, link)?)
+        .EntityUid(uid) => .EntityUid(uid.clone())
+        .If { cond, then_expr, else_expr } => .If {
+            cond: Box.new(tpl_link_expr(cond.view(), link)?),
+            then_expr: Box.new(tpl_link_expr(then_expr.view(), link)?),
+            else_expr: Box.new(tpl_link_expr(else_expr.view(), link)?),
+        }
+        .Binary { op, lhs, rhs } => .Binary {
+            op,
+            lhs: Box.new(tpl_link_expr(lhs.view(), link)?),
+            rhs: Box.new(tpl_link_expr(rhs.view(), link)?),
+        }
+        .Unary { op, expr: inner } => .Unary {
+            op,
+            expr: Box.new(tpl_link_expr(inner.view(), link)?),
+        }
+        .Has { target, attrs } => .Has {
+            target: Box.new(tpl_link_expr(target.view(), link)?),
+            attrs: attrs.clone(),
+        }
+        .Like { target, pattern } => .Like {
+            target: Box.new(tpl_link_expr(target.view(), link)?),
+            pattern: pattern.clone(),
+        }
+        .Is { target, entity_type, in_entity } => {
+            let linked_in: Option<Box<Expr>> = match in_entity {
+                .Some(in_box) => .Some(Box.new(tpl_link_expr(in_box.view(), link)?))
+                .None => .None
+            }
+            .Is {
+                target: Box.new(tpl_link_expr(target.view(), link)?),
+                entity_type: entity_type.clone(),
+                in_entity: move linked_in,
+            }
+        }
+        .GetAttr { target, attr } => .GetAttr {
+            target: Box.new(tpl_link_expr(target.view(), link)?),
+            attr: attr.clone(),
+        }
+        .Call { func, args } => {
+            let out_args: Vec<Expr> = Vec.with_capacity<Expr>(args.len())
+            for arg in args {
+                out_args.push(tpl_link_expr(arg, link)?)
+            }
+            .Call { func: func.clone(), args: move out_args }
+        }
+        .MethodCall { receiver, method, args } => {
+            let out_args: Vec<Expr> = Vec.with_capacity<Expr>(args.len())
+            for arg in args {
+                out_args.push(tpl_link_expr(arg, link)?)
+            }
+            .MethodCall {
+                receiver: Box.new(tpl_link_expr(receiver.view(), link)?),
+                method: method.clone(),
+                args: move out_args,
+            }
+        }
+        .Set(items) => {
+            let out_items: Vec<Expr> = Vec.with_capacity<Expr>(items.len())
+            for item in items {
+                out_items.push(tpl_link_expr(item, link)?)
+            }
+            .Set(move out_items)
+        }
+        .Record(entries) => {
+            let out_entries: Vec<RecordEntry> = Vec.with_capacity<RecordEntry>(entries.len())
+            for entry in entries {
+                out_entries.push(RecordEntry {
+                    key: entry.key.clone(),
+                    value: tpl_link_expr(entry.value, link)?,
+                })
+            }
+            .Record(move out_entries)
+        }
+    }
+}
+
+/// Instantiate a Cedar policy template by substituting `?principal` and `?resource`
+/// slots across scope constraints and condition expressions, and setting `@id` to
+/// `link.link_id`.
+pub fn link_policy(template: Policy, link: TemplateLink) -> Policy fails { EvalError } {
+    let principal = tpl_link_principal(template.principal, link)?
+    let resource = tpl_link_resource(template.resource, link)?
+    let conditions: Vec<Condition> = Vec.with_capacity<Condition>(template.conditions.len())
+    for cond in template.conditions {
+        conditions.push(Condition {
+            kind: cond.kind,
+            body: tpl_link_expr(cond.body, link)?,
+            span: cond.span,
+        })
+    }
+
+    let annotations: Vec<Annotation> = Vec.with_capacity<Annotation>(template.annotations.len() + 1)
+    let has_id = false
+    for ann in template.annotations {
+        if ann.key == "id" {
+            has_id = true
+            annotations.push(Annotation {
+                key: "id",
+                value: .Some(link.link_id.clone()),
+                span: ann.span,
+            })
+        } else {
+            annotations.push(ann.clone())
+        }
+    }
+    if !has_id {
+        annotations.push(Annotation {
+            key: "id",
+            value: .Some(link.link_id.clone()),
+            span: Span.new(0, 0),
+        })
+    }
+
+    Policy {
+        annotations: move annotations,
+        effect: template.effect,
+        principal: move principal,
+        action: template.action.clone(),
+        resource: move resource,
+        conditions: move conditions,
+        span: template.span,
+    }
+}
+
+priv fn tpl_policy_id_eq(policy: Policy, target: str) -> bool {
+    for ann in policy.annotations {
+        if ann.key == "id" {
+            if ann.value is .Some(v) {
+                return v == target
+            }
+        }
+    }
+    false
+}
+
+/// Build an executable `PolicySet` by retaining all static (slot-free) policies from
+/// `policies` verbatim and instantiating each `TemplateLink` against the template in
+/// `policies` whose `@id` matches `link.template_id`.
+pub fn link_policy_set(policies: PolicySet, links: Vec<TemplateLink>) -> PolicySet fails { EvalError } {
+    let out: Vec<Policy> = Vec.with_capacity<Policy>(policies.policies.len() + links.len())
+    for p in policies.policies {
+        if !policy_has_slots(p) {
+            out.push(p.clone())
+        }
+    }
+
+    for link in links {
+        let found_idx: Option<u64> = .None
+        for i in 0..policies.policies.len() {
+            if tpl_policy_id_eq(policies.policies[i], link.template_id) {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found_idx else {
+            fail EvalError.new(.EntityNotFound, "policy template `${link.template_id}` not found")
+        }
+        out.push(link_policy(policies.policies[idx], link)?)
+    }
+
+    PolicySet { policies: move out }
+}
+
+// ============================================================================
+// Template links JSON loader (`cedar-examples` linked JSON format)
+// ============================================================================
+
+@derive(Copy)
+priv struct TplScanner {
+    pos: u64
+}
+
+priv fn tpl_skip_ws(src: str, mut sc: TplScanner) {
+    let n = src.len()
+    while sc.pos < n {
+        let b = src.byte(sc.pos)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            sc.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn tpl_expect_byte(src: str, mut sc: TplScanner, want: u8, err: str) fails { JsonError } {
+    tpl_skip_ws(src, mut sc)
+    if sc.pos >= src.len() || src.byte(sc.pos) != want {
+        fail JsonError.new(err)
+    }
+    sc.pos += 1
+}
+
+priv fn tpl_hex4(src: str, mut sc: TplScanner) -> u32 fails { JsonError } {
+    if sc.pos + 4 > src.len() {
+        fail JsonError.new("invalid JSON: incomplete `\\u` escape")
+    }
+    let val: u32 = 0
+    for _ in 0..4 {
+        let b = src.byte(sc.pos)
+        sc.pos += 1
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u32()
+        } else {
+            fail JsonError.new("invalid JSON: invalid hex digit in `\\u` escape")
+        }
+        val = (val << 4) | d
+    }
+    val
+}
+
+priv fn tpl_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7F {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn tpl_read_str(src: str, mut sc: TplScanner, err_not_str: str) -> str fails { JsonError } {
+    tpl_skip_ws(src, mut sc)
+    let n = src.len()
+    if sc.pos >= n || src.byte(sc.pos) != '"' {
+        fail JsonError.new(err_not_str)
+    }
+    sc.pos += 1
+    let start = sc.pos
+
+    while sc.pos < n {
+        let b = src.byte(sc.pos)
+        if b == '"' {
+            let slice: view str = src[start..sc.pos]
+            sc.pos += 1
+            return slice.to_owned()
+        }
+        if b == '\\' {
+            break
+        }
+        if b < 0x20 {
+            fail JsonError.new("invalid JSON: unescaped control character in string")
+        }
+        sc.pos += 1
+    }
+
+    if sc.pos >= n {
+        fail JsonError.new("invalid JSON: unterminated string")
+    }
+
+    let out = std.bytes.Bytes.with_capacity((sc.pos - start) + 16)
+    if sc.pos > start {
+        let prefix: view str = src[start..sc.pos]
+        out.push_str(prefix)
+    }
+
+    while sc.pos < n {
+        let b = src.byte(sc.pos)
+        if b == '"' {
+            sc.pos += 1
+            return out.to_str() catch {
+                std.Malformed { .. } => fail JsonError.new("invalid JSON: invalid UTF-8 in string")
+            }
+        }
+        if b < 0x20 {
+            fail JsonError.new("invalid JSON: unescaped control character in string")
+        }
+        if b != '\\' {
+            out.push_byte(b)
+            sc.pos += 1
+            continue
+        }
+        sc.pos += 1
+        if sc.pos >= n {
+            fail JsonError.new("invalid JSON: unterminated escape in string")
+        }
+        let esc = src.byte(sc.pos)
+        sc.pos += 1
+        match esc {
+            '"' => out.push_byte('"')
+            '\\' => out.push_byte('\\')
+            '/' => out.push_byte('/')
+            'b' => out.push_byte(8)
+            'f' => out.push_byte(12)
+            'n' => out.push_byte('\n')
+            'r' => out.push_byte('\r')
+            't' => out.push_byte('\t')
+            'u' => {
+                let u1 = tpl_hex4(src, mut sc)?
+                if u1 >= 0xD800 && u1 <= 0xDBFF {
+                    if sc.pos + 2 <= n && src.byte(sc.pos) == '\\' && src.byte(sc.pos + 1) == 'u' {
+                        let saved = sc.pos
+                        sc.pos += 2
+                        let u2 = tpl_hex4(src, mut sc)?
+                        if u2 >= 0xDC00 && u2 <= 0xDFFF {
+                            let cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
+                            tpl_push_utf8(mut out, cp)
+                        } else {
+                            sc.pos = saved
+                            tpl_push_utf8(mut out, 0xFFFD)
+                        }
+                    } else {
+                        tpl_push_utf8(mut out, 0xFFFD)
+                    }
+                } else if u1 >= 0xDC00 && u1 <= 0xDFFF {
+                    tpl_push_utf8(mut out, 0xFFFD)
+                } else {
+                    tpl_push_utf8(mut out, u1)
+                }
+            }
+            _ => fail JsonError.new("invalid JSON: unknown escape sequence")
+        }
+    }
+    fail JsonError.new("invalid JSON: unterminated string")
+}
+
+priv fn tpl_is_reserved_keyword(s: str) -> bool {
+    s == "true" || s == "false" || s == "if" || s == "then" || s == "else"
+        || s == "in" || s == "is" || s == "has" || s == "like"
+}
+
+priv fn tpl_is_valid_ident(s: str) -> bool {
+    if s.is_empty() || tpl_is_reserved_keyword(s) {
+        return false
+    }
+    let c0 = s.byte(0)
+    let first_ok = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_'
+    if !first_ok {
+        return false
+    }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tpl_parse_type_path(s: str) -> Path fails { JsonError } {
+    let n = s.len()
+    if n == 0 {
+        fail JsonError.new("entity type cannot be empty")
+    }
+    let namespaces: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == ':' {
+            if i + 1 >= n || s.byte(i + 1) != ':' {
+                fail JsonError.new("invalid Cedar entity type `$s`")
+            }
+            let seg: view str = s[start..i]
+            if !tpl_is_valid_ident(seg) {
+                fail JsonError.new("invalid Cedar entity type `$s`")
+            }
+            namespaces.push(seg.to_owned())
+            i += 2
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    let last: view str = s[start..n]
+    if !tpl_is_valid_ident(last) {
+        fail JsonError.new("invalid Cedar entity type `$s`")
+    }
+    Path {
+        namespaces: move namespaces,
+        basename: last.to_owned(),
+    }
+}
+
+priv fn tpl_finish_uid_obj(src: str, mut sc: TplScanner, move first_key: str) -> EntityUid fails { JsonError } {
+    let ty_opt: Option<str> = .None
+    let id_opt: Option<str> = .None
+    let k = move first_key
+    let is_first = true
+
+    while true {
+        if !is_first {
+            k = tpl_read_str(src, mut sc, "invalid JSON: expected field name in entity UID object")?
+        }
+        is_first = false
+        tpl_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in entity UID object")?
+        if k == "type" {
+            if ty_opt is .Some(_) {
+                fail JsonError.new("duplicate `type` field in entity UID object")
+            }
+            ty_opt = .Some(tpl_read_str(src, mut sc, "entity UID `type` field must be a string")?)
+        } else if k == "id" {
+            if id_opt is .Some(_) {
+                fail JsonError.new("duplicate `id` field in entity UID object")
+            }
+            id_opt = .Some(tpl_read_str(src, mut sc, "entity UID `id` field must be a string")?)
+        } else {
+            fail JsonError.new("unexpected field `$k` in entity UID object")
+        }
+
+        tpl_skip_ws(src, mut sc)
+        if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+            sc.pos += 1
+            continue
+        }
+        break
+    }
+
+    tpl_expect_byte(src, mut sc, '}', "invalid JSON: expected `}` after entity UID object")?
+
+    let .Some(ty_str) = ty_opt else {
+        fail JsonError.new("missing required `type` field in entity UID object")
+    }
+    let .Some(id_str) = id_opt else {
+        fail JsonError.new("missing required `id` field in entity UID object")
+    }
+    let entity_type = tpl_parse_type_path(ty_str)?
+    EntityUid { entity_type: move entity_type, id: move id_str }
+}
+
+priv fn tpl_parse_uid_obj(src: str, mut sc: TplScanner) -> EntityUid fails { JsonError } {
+    tpl_expect_byte(src, mut sc, '{', "expected JSON object `{\"type\": ..., \"id\": ...}` for entity UID")?
+    tpl_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) == '}' {
+        sc.pos += 1
+        fail JsonError.new("missing required `type` field in entity UID object")
+    }
+    let first_key = tpl_read_str(src, mut sc, "invalid JSON: expected field name in entity UID object")?
+    tpl_finish_uid_obj(src, mut sc, move first_key)?
+}
+
+priv fn tpl_parse_entity_uid(src: str, mut sc: TplScanner) -> EntityUid fails { JsonError } {
+    tpl_skip_ws(src, mut sc)
+    if sc.pos >= src.len() {
+        fail JsonError.new("expected entity UID as string, `{\"type\", \"id\"}`, or `{\"__entity\": ...}`")
+    }
+    let c = src.byte(sc.pos)
+    if c == '"' {
+        let s = tpl_read_str(src, mut sc, "expected string entity UID")?
+        return parse_entity_uid_str(s)?
+    }
+    if c == '{' {
+        sc.pos += 1
+        tpl_skip_ws(src, mut sc)
+        if sc.pos < src.len() && src.byte(sc.pos) == '}' {
+            sc.pos += 1
+            fail JsonError.new("missing required `type` field in entity UID object")
+        }
+        let first_key = tpl_read_str(src, mut sc, "invalid JSON: expected field name in entity UID object")?
+        if first_key == "__entity" {
+            tpl_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` after `__entity`")?
+            let uid = tpl_parse_uid_obj(src, mut sc)?
+            tpl_expect_byte(src, mut sc, '}', "unexpected extra field in `{\"__entity\": ...}` object")?
+            return uid
+        }
+        return tpl_finish_uid_obj(src, mut sc, move first_key)?
+    }
+    fail JsonError.new("expected entity UID as string, `{\"type\", \"id\"}`, or `{\"__entity\": ...}`")
+}
+
+priv struct TplArgs {
+    principal: Option<EntityUid>
+    resource: Option<EntityUid>
+}
+
+priv fn tpl_parse_args(src: str, mut sc: TplScanner, idx: u64) -> TplArgs fails { JsonError } {
+    tpl_expect_byte(src, mut sc, '{', "template link `args` at index $idx must be a JSON object")?
+    let principal_opt: Option<EntityUid> = .None
+    let resource_opt: Option<EntityUid> = .None
+
+    tpl_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            let k = tpl_read_str(src, mut sc, "invalid JSON: expected slot name in template link `args` at index $idx")?
+            tpl_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in template link `args` at index $idx")?
+            if k == "?principal" || k == "principal" {
+                if principal_opt is .Some(_) {
+                    fail JsonError.new("duplicate principal slot in template link `args` at index $idx")
+                }
+                principal_opt = .Some(tpl_parse_entity_uid(src, mut sc)?)
+            } else if k == "?resource" || k == "resource" {
+                if resource_opt is .Some(_) {
+                    fail JsonError.new("duplicate resource slot in template link `args` at index $idx")
+                }
+                resource_opt = .Some(tpl_parse_entity_uid(src, mut sc)?)
+            } else {
+                fail JsonError.new("unexpected slot `$k` in template link `args` at index $idx")
+            }
+            tpl_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    tpl_expect_byte(src, mut sc, '}', "invalid JSON: expected `}` after template link `args` at index $idx")?
+    TplArgs {
+        principal: move principal_opt,
+        resource: move resource_opt,
+    }
+}
+
+/// Parse an official `cedar-examples` template links JSON array into `Vec<TemplateLink>`.
+///
+/// Accepts entries of the form:
+/// `{"template_id": "...", "link_id": "...", "args": {"?principal": ..., "?resource": ...}}`
+/// where slot keys may be `"?principal"`/`"principal"` and `"?resource"`/`"resource"`, and
+/// slot values may be Cedar UID strings (`"User::\"Alice\""`), `{"type": "...", "id": "..."}`,
+/// or `{"__entity": {"type": "...", "id": "..."}}`.
+pub fn parse_template_links_json(src: str) -> Vec<TemplateLink> fails { JsonError } {
+    let sc = TplScanner { pos: 0 }
+    tpl_expect_byte(src, mut sc, '[', "template links JSON root must be a JSON array")?
+
+    let out: Vec<TemplateLink> = []
+    let idx: u64 = 0
+    tpl_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != ']' {
+        while true {
+            tpl_expect_byte(src, mut sc, '{', "template link entry at index $idx must be a JSON object")?
+            let template_id_opt: Option<str> = .None
+            let link_id_opt: Option<str> = .None
+            let args_opt: Option<TplArgs> = .None
+
+            tpl_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+                while true {
+                    let k = tpl_read_str(src, mut sc, "invalid JSON: expected field name in template link at index $idx")?
+                    tpl_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in template link at index $idx")?
+                    if k == "template_id" {
+                        if template_id_opt is .Some(_) {
+                            fail JsonError.new("duplicate `template_id` field in template link at index $idx")
+                        }
+                        template_id_opt = .Some(tpl_read_str(src, mut sc, "`template_id` field at index $idx must be a string")?)
+                    } else if k == "link_id" {
+                        if link_id_opt is .Some(_) {
+                            fail JsonError.new("duplicate `link_id` field in template link at index $idx")
+                        }
+                        link_id_opt = .Some(tpl_read_str(src, mut sc, "`link_id` field at index $idx must be a string")?)
+                    } else if k == "args" {
+                        if args_opt is .Some(_) {
+                            fail JsonError.new("duplicate `args` field in template link at index $idx")
+                        }
+                        args_opt = .Some(tpl_parse_args(src, mut sc, idx)?)
+                    } else {
+                        fail JsonError.new("unexpected field `$k` in template link at index $idx")
+                    }
+                    tpl_skip_ws(src, mut sc)
+                    if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                        sc.pos += 1
+                        continue
+                    }
+                    break
+                }
+            }
+            tpl_expect_byte(src, mut sc, '}', "invalid JSON: expected `}` after template link at index $idx")?
+
+            let .Some(template_id) = template_id_opt else {
+                fail JsonError.new("missing required `template_id` field in template link at index $idx")
+            }
+            let .Some(link_id) = link_id_opt else {
+                fail JsonError.new("missing required `link_id` field in template link at index $idx")
+            }
+            let args = match move args_opt {
+                .Some(a) => move a
+                .None => TplArgs { principal: .None, resource: .None }
+            }
+            out.push(TemplateLink {
+                template_id: move template_id,
+                link_id: move link_id,
+                principal: move args.principal,
+                resource: move args.resource,
+            })
+
+            idx += 1
+            tpl_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+
+    tpl_expect_byte(src, mut sc, ']', "invalid JSON: expected `]` after template links array")?
+    tpl_skip_ws(src, mut sc)
+    if sc.pos != src.len() {
+        fail JsonError.new("invalid JSON: trailing characters after template links array")
+    }
+    out
+}

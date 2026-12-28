@@ -1,11 +1,12 @@
 namespace cedar
 
-/// A Cedar entity with its unique identifier, attributes, and direct parent entities.
+/// A Cedar entity with its unique identifier, attributes, direct parent entities, and optional tags.
 @derive(Eq, Show)
 pub struct Entity {
     pub uid: EntityUid
     pub attrs: Vec<ValueEntry>
     pub parents: Vec<EntityUid>
+    pub tags: Vec<ValueEntry> = []
 }
 
 /// In-memory store of Cedar entities and their parent hierarchy graph.
@@ -146,6 +147,77 @@ pub fn EntityStore.is_in(store: EntityStore, child: EntityUid, ancestor: EntityU
         }
     }
     false
+}
+
+priv fn ent_schema_has_action_in_ns(schema: Schema, ns_name: Vec<str>, act_id: str) -> bool {
+    for i in 0..schema.namespaces.len() {
+        let ns = schema.namespaces[i]
+        if ns.name == ns_name {
+            for j in 0..ns.actions.len() {
+                if ns.actions[j].name == act_id {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn ent_resolve_action_parent(schema: Schema, ns_name: Vec<str>, parent: EntityUid) -> EntityUid {
+    if !ns_name.is_empty() && parent.entity_type.namespaces.is_empty() && parent.entity_type.basename == "Action" {
+        if ent_schema_has_action_in_ns(schema, ns_name, parent.id) {
+            return EntityUid {
+                entity_type: Path { namespaces: ns_name.clone(), basename: "Action" },
+                id: parent.id.clone(),
+            }
+        }
+    }
+    parent.clone()
+}
+
+priv fn ent_push_parent_unique(mut parents: Vec<EntityUid>, move uid: EntityUid) {
+    for existing in parents {
+        if ent_uid_eq(existing, uid) {
+            return
+        }
+    }
+    parents.push(move uid)
+}
+
+/// Inject all action entities and their `memberOf` parent hierarchies declared in `schema`
+/// into `store`. If an action entity already exists in `store`, its existing attributes,
+/// tags, and parents are preserved and any missing schema parents are merged in.
+pub fn EntityStore.add_schema_actions(mut store: EntityStore, schema: Schema) {
+    for i in 0..schema.namespaces.len() {
+        let ns = schema.namespaces[i]
+        for j in 0..ns.actions.len() {
+            let act = ns.actions[j]
+            let uid = EntityUid {
+                entity_type: Path { namespaces: ns.name.clone(), basename: "Action" },
+                id: act.name.clone(),
+            }
+            if ent_find_index(store, uid) is .Some(idx) {
+                let merged = std.mem.replace(mut store.entities[idx].parents, [])
+                for k in 0..act.member_of.len() {
+                    let parent = ent_resolve_action_parent(schema, ns.name, act.member_of[k])
+                    ent_push_parent_unique(mut merged, move parent)
+                }
+                store.entities[idx].parents = move merged
+            } else {
+                let parents: Vec<EntityUid> = Vec.with_capacity<EntityUid>(act.member_of.len())
+                for k in 0..act.member_of.len() {
+                    let parent = ent_resolve_action_parent(schema, ns.name, act.member_of[k])
+                    ent_push_parent_unique(mut parents, move parent)
+                }
+                store.entities.push(Entity {
+                    uid: move uid,
+                    attrs: [],
+                    parents: move parents,
+                    tags: [],
+                })
+            }
+        }
+    }
 }
 
 /// A Cedar authorization request `(principal, action, resource, context)`.

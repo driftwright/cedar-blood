@@ -1,0 +1,329 @@
+namespace cedar
+
+priv fn dtt_parse_dur_fails(s: str) -> bool {
+    let r = try Duration.parse(s)
+    r.is_err()
+}
+
+priv fn dtt_parse_dt_fails(s: str) -> bool {
+    let r = try Datetime.parse(s)
+    r.is_err()
+}
+
+priv fn dtt_offset_fails(dt: Datetime, dur: Duration) -> bool {
+    let r = try dt.offset(dur)
+    r.is_err()
+}
+
+priv fn dtt_since_fails(dt: Datetime, other: Datetime) -> bool {
+    let r = try dt.duration_since(other)
+    r.is_err()
+}
+
+priv const DTT_MIN_YEAR_MS: i64 = -62_167_219_200_000
+priv const DTT_MAX_YEAR_MS: i64 = 253_402_300_799_999
+
+test "duration parse valid, conversions, ordering, and canonical" {
+    let z = Duration.parse("0ms")?
+    assert z.ms == 0
+    assert z.to_milliseconds() == 0
+    assert z.to_seconds() == 0
+    assert z.to_minutes() == 0
+    assert z.to_hours() == 0
+    assert z.to_days() == 0
+    assert z.to_canonical() == "0ms"
+
+    let neg_z = Duration.parse("-0ms")?
+    assert neg_z == z
+    assert neg_z.to_canonical() == "0ms"
+
+    let h6 = Duration.parse("6h")?
+    assert h6.ms == 21_600_000
+    assert h6.to_hours() == 6
+    assert h6.to_minutes() == 360
+    assert h6.to_seconds() == 21_600
+    assert h6.to_days() == 0
+    assert h6.to_canonical() == "6h"
+
+    let neg_24h = Duration.parse("-24h")?
+    assert neg_24h.ms == -86_400_000
+    assert neg_24h.to_days() == -1
+    assert neg_24h.to_hours() == -24
+    assert neg_24h.to_canonical() == "-1d"
+    assert Duration.parse(neg_24h.to_canonical())? == neg_24h
+
+    let h21 = Duration.parse("21h")?
+    assert h21.ms == 75_600_000
+    assert h21.to_canonical() == "21h"
+
+    let compound = Duration.parse("1d12h30m15s500ms")?
+    assert compound.ms == 86_400_000 + 12 * 3_600_000 + 30 * 60_000 + 15_000 + 500
+    assert compound.to_days() == 1
+    assert compound.to_hours() == 36
+    assert compound.to_minutes() == 2_190
+    assert compound.to_seconds() == 131_415
+    assert compound.to_milliseconds() == 131_415_500
+    assert compound.to_canonical() == "1d12h30m15s500ms"
+
+    // Negative truncation toward zero.
+    let neg_frac = Duration.parse("-1s250ms")?
+    assert neg_frac.ms == -1_250
+    assert neg_frac.to_seconds() == -1
+    assert neg_frac.to_minutes() == 0
+    assert neg_frac.to_canonical() == "-1s250ms"
+
+    let neg_sub = Duration.parse("-999ms")?
+    assert neg_sub.to_seconds() == 0
+    assert neg_sub.to_milliseconds() == -999
+    assert neg_sub.to_canonical() == "-999ms"
+
+    // Non-adjacent units like minutes + milliseconds.
+    let m_ms = Duration.parse("1m2ms")?
+    assert m_ms.ms == 60_002
+    assert m_ms.to_canonical() == "1m2ms"
+
+    // Exact i64 boundaries.
+    let max_dur = Duration.parse("9223372036854775807ms")?
+    assert max_dur.ms == std.i64.MAX
+    assert max_dur.to_canonical() == "106751991167d7h12m55s807ms"
+    assert Duration.parse(max_dur.to_canonical())? == max_dur
+
+    let min_dur = Duration.parse("-9223372036854775808ms")?
+    assert min_dur.ms == std.i64.MIN
+    assert min_dur.to_canonical() == "-106751991167d7h12m55s808ms"
+    assert Duration.parse(min_dur.to_canonical())? == min_dur
+
+    // Ordering.
+    assert min_dur < neg_24h
+    assert neg_24h < neg_frac
+    assert neg_frac < z
+    assert z < h6
+    assert h6 < h21
+    assert h21 < compound
+    assert compound < max_dur
+}
+
+test "duration parse rejects invalid and overflow" {
+    assert dtt_parse_dur_fails("")
+    assert dtt_parse_dur_fails("-")
+    assert dtt_parse_dur_fails("+1h")
+    assert dtt_parse_dur_fails("--1h")
+    assert dtt_parse_dur_fails("1")
+    assert dtt_parse_dur_fails("ms")
+    assert dtt_parse_dur_fails("h")
+    assert dtt_parse_dur_fails("1s1m")
+    assert dtt_parse_dur_fails("1h2h")
+    assert dtt_parse_dur_fails("1ms2ms")
+    assert dtt_parse_dur_fails("1ms1s")
+    assert dtt_parse_dur_fails("1m1h")
+    assert dtt_parse_dur_fails("1d1d")
+    assert dtt_parse_dur_fails(" 1h")
+    assert dtt_parse_dur_fails("1h ")
+    assert dtt_parse_dur_fails("1h 2m")
+    assert dtt_parse_dur_fails("1h-2m")
+    assert dtt_parse_dur_fails("1H")
+    assert dtt_parse_dur_fails("1.5h")
+    assert dtt_parse_dur_fails("1w")
+    assert dtt_parse_dur_fails("1msx")
+    assert dtt_parse_dur_fails("1m5")
+    assert dtt_parse_dur_fails("9223372036854775808ms")
+    assert dtt_parse_dur_fails("-9223372036854775809ms")
+    assert dtt_parse_dur_fails("106751991167d7h12m55s808ms")
+    assert dtt_parse_dur_fails("-106751991167d7h12m55s809ms")
+    assert dtt_parse_dur_fails("999999999999999999999999d")
+    assert dtt_parse_dur_fails("1é")
+}
+
+test "datetime epoch, leap years, and calendar boundaries" {
+    let epoch = Datetime.parse("1970-01-01")?
+    assert epoch.ms == 0
+    assert epoch.to_canonical() == "1970-01-01T00:00:00Z"
+    assert Datetime.parse("1970-01-01T00:00:00Z")? == epoch
+    assert Datetime.parse("1970-01-01T00:00:00.000Z")? == epoch
+    assert Datetime.parse("1970-01-01T00:00:00+0000")? == epoch
+    assert Datetime.parse("1970-01-01T00:00:00-0000")? == epoch
+
+    // Leap years: 2000 (div by 400), 2024 (div by 4), 0000 (div by 400).
+    let y2000 = Datetime.parse("2000-02-29")?
+    let y2000_next = Datetime.parse("2000-03-01")?
+    assert y2000_next.duration_since(y2000)? == Duration.parse("1d")?
+    assert y2000.to_canonical() == "2000-02-29T00:00:00Z"
+
+    let y2024 = Datetime.parse("2024-02-29T12:34:56.789Z")?
+    assert y2024.to_canonical() == "2024-02-29T12:34:56.789Z"
+    let y2024_mar = Datetime.parse("2024-03-01T12:34:56.789Z")?
+    assert y2024_mar.duration_since(y2024)? == Duration.parse("1d")?
+
+    let y0000 = Datetime.parse("0000-01-01")?
+    assert y0000.ms == DTT_MIN_YEAR_MS
+    assert y0000.to_canonical() == "0000-01-01T00:00:00Z"
+    let y0000_leap = Datetime.parse("0000-02-29")?
+    assert y0000_leap.to_canonical() == "0000-02-29T00:00:00Z"
+
+    let y9999 = Datetime.parse("9999-12-31T23:59:59.999Z")?
+    assert y9999.ms == DTT_MAX_YEAR_MS
+    assert y9999.to_canonical() == "9999-12-31T23:59:59.999Z"
+
+    // Non-leap years reject Feb 29.
+    assert dtt_parse_dt_fails("1900-02-29")
+    assert dtt_parse_dt_fails("2025-02-29")
+    assert dtt_parse_dt_fails("2100-02-29")
+    assert dtt_parse_dt_fails("2025-04-31")
+    assert dtt_parse_dt_fails("2025-06-31")
+    assert dtt_parse_dt_fails("2025-09-31")
+    assert dtt_parse_dt_fails("2025-11-31")
+}
+
+test "datetime timezone offsets and streaming_service bedtime scenario" {
+    let est = Datetime.parse("2025-02-20T13:00:00-0500")?
+    let utc = Datetime.parse("2025-02-20T18:00:00Z")?
+    assert est == utc
+    assert est.ms == 1_740_074_400_000
+    assert est.to_canonical() == "2025-02-20T18:00:00Z"
+
+    let plus_off = Datetime.parse("2025-02-20T20:30:00.250+0230")?
+    let plus_utc = Datetime.parse("2025-02-20T18:00:00.250Z")?
+    assert plus_off == plus_utc
+    assert plus_off.to_canonical() == "2025-02-20T18:00:00.250Z"
+
+    // Offset rollovers across day and leap-day boundaries.
+    assert Datetime.parse("2025-02-20T01:00:00+0200")?.to_canonical() == "2025-02-19T23:00:00Z"
+    assert Datetime.parse("2025-02-20T23:00:00-0200")?.to_canonical() == "2025-02-21T01:00:00Z"
+    assert Datetime.parse("2024-02-29T23:00:00-0200")?.to_canonical() == "2024-03-01T01:00:00Z"
+    assert Datetime.parse("0000-01-01T00:00:00+0500")?.ms == DTT_MIN_YEAR_MS - 5 * 3_600_000
+    assert Datetime.parse("9999-12-31T23:59:59.999-0500")?.ms == DTT_MAX_YEAR_MS + 5 * 3_600_000
+
+    // Cedar streaming_service bedtime rule:
+    // context.now.datetime.offset(duration("-5h")).toTime() >= duration("6h")
+    //   && context.now.datetime.offset(duration("-5h")).toTime() < duration("21h")
+    let tz_est = Duration.parse("-5h")?
+    let wake = Duration.parse("6h")?
+    let bed = Duration.parse("21h")?
+
+    // 13:00 EST -> allowed (6h <= 13h < 21h).
+    let local_midday = utc.offset(tz_est)?.to_time()
+    assert local_midday == Duration.parse("13h")?
+    assert local_midday >= wake && local_midday < bed
+
+    // 2025-02-21T02:30:00Z == 21:30 EST -> past bedtime (>= 21h).
+    let late_utc = Datetime.parse("2025-02-21T02:30:00Z")?
+    let local_late = late_utc.offset(tz_est)?.to_time()
+    assert local_late == Duration.parse("21h30m")?
+    assert !(local_late >= wake && local_late < bed)
+
+    // 2025-02-20T10:59:59.999Z == 05:59:59.999 EST -> before 6h.
+    let early_utc = Datetime.parse("2025-02-20T10:59:59.999Z")?
+    let local_early = early_utc.offset(tz_est)?.to_time()
+    assert local_early == Duration.parse("5h59m59s999ms")?
+    assert !(local_early >= wake && local_early < bed)
+}
+
+test "datetime negative pre-1970 timestamps with to_date and to_time" {
+    let one_ms_before = Datetime.parse("1969-12-31T23:59:59.999Z")?
+    assert one_ms_before.ms == -1
+    assert one_ms_before.to_canonical() == "1969-12-31T23:59:59.999Z"
+    assert one_ms_before.to_date() == Datetime.parse("1969-12-31")?
+    assert one_ms_before.to_time() == Duration.parse("23h59m59s999ms")?
+    assert one_ms_before.to_date().offset(one_ms_before.to_time())? == one_ms_before
+
+    let exact_prev_day = Datetime.parse("1969-12-31")?
+    assert exact_prev_day.ms == -86_400_000
+    assert exact_prev_day.to_date() == exact_prev_day
+    assert exact_prev_day.to_time() == Duration.parse("0ms")?
+    assert exact_prev_day.to_canonical() == "1969-12-31T00:00:00Z"
+
+    let moon = Datetime.parse("1969-07-20T20:17:40Z")?
+    assert moon.ms < 0
+    assert moon.to_date() == Datetime.parse("1969-07-20")?
+    assert moon.to_time() == Duration.parse("20h17m40s")?
+    assert moon.to_date().offset(moon.to_time())? == moon
+    assert Datetime.parse(moon.to_canonical())? == moon
+}
+
+test "datetime overflow and malformed inputs" {
+    let dt_max = Datetime { ms: std.i64.MAX }
+    let dt_min = Datetime { ms: std.i64.MIN }
+    let one_ms = Duration { ms: 1 }
+    let neg_one_ms = Duration { ms: -1 }
+    let dt_zero = Datetime { ms: 0 }
+
+    assert dtt_offset_fails(dt_max, one_ms)
+    assert dtt_offset_fails(dt_min, neg_one_ms)
+    assert dtt_offset_fails(dt_max, Duration { ms: std.i64.MAX })
+    assert dtt_offset_fails(dt_min, Duration { ms: std.i64.MIN })
+    assert dt_max.offset(Duration { ms: std.i64.MIN })? == Datetime { ms: -1 }
+    assert dt_min.offset(Duration { ms: std.i64.MAX })? == Datetime { ms: -1 }
+
+    assert dtt_since_fails(dt_max, Datetime { ms: -1 })
+    assert dtt_since_fails(dt_zero, dt_min)
+    assert dtt_since_fails(Datetime { ms: -2 }, dt_max)
+    assert Datetime { ms: -1 }.duration_since(dt_min)? == Duration { ms: std.i64.MAX }
+    assert Datetime { ms: -1 }.duration_since(dt_max)? == Duration { ms: std.i64.MIN }
+    assert dt_min.duration_since(dt_min)? == Duration { ms: 0 }
+    assert dt_min.to_canonical().ends_with("Z")
+    assert dt_max.to_canonical().ends_with("Z")
+
+    // Malformed strings.
+    assert dtt_parse_dt_fails("")
+    assert dtt_parse_dt_fails("2025-2-20")
+    assert dtt_parse_dt_fails("2025-00-01")
+    assert dtt_parse_dt_fails("2025-13-01")
+    assert dtt_parse_dt_fails("2025-01-00")
+    assert dtt_parse_dt_fails("2025-01-32")
+    assert dtt_parse_dt_fails("2025/02/20")
+    assert dtt_parse_dt_fails("2025-02-20t12:00:00Z")
+    assert dtt_parse_dt_fails("2025-02-20 12:00:00Z")
+    assert dtt_parse_dt_fails("2025-02-20T12:00:00z")
+    assert dtt_parse_dt_fails("2025-02-20T12:00:00")
+    assert dtt_parse_dt_fails("2025-02-20T24:00:00Z")
+    assert dtt_parse_dt_fails("2025-02-20T12:60:00Z")
+    assert dtt_parse_dt_fails("2025-02-20T12:00:60Z")
+    assert dtt_parse_dt_fails("2025-02-20T12:00:00.1Z")
+    assert dtt_parse_dt_fails("2025-02-20T12:00:00.12Z")
+    assert dtt_parse_dt_fails("2025-02-20T12:00:00.1234Z")
+    assert dtt_parse_dt_fails("2025-02-20T12:00:00+05:00")
+    assert dtt_parse_dt_fails("2025-02-20T12:00:00-05:00")
+    assert dtt_parse_dt_fails("2025-02-20T12:00:00+2400")
+    assert dtt_parse_dt_fails("2025-02-20T12:00:00-2400")
+    assert dtt_parse_dt_fails("2025-02-20T12:00:00+0560")
+    assert dtt_parse_dt_fails("2025-02-20T12:00:00-0560")
+    assert dtt_parse_dt_fails("2025-02-20T12:00:00Z ")
+    assert dtt_parse_dt_fails(" 2025-02-20")
+    assert dtt_parse_dt_fails("2025-02-20T12:00:00é")
+}
+
+test "prop duration canonical round-trip and unit bounds" (seed: u64, mut t: std.Tape) {
+    let ms = t.int_span(std.i64.MIN, std.i64.MAX)
+    let d = Duration { ms }
+    let s = d.to_canonical()
+    assert Duration.parse(s)? == d
+    assert d.to_milliseconds() == ms
+    assert d.to_seconds() == ms / 1_000
+    assert d.to_minutes() == ms / 60_000
+    assert d.to_hours() == ms / 3_600_000
+    assert d.to_days() == ms / 86_400_000
+}
+
+test "prop datetime canonical round-trip and to_date/to_time law" (seed: u64, mut t: std.Tape) {
+    let ms = t.int_span(DTT_MIN_YEAR_MS, DTT_MAX_YEAR_MS)
+    let dt = Datetime { ms }
+    let s = dt.to_canonical()
+    assert Datetime.parse(s)? == dt
+
+    let date = dt.to_date()
+    let tod = dt.to_time()
+    assert tod.ms >= 0 && tod.ms < 86_400_000
+    assert date.to_time().ms == 0
+    assert date.offset(tod)? == dt
+    assert dt.duration_since(date)? == tod
+}
+
+test "prop datetime offset and duration_since inverse" (seed: u64, mut t: std.Tape) {
+    let a_ms = t.int_span(-1_000_000_000_000_000, 1_000_000_000_000_000)
+    let d_ms = t.int_span(-1_000_000_000_000_000, 1_000_000_000_000_000)
+    let a = Datetime { ms: a_ms }
+    let d = Duration { ms: d_ms }
+    let b = a.offset(d)?
+    assert b.duration_since(a)? == d
+    assert b.to_date().offset(b.to_time())? == b
+}

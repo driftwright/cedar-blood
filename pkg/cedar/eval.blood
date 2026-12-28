@@ -167,6 +167,16 @@ priv fn ev_expect_dec(v: Value, msg: str) -> Decimal fails { EvalError } {
     d
 }
 
+priv fn ev_expect_dt(v: Value, msg: str) -> Datetime fails { EvalError } {
+    let .Dt(dt) = v else { fail EvalError.new(.TypeError, msg) }
+    dt
+}
+
+priv fn ev_expect_dur(v: Value, msg: str) -> Duration fails { EvalError } {
+    let .Dur(dur) = v else { fail EvalError.new(.TypeError, msg) }
+    dur
+}
+
 /// Zero-clone borrowing lookup for `.GetAttr` chains rooted in request vars or entity literals.
 /// Returns `.None` when `expr` is not a direct borrowable attribute path (including nested
 /// record projections, which are handled without cloning intermediates in `ev_eval_getattr`).
@@ -281,6 +291,64 @@ priv fn ev_eval_dec(
         return ev_expect_dec(v, msg)?
     }
     ev_expect_dec(ev_eval_expr(expr, store, principal, action, resource, context)?, msg)?
+}
+
+priv fn ev_eval_dt(
+    expr: Expr,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+    context: Vec<ValueEntry>,
+    msg: str,
+) -> Datetime fails { EvalError } {
+    if ev_borrow_value(expr, store, principal, action, resource, context)? is .Some(v) {
+        return ev_expect_dt(v, msg)?
+    }
+    ev_expect_dt(ev_eval_expr(expr, store, principal, action, resource, context)?, msg)?
+}
+
+priv fn ev_eval_dur(
+    expr: Expr,
+    store: EntityStore,
+    principal: EntityUid,
+    action: EntityUid,
+    resource: EntityUid,
+    context: Vec<ValueEntry>,
+    msg: str,
+) -> Duration fails { EvalError } {
+    if ev_borrow_value(expr, store, principal, action, resource, context)? is .Some(v) {
+        return ev_expect_dur(v, msg)?
+    }
+    ev_expect_dur(ev_eval_expr(expr, store, principal, action, resource, context)?, msg)?
+}
+
+priv fn ev_cmp_i64(op: BinaryOp, a: i64, b: i64) -> bool {
+    match op {
+        .Lt => a < b
+        .Lte => a <= b
+        .Gt => a > b
+        .Gte => a >= b
+        _ => false
+    }
+}
+
+priv fn ev_eval_ord_pair(op: BinaryOp, lv: Value, rv: Value) -> bool fails { EvalError } {
+    match lv {
+        .Long(a) => {
+            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand must be Long") }
+            ev_cmp_i64(op, a, b)
+        }
+        .Dt(a) => {
+            let .Dt(b) = rv else { fail EvalError.new(.TypeError, "right operand must be datetime") }
+            ev_cmp_i64(op, a.ms, b.ms)
+        }
+        .Dur(a) => {
+            let .Dur(b) = rv else { fail EvalError.new(.TypeError, "right operand must be duration") }
+            ev_cmp_i64(op, a.ms, b.ms)
+        }
+        _ => fail EvalError.new(.TypeError, "ordering operands must be Long, datetime, or duration")
+    }
 }
 
 priv fn ev_eq_val_with_expr(
@@ -456,14 +524,29 @@ priv fn ev_eval_binary(
         }
         .Eq => .Bool(ev_eval_eq(lhs, rhs, store, principal, action, resource, context)?)
         .Neq => .Bool(!ev_eval_eq(lhs, rhs, store, principal, action, resource, context)?)
-        .Lt | .Lte | .Gt | .Gte | .Add | .Sub | .Mul => {
+        .Lt | .Lte | .Gt | .Gte => {
+            if lhs is .IntLit(a) {
+                let b = ev_eval_long(rhs, store, principal, action, resource, context, "right operand must be Long")?
+                return .Bool(ev_cmp_i64(op, a, b))
+            }
+            if ev_borrow_value(lhs, store, principal, action, resource, context)? is .Some(lv) {
+                if ev_borrow_value(rhs, store, principal, action, resource, context)? is .Some(rv) {
+                    return .Bool(ev_eval_ord_pair(op, lv, rv)?)
+                }
+                let rv = ev_eval_expr(rhs, store, principal, action, resource, context)?
+                return .Bool(ev_eval_ord_pair(op, lv, rv)?)
+            }
+            let lv = ev_eval_expr(lhs, store, principal, action, resource, context)?
+            if ev_borrow_value(rhs, store, principal, action, resource, context)? is .Some(rv) {
+                return .Bool(ev_eval_ord_pair(op, lv, rv)?)
+            }
+            let rv = ev_eval_expr(rhs, store, principal, action, resource, context)?
+            .Bool(ev_eval_ord_pair(op, lv, rv)?)
+        }
+        .Add | .Sub | .Mul => {
             let a = ev_eval_long(lhs, store, principal, action, resource, context, "left operand must be Long")?
             let b = ev_eval_long(rhs, store, principal, action, resource, context, "right operand must be Long")?
             match op {
-                .Lt => .Bool(a < b)
-                .Lte => .Bool(a <= b)
-                .Gt => .Bool(a > b)
-                .Gte => .Bool(a >= b)
                 .Add => .Long(ev_checked_add(a, b)?)
                 .Sub => .Long(ev_checked_sub(a, b)?)
                 .Mul => .Long(ev_checked_mul(a, b)?)
@@ -677,6 +760,74 @@ priv fn ev_eval_method(
         if method == "greaterThan" { return .Bool(a.greater_than(b)) }
         return .Bool(a.greater_than_or_equal(b))
     }
+    // Datetime extension methods
+    if method == "toDate" || method == "toTime" {
+        if args.len() != 0 {
+            fail EvalError.new(.ArityMismatch, "datetime method expects 0 arguments")
+        }
+        let dt = ev_eval_dt(receiver, store, principal, action, resource, context, "receiver must be datetime")?
+        if method == "toDate" { return .Dt(dt.to_date()) }
+        return .Dur(dt.to_time())
+    }
+    if method == "offset" {
+        if args.len() != 1 {
+            fail EvalError.new(.ArityMismatch, "`offset` expects 1 argument")
+        }
+        let dt = ev_eval_dt(receiver, store, principal, action, resource, context, "receiver of `offset` must be datetime")?
+        let dur = ev_eval_dur(args[0], store, principal, action, resource, context, "argument of `offset` must be duration")?
+        let res = dt.offset(dur) catch {
+            ExtError { message } => fail EvalError.new(.IntegerOverflow, message)
+        }
+        return .Dt(res)
+    }
+    if method == "durationSince" {
+        if args.len() != 1 {
+            fail EvalError.new(.ArityMismatch, "`durationSince` expects 1 argument")
+        }
+        let dt = ev_eval_dt(receiver, store, principal, action, resource, context, "receiver of `durationSince` must be datetime")?
+        let other = ev_eval_dt(args[0], store, principal, action, resource, context, "argument of `durationSince` must be datetime")?
+        let res = dt.duration_since(other) catch {
+            ExtError { message } => fail EvalError.new(.IntegerOverflow, message)
+        }
+        return .Dur(res)
+    }
+    // Duration extension methods
+    if method == "toMilliseconds" || method == "toSeconds" || method == "toMinutes" || method == "toHours" || method == "toDays" {
+        if args.len() != 0 {
+            fail EvalError.new(.ArityMismatch, "duration method expects 0 arguments")
+        }
+        let dur = ev_eval_dur(receiver, store, principal, action, resource, context, "receiver must be duration")?
+        if method == "toMilliseconds" { return .Long(dur.to_milliseconds()) }
+        if method == "toSeconds" { return .Long(dur.to_seconds()) }
+        if method == "toMinutes" { return .Long(dur.to_minutes()) }
+        if method == "toHours" { return .Long(dur.to_hours()) }
+        return .Long(dur.to_days())
+    }
+    // Entity tag methods (Cedar 4.x)
+    if method == "hasTag" || method == "getTag" {
+        if args.len() != 1 {
+            fail EvalError.new(.ArityMismatch, "tag method expects 1 argument")
+        }
+        let recv_v = ev_eval_expr(receiver, store, principal, action, resource, context)?
+        let .Entity(uid) = recv_v else {
+            fail EvalError.new(.TypeError, "receiver of tag method must be Entity")
+        }
+        let key_v = ev_eval_expr(args[0], store, principal, action, resource, context)?
+        let .Str(tag_key) = key_v else {
+            fail EvalError.new(.TypeError, "argument of tag method must be String")
+        }
+        if method == "hasTag" {
+            let .Some(ent) = store.get_view(uid) else { return .Bool(false) }
+            return .Bool(value_record_get_view(ent.tags, tag_key).is_some())
+        }
+        let .Some(ent) = store.get_view(uid) else {
+            fail EvalError.new(.EntityNotFound, "entity not found")
+        }
+        let .Some(val) = value_record_get(ent.tags, tag_key) else {
+            fail EvalError.new(.AttrNotFound, "entity does not have tag")
+        }
+        return val
+    }
     fail EvalError.new(.UnknownExtension, "unknown method")
 }
 
@@ -831,6 +982,44 @@ priv fn ev_eval_expr(
                     ExtError { message } => fail EvalError.new(.ExtensionError, message)
                 }
                 return .Dec(dec)
+            }
+            if func.namespaces.is_empty() && func.basename == "datetime" {
+                if args.len() != 1 {
+                    fail EvalError.new(.ArityMismatch, "`datetime` expects 1 argument")
+                }
+                if args[0] is .StrLit(s) {
+                    let dt = Datetime.parse(s) catch {
+                        ExtError { message } => fail EvalError.new(.ExtensionError, message)
+                    }
+                    return .Dt(dt)
+                }
+                let arg = ev_eval_expr(args[0], store, principal, action, resource, context)?
+                let .Str(s) = arg else {
+                    fail EvalError.new(.TypeError, "argument to `datetime` must be String")
+                }
+                let dt = Datetime.parse(s) catch {
+                    ExtError { message } => fail EvalError.new(.ExtensionError, message)
+                }
+                return .Dt(dt)
+            }
+            if func.namespaces.is_empty() && func.basename == "duration" {
+                if args.len() != 1 {
+                    fail EvalError.new(.ArityMismatch, "`duration` expects 1 argument")
+                }
+                if args[0] is .StrLit(s) {
+                    let dur = Duration.parse(s) catch {
+                        ExtError { message } => fail EvalError.new(.ExtensionError, message)
+                    }
+                    return .Dur(dur)
+                }
+                let arg = ev_eval_expr(args[0], store, principal, action, resource, context)?
+                let .Str(s) = arg else {
+                    fail EvalError.new(.TypeError, "argument to `duration` must be String")
+                }
+                let dur = Duration.parse(s) catch {
+                    ExtError { message } => fail EvalError.new(.ExtensionError, message)
+                }
+                return .Dur(dur)
             }
             fail EvalError.new(.UnknownExtension, "unknown extension function")
         }

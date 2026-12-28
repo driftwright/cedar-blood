@@ -1,0 +1,511 @@
+namespace cedar
+
+/// Cedar 4.x `duration` extension value representing a signed duration in milliseconds.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Duration {
+    pub ms: i64
+}
+
+/// Cedar 4.x `datetime` extension value representing a UTC timestamp in milliseconds
+/// since the Unix epoch (`1970-01-01T00:00:00Z`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Datetime {
+    pub ms: i64
+}
+
+priv const DUR_MS_PER_SEC: u64 = 1_000
+priv const DUR_MS_PER_MIN: u64 = 60_000
+priv const DUR_MS_PER_HOUR: u64 = 3_600_000
+priv const DUR_MS_PER_DAY: u64 = 86_400_000
+
+priv const DUR_MS_PER_SEC_I64: i64 = 1_000
+priv const DUR_MS_PER_MIN_I64: i64 = 60_000
+priv const DUR_MS_PER_HOUR_I64: i64 = 3_600_000
+priv const DUR_MS_PER_DAY_I64: i64 = 86_400_000
+
+priv const DUR_MAX_POS: u64 = 9_223_372_036_854_775_807
+priv const DUR_MAX_NEG: u64 = 9_223_372_036_854_775_808
+
+priv fn dur_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Parse a Cedar 4.x duration string matching optional leading `'-'` followed by one or
+/// more strictly descending `<u64><unit>` components (`d`, `h`, `m`, `s`, `ms`),
+/// checked against signed 64-bit millisecond bounds.
+pub fn Duration.parse(s: str) -> Duration fails { ExtError } {
+    let n = s.len()
+    if n == 0 {
+        fail ExtError.new("empty duration string")
+    }
+    let pos: u64 = 0
+    let neg = false
+    if s.byte(0) == '-' {
+        neg = true
+        pos = 1
+        if pos >= n {
+            fail ExtError.new("missing duration units after '-'")
+        }
+    }
+    let limit: u64 = if neg { DUR_MAX_NEG } else { DUR_MAX_POS }
+    let total: u64 = 0
+    let last_rank: u64 = 0
+
+    while pos < n {
+        let dig_start = pos
+        while pos < n && dur_is_digit(s.byte(pos)) {
+            pos += 1
+        }
+        let dig_end = pos
+        if dig_end == dig_start {
+            fail ExtError.new("expected digits in duration")
+        }
+        if pos >= n {
+            fail ExtError.new("missing unit suffix in duration")
+        }
+        let u0 = s.byte(pos)
+        let rank: u64 = 0
+        let unit_ms: u64 = 0
+        if u0 == 'd' {
+            rank = 1
+            unit_ms = DUR_MS_PER_DAY
+            pos += 1
+        } else if u0 == 'h' {
+            rank = 2
+            unit_ms = DUR_MS_PER_HOUR
+            pos += 1
+        } else if u0 == 'm' {
+            if pos + 1 < n && s.byte(pos + 1) == 's' {
+                rank = 5
+                unit_ms = 1
+                pos += 2
+            } else {
+                rank = 3
+                unit_ms = DUR_MS_PER_MIN
+                pos += 1
+            }
+        } else if u0 == 's' {
+            rank = 4
+            unit_ms = DUR_MS_PER_SEC
+            pos += 1
+        } else {
+            fail ExtError.new("invalid unit suffix in duration")
+        }
+        if rank <= last_rank {
+            fail ExtError.new("duplicate or out-of-order unit in duration")
+        }
+        last_rank = rank
+
+        let rem = limit - total
+        let max_val = rem / unit_ms
+        let div10 = max_val / 10
+        let mod10 = max_val % 10
+        let val: u64 = 0
+        for i in dig_start..dig_end {
+            let d: u64 = (s.byte(i) - '0').to_u64()
+            if val > div10 || (val == div10 && d > mod10) {
+                fail ExtError.new("duration value out of range")
+            }
+            val = val * 10 + d
+        }
+        total += val * unit_ms
+    }
+
+    let ms: i64 = if !neg {
+        total.to_i64()
+    } else if total == 0 {
+        0
+    } else if total == DUR_MAX_NEG {
+        std.i64.MIN
+    } else {
+        -(total.to_i64())
+    }
+    Duration { ms }
+}
+
+/// Returns the total duration in whole milliseconds.
+pub fn Duration.to_milliseconds(d: Duration) -> i64 {
+    d.ms
+}
+
+/// Returns the total duration in whole seconds, truncated toward zero.
+pub fn Duration.to_seconds(d: Duration) -> i64 {
+    d.ms / DUR_MS_PER_SEC_I64
+}
+
+/// Returns the total duration in whole minutes, truncated toward zero.
+pub fn Duration.to_minutes(d: Duration) -> i64 {
+    d.ms / DUR_MS_PER_MIN_I64
+}
+
+/// Returns the total duration in whole hours, truncated toward zero.
+pub fn Duration.to_hours(d: Duration) -> i64 {
+    d.ms / DUR_MS_PER_HOUR_I64
+}
+
+/// Returns the total duration in whole days, truncated toward zero.
+pub fn Duration.to_days(d: Duration) -> i64 {
+    d.ms / DUR_MS_PER_DAY_I64
+}
+
+priv fn dur_buf_push_u64(mut buf: [u8; 40], pos: u64, v: u64) -> u64 {
+    if v == 0 {
+        buf[pos] = '0'
+        return pos + 1
+    }
+    let tmp: [u8; 20] = [0; 20]
+    let len: u64 = 0
+    let x = v
+    while x > 0 {
+        tmp[len] = '0' + (x % 10).to_u8()
+        len += 1
+        x /= 10
+    }
+    let cur = pos
+    for i in 0..len {
+        buf[cur] = tmp[len - 1 - i]
+        cur += 1
+    }
+    cur
+}
+
+/// Format a `Duration` in canonical Cedar form (e.g. `"0ms"`, `"-1d"`, `"1d2h3m4s5ms"`).
+pub fn Duration.to_canonical(d: Duration) -> str {
+    if d.ms == 0 {
+        return "0ms"
+    }
+    let buf: [u8; 40] = [0; 40]
+    let pos: u64 = 0
+    if d.ms < 0 {
+        buf[pos] = '-'
+        pos += 1
+    }
+    let mag: u64 = d.ms.unsigned_abs()
+    let days = mag / DUR_MS_PER_DAY
+    let rem1 = mag % DUR_MS_PER_DAY
+    let hours = rem1 / DUR_MS_PER_HOUR
+    let rem2 = rem1 % DUR_MS_PER_HOUR
+    let mins = rem2 / DUR_MS_PER_MIN
+    let rem3 = rem2 % DUR_MS_PER_MIN
+    let secs = rem3 / DUR_MS_PER_SEC
+    let millis = rem3 % DUR_MS_PER_SEC
+
+    if days > 0 {
+        pos = dur_buf_push_u64(mut buf, pos, days)
+        buf[pos] = 'd'
+        pos += 1
+    }
+    if hours > 0 {
+        pos = dur_buf_push_u64(mut buf, pos, hours)
+        buf[pos] = 'h'
+        pos += 1
+    }
+    if mins > 0 {
+        pos = dur_buf_push_u64(mut buf, pos, mins)
+        buf[pos] = 'm'
+        pos += 1
+    }
+    if secs > 0 {
+        pos = dur_buf_push_u64(mut buf, pos, secs)
+        buf[pos] = 's'
+        pos += 1
+    }
+    if millis > 0 {
+        pos = dur_buf_push_u64(mut buf, pos, millis)
+        buf[pos] = 'm'
+        buf[pos + 1] = 's'
+        pos += 2
+    }
+    std.text.from_utf8_slice(buf[0..pos]) ?? "0ms"
+}
+
+priv fn dt_is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+priv fn dt_days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 => 31
+        2 => if dt_is_leap_year(year) { 29 } else { 28 }
+        3 => 31
+        4 => 30
+        5 => 31
+        6 => 30
+        7 => 31
+        8 => 31
+        9 => 30
+        10 => 31
+        11 => 30
+        12 => 31
+        _ => 0
+    }
+}
+
+/// Howard Hinnant's proleptic Gregorian algorithm: days since `1970-01-01`.
+priv fn dt_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Inverse Howard Hinnant proleptic Gregorian algorithm: `(year, month, day)` from days
+/// since `1970-01-01`.
+priv fn dt_civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if month <= 2 { y + 1 } else { y }
+    (year, month, day)
+}
+
+priv fn dt_parse_fixed_digits(s: str, start: u64, count: u64) -> i64 fails { ExtError } {
+    let val: i64 = 0
+    for i in 0..count {
+        let b = s.byte(start + i)
+        if !dur_is_digit(b) {
+            fail ExtError.new("expected ASCII digit in datetime")
+        }
+        val = val * 10 + (b - '0').to_i64()
+    }
+    val
+}
+
+priv fn dt_checked_add(a: i64, b: i64) -> i64 fails { ExtError } {
+    if b > 0 && a > std.i64.MAX - b {
+        fail ExtError.new("datetime arithmetic overflow")
+    }
+    if b < 0 && a < std.i64.MIN - b {
+        fail ExtError.new("datetime arithmetic underflow")
+    }
+    a + b
+}
+
+priv fn dt_checked_sub(a: i64, b: i64) -> i64 fails { ExtError } {
+    if b < 0 && a > std.i64.MAX + b {
+        fail ExtError.new("datetime arithmetic overflow")
+    }
+    if b > 0 && a < std.i64.MIN + b {
+        fail ExtError.new("datetime arithmetic underflow")
+    }
+    a - b
+}
+
+/// Parse a Cedar 4.x datetime string:
+/// - `YYYY-MM-DD` (midnight UTC)
+/// - `YYYY-MM-DDTHH:MM:SSZ`
+/// - `YYYY-MM-DDTHH:MM:SS.sssZ`
+/// - `YYYY-MM-DDTHH:MM:SS(+|-)HHMM`
+/// - `YYYY-MM-DDTHH:MM:SS.sss(+|-)HHMM`
+pub fn Datetime.parse(s: str) -> Datetime fails { ExtError } {
+    let n = s.len()
+    if n != 10 && n != 20 && n != 24 && n != 28 {
+        fail ExtError.new("invalid datetime length")
+    }
+    if s.byte(4) != '-' || s.byte(7) != '-' {
+        fail ExtError.new("invalid date separator in datetime")
+    }
+    let year = dt_parse_fixed_digits(s, 0, 4)?
+    let month = dt_parse_fixed_digits(s, 5, 2)?
+    let day = dt_parse_fixed_digits(s, 8, 2)?
+    if month < 1 || month > 12 {
+        fail ExtError.new("month out of range in datetime")
+    }
+    let max_day = dt_days_in_month(year, month)
+    if day < 1 || day > max_day {
+        fail ExtError.new("day out of range in datetime")
+    }
+    let days = dt_days_from_civil(year, month, day)
+    let date_ms = days * DUR_MS_PER_DAY_I64
+    if n == 10 {
+        return Datetime { ms: date_ms }
+    }
+    if s.byte(10) != 'T' || s.byte(13) != ':' || s.byte(16) != ':' {
+        fail ExtError.new("invalid time separator in datetime")
+    }
+    let hour = dt_parse_fixed_digits(s, 11, 2)?
+    let minute = dt_parse_fixed_digits(s, 14, 2)?
+    let second = dt_parse_fixed_digits(s, 17, 2)?
+    if hour > 23 {
+        fail ExtError.new("hour out of range in datetime")
+    }
+    if minute > 59 {
+        fail ExtError.new("minute out of range in datetime")
+    }
+    if second > 59 {
+        fail ExtError.new("second out of range in datetime")
+    }
+    let pos: u64 = 19
+    let millis: i64 = 0
+    if s.byte(pos) == '.' {
+        if pos + 4 > n {
+            fail ExtError.new("incomplete milliseconds in datetime")
+        }
+        millis = dt_parse_fixed_digits(s, pos + 1, 3)?
+        pos += 4
+    }
+    let tz_adj: i64 = 0
+    if pos >= n {
+        fail ExtError.new("missing timezone designator in datetime")
+    }
+    let tz = s.byte(pos)
+    if tz == 'Z' {
+        if pos + 1 != n {
+            fail ExtError.new("unexpected trailing characters after 'Z' in datetime")
+        }
+    } else if tz == '+' || tz == '-' {
+        if pos + 5 != n {
+            fail ExtError.new("invalid timezone offset length in datetime")
+        }
+        let off_h = dt_parse_fixed_digits(s, pos + 1, 2)?
+        let off_m = dt_parse_fixed_digits(s, pos + 3, 2)?
+        if off_h > 23 {
+            fail ExtError.new("timezone offset hour out of range in datetime")
+        }
+        if off_m > 59 {
+            fail ExtError.new("timezone offset minute out of range in datetime")
+        }
+        let off_ms = off_h * DUR_MS_PER_HOUR_I64 + off_m * DUR_MS_PER_MIN_I64
+        tz_adj = if tz == '+' { -off_ms } else { off_ms }
+    } else {
+        fail ExtError.new("invalid timezone designator in datetime")
+    }
+    let time_ms = hour * DUR_MS_PER_HOUR_I64
+        + minute * DUR_MS_PER_MIN_I64
+        + second * DUR_MS_PER_SEC_I64
+        + millis
+    let local_ms = dt_checked_add(date_ms, time_ms)?
+    let utc_ms = dt_checked_add(local_ms, tz_adj)?
+    Datetime { ms: utc_ms }
+}
+
+/// Shift `dt` by `dur`, failing with `ExtError` on 64-bit millisecond overflow.
+pub fn Datetime.offset(dt: Datetime, dur: Duration) -> Datetime fails { ExtError } {
+    let ms = dt_checked_add(dt.ms, dur.ms)?
+    Datetime { ms }
+}
+
+/// Signed `Duration` elapsed from `other` to `dt` (`dt - other`), failing on overflow.
+pub fn Datetime.duration_since(dt: Datetime, other: Datetime) -> Duration fails { ExtError } {
+    let ms = dt_checked_sub(dt.ms, other.ms)?
+    Duration { ms }
+}
+
+/// Truncate `dt` to midnight UTC (`00:00:00Z`) at or before `dt`.
+pub fn Datetime.to_date(dt: Datetime) -> Datetime {
+    let rem = dt.ms % DUR_MS_PER_DAY_I64
+    let adj = if rem < 0 { rem + DUR_MS_PER_DAY_I64 } else { rem }
+    Datetime { ms: dt.ms - adj }
+}
+
+/// Return the non-negative time-of-day `Duration` since midnight UTC (`0..86_400_000` ms).
+pub fn Datetime.to_time(dt: Datetime) -> Duration {
+    let rem = dt.ms % DUR_MS_PER_DAY_I64
+    let tod = if rem < 0 { rem + DUR_MS_PER_DAY_I64 } else { rem }
+    Duration { ms: tod }
+}
+
+priv fn dt_buf_push_2d(mut buf: [u8; 32], pos: u64, v: i64) -> u64 {
+    let u = v.to_u64()
+    buf[pos] = '0' + (u / 10).to_u8()
+    buf[pos + 1] = '0' + (u % 10).to_u8()
+    pos + 2
+}
+
+priv fn dt_buf_push_3d(mut buf: [u8; 32], pos: u64, v: i64) -> u64 {
+    let u = v.to_u64()
+    buf[pos] = '0' + (u / 100).to_u8()
+    buf[pos + 1] = '0' + ((u / 10) % 10).to_u8()
+    buf[pos + 2] = '0' + (u % 10).to_u8()
+    pos + 3
+}
+
+priv fn dt_buf_push_year(mut buf: [u8; 32], pos: u64, year: i64) -> u64 {
+    let cur = pos
+    if year >= 0 && year <= 9999 {
+        let u = year.to_u64()
+        buf[cur] = '0' + (u / 1000).to_u8()
+        buf[cur + 1] = '0' + ((u / 100) % 10).to_u8()
+        buf[cur + 2] = '0' + ((u / 10) % 10).to_u8()
+        buf[cur + 3] = '0' + (u % 10).to_u8()
+        return cur + 4
+    }
+    if year < 0 {
+        buf[cur] = '-'
+        cur += 1
+    }
+    let mag: u64 = year.unsigned_abs()
+    if mag < 1000 {
+        buf[cur] = '0'
+        buf[cur + 1] = '0' + ((mag / 100) % 10).to_u8()
+        buf[cur + 2] = '0' + ((mag / 10) % 10).to_u8()
+        buf[cur + 3] = '0' + (mag % 10).to_u8()
+        return cur + 4
+    }
+    let tmp: [u8; 16] = [0; 16]
+    let len: u64 = 0
+    let x = mag
+    while x > 0 {
+        tmp[len] = '0' + (x % 10).to_u8()
+        len += 1
+        x /= 10
+    }
+    for i in 0..len {
+        buf[cur] = tmp[len - 1 - i]
+        cur += 1
+    }
+    cur
+}
+
+/// Format a `Datetime` in canonical ISO 8601 UTC form (`YYYY-MM-DDTHH:MM:SSZ` when
+/// sub-second milliseconds are zero, or `YYYY-MM-DDTHH:MM:SS.sssZ` otherwise).
+pub fn Datetime.to_canonical(dt: Datetime) -> str {
+    let q = dt.ms / DUR_MS_PER_DAY_I64
+    let rem = dt.ms % DUR_MS_PER_DAY_I64
+    let days = if rem < 0 { q - 1 } else { q }
+    let tod = if rem < 0 { rem + DUR_MS_PER_DAY_I64 } else { rem }
+
+    let ymd = dt_civil_from_days(days)
+    let hour = tod / DUR_MS_PER_HOUR_I64
+    let rem1 = tod % DUR_MS_PER_HOUR_I64
+    let minute = rem1 / DUR_MS_PER_MIN_I64
+    let rem2 = rem1 % DUR_MS_PER_MIN_I64
+    let second = rem2 / DUR_MS_PER_SEC_I64
+    let millis = rem2 % DUR_MS_PER_SEC_I64
+
+    let buf: [u8; 32] = [0; 32]
+    let pos: u64 = 0
+    pos = dt_buf_push_year(mut buf, pos, ymd.0)
+    buf[pos] = '-'
+    pos += 1
+    pos = dt_buf_push_2d(mut buf, pos, ymd.1)
+    buf[pos] = '-'
+    pos += 1
+    pos = dt_buf_push_2d(mut buf, pos, ymd.2)
+    buf[pos] = 'T'
+    pos += 1
+    pos = dt_buf_push_2d(mut buf, pos, hour)
+    buf[pos] = ':'
+    pos += 1
+    pos = dt_buf_push_2d(mut buf, pos, minute)
+    buf[pos] = ':'
+    pos += 1
+    pos = dt_buf_push_2d(mut buf, pos, second)
+    if millis != 0 {
+        buf[pos] = '.'
+        pos += 1
+        pos = dt_buf_push_3d(mut buf, pos, millis)
+    }
+    buf[pos] = 'Z'
+    pos += 1
+    std.text.from_utf8_slice(buf[0..pos]) ?? "1970-01-01T00:00:00Z"
+}

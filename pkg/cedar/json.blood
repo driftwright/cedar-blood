@@ -462,6 +462,18 @@ priv fn jsn_parse_extn(src: str, mut sc: JsnScanner) -> Value fails { JsonError 
         }
         return .Dec(dec)
     }
+    if fn_name == "datetime" {
+        let dt = Datetime.parse(arg_str) catch {
+            ExtError { message } => fail JsonError.new("invalid `datetime` extension argument `$arg_str`: $message")
+        }
+        return .Dt(dt)
+    }
+    if fn_name == "duration" {
+        let dur = Duration.parse(arg_str) catch {
+            ExtError { message } => fail JsonError.new("invalid `duration` extension argument `$arg_str`: $message")
+        }
+        return .Dur(dur)
+    }
     fail JsonError.new("unknown Cedar extension function `$fn_name`")
 }
 
@@ -625,6 +637,7 @@ pub fn parse_entities_json(src: str) -> EntityStore fails { JsonError } {
             let uid_opt: Option<EntityUid> = .None
             let attrs_opt: Option<Vec<ValueEntry>> = .None
             let parents_opt: Option<Vec<EntityUid>> = .None
+            let tags_opt: Option<Vec<ValueEntry>> = .None
 
             jsn_skip_ws(src, mut sc)
             if sc.pos < src.len() && src.byte(sc.pos) != '}' {
@@ -663,6 +676,11 @@ pub fn parse_entities_json(src: str) -> EntityStore fails { JsonError } {
                         jsn_expect_byte(src, mut sc, ']', "invalid JSON: expected `]` after entity `parents`")?
                         sc.depth -= 1
                         parents_opt = .Some(move ps)
+                    } else if k == "tags" {
+                        if tags_opt is .Some(_) {
+                            fail JsonError.new("duplicate `tags` field in entity at index $idx")
+                        }
+                        tags_opt = .Some(jsn_parse_record_entries(src, mut sc, "entity `tags`")?)
                     } else {
                         fail JsonError.new("unexpected field `$k` in entity at index $idx")
                     }
@@ -691,10 +709,15 @@ pub fn parse_entities_json(src: str) -> EntityStore fails { JsonError } {
                 .Some(p) => move p
                 .None => []
             }
+            let tags: Vec<ValueEntry> = match move tags_opt {
+                .Some(t) => move t
+                .None => []
+            }
             store.entities.push(Entity {
                 uid: move uid,
                 attrs: move attrs,
                 parents: move parents,
+                tags: move tags,
             })
 
             idx += 1

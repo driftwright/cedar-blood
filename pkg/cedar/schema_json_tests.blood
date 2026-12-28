@@ -1,0 +1,714 @@
+namespace cedar
+
+priv fn sjst_uid(ty: str, id: str) -> EntityUid {
+    EntityUid { entity_type: Path.single(ty), id: id.clone() }
+}
+
+priv fn sjst_ns_uid(ns: str, ty: str, id: str) -> EntityUid {
+    EntityUid {
+        entity_type: Path { namespaces: [ns.clone()], basename: ty.clone() },
+        id: id.clone(),
+    }
+}
+
+priv fn sjst_sandbox_b_schema() -> str {
+    """
+    entity Account in [AccountGroup] = {
+        admins: Set<User>,
+        owner: User,
+        private: Bool,
+    };
+    entity AccountGroup = {
+        owner: User,
+    };
+    entity Administrator, UserGroup;
+    entity Album, Photo in [Account, Album] = {
+        account: Account,
+        admins: Set<User>,
+        private: Bool,
+    };
+    entity User in [UserGroup] = {
+        department: String,
+        jobLevel: Long,
+    };
+
+    action addPhoto appliesTo {
+        principal: [User],
+        resource: [Album],
+        context: {
+            authenticated: Bool,
+            photo: {
+                filesize_mb: Long,
+                filetype: String,
+            },
+        }
+    };
+    action comment, delete, edit appliesTo {
+        principal: [User],
+        resource: [Photo],
+        context: { authenticated: Bool }
+    };
+    action view appliesTo {
+        principal: [User],
+        resource: [Photo],
+        context: {
+            authenticated: Bool,
+            confidence_score: decimal,
+            source_ip: ipaddr,
+        }
+    };
+    """
+}
+
+priv fn sjst_sandbox_b_entities_verbatim() -> str {
+    """
+    [
+      {
+        "uid": { "type": "User", "id": "alice" },
+        "attrs": { "department": "HardwareEngineering", "jobLevel": 5 },
+        "parents": [
+          { "type": "UserGroup", "id": "alice_friends" },
+          { "type": "UserGroup", "id": "AVTeam" }
+        ]
+      },
+      {
+        "uid": { "type": "User", "id": "ahmad" },
+        "attrs": { "department": "HardwareEngineering", "jobLevel": 4 },
+        "parents": []
+      },
+      {
+        "uid": { "type": "User", "id": "stacey" },
+        "attrs": { "department": "Sales", "jobLevel": 6 },
+        "parents": [
+          { "type": "UserGroup", "id": "alice_friends" }
+        ]
+      },
+      {
+        "uid": { "type": "User", "id": "giuseppe" },
+        "attrs": { "department": "CustomerSupport", "jobLevel": 7 },
+        "parents": [
+          { "type": "UserGroup", "id": "AVTeam" }
+        ]
+      },
+      {
+        "uid": { "type": "UserGroup", "id": "alice_friends" },
+        "attrs": {},
+        "parents": []
+      },
+      {
+        "uid": { "type": "Photo", "id": "prototype_v0.jpg" },
+        "attrs": {
+          "private": false,
+          "account": { "type": "Account", "id": "ahmad" },
+          "admins": []
+        },
+        "parents": [
+          { "type": "Album", "id": "device_prototypes" }
+        ]
+      },
+      {
+        "uid": { "type": "Photo", "id": "vacation.jpg" },
+        "attrs": {
+          "private": false,
+          "account": { "type": "Account", "id": "alice" },
+          "admins": []
+        },
+        "parents": [
+          { "type": "Album", "id": "alice_vacation" }
+        ]
+      },
+      {
+        "uid": { "type": "Photo", "id": "alice_w2.jpg" },
+        "attrs": {
+          "private": true,
+          "account": { "type": "Account", "id": "alice" },
+          "admins": []
+        },
+        "parents": [
+          { "type": "Account", "id": "alice" }
+        ]
+      },
+      {
+        "uid": { "type": "Photo", "id": "sales_projections.jpg" },
+        "attrs": {
+          "private": false,
+          "account": { "type": "Account", "id": "stacey" },
+          "admins": [
+            { "type": "User", "id": "giuseppe" }
+          ]
+        },
+        "parents": [
+          { "type": "Account", "id": "stacey" }
+        ]
+      },
+      {
+        "uid": { "type": "Album", "id": "device_prototypes" },
+        "attrs": {
+          "private": false,
+          "account": { "type": "Account", "id": "alice" },
+          "admins": []
+        },
+        "parents": []
+      },
+      {
+        "uid": { "type": "Album", "id": "alice_vacation" },
+        "attrs": {
+          "private": false,
+          "account": { "type": "Account", "id": "alice" },
+          "admins": []
+        },
+        "parents": [
+          { "type": "Account", "id": "alice" }
+        ]
+      },
+      {
+        "uid": { "type": "Account", "id": "alice" },
+        "attrs": {
+          "private": false,
+          "owner": { "type": "User", "id": "alice" },
+          "admins": []
+        },
+        "parents": [
+          { "type": "AccountGroup", "id": "GeronimoTeam" }
+        ]
+      },
+      {
+        "uid": { "type": "Account", "id": "ahmad" },
+        "attrs": {
+          "private": false,
+          "owner": { "type": "User", "id": "ahmad" },
+          "admins": []
+        },
+        "parents": [
+          { "type": "AccountGroup", "id": "GeronimoTeam" }
+        ]
+      },
+      {
+        "uid": { "type": "Account", "id": "stacey" },
+        "attrs": {
+          "private": false,
+          "owner": { "type": "User", "id": "stacey" },
+          "admins": []
+        },
+        "parents": []
+      },
+      {
+        "uid": { "type": "UserGroup", "id": "AVTeam" },
+        "attrs": {},
+        "parents": []
+      },
+      {
+        "uid": { "type": "AccountGroup", "id": "GeronimoTeam" },
+        "attrs": {
+          "owner": { "type": "User", "id": "alice" }
+        },
+        "parents": []
+      },
+      {
+        "uid": { "type": "Action", "id": "view" },
+        "attrs": {},
+        "parents": []
+      }
+    ]
+    """
+}
+
+test "add_schema_actions injects multi-hop and namespaced action hierarchies and merges existing" {
+    let schema = parse_schema(
+        """
+        entity User;
+        entity Workspace;
+        action "All Actions";
+        action "Role-A Actions" in ["All Actions"];
+        action "Role-B Actions" in ["All Actions"];
+        action UpdateWorkspace in ["Role-A Actions"] appliesTo {
+            principal: [User],
+            resource: [Workspace],
+        };
+        action ReadWorkspace in ["Role-A Actions", "Role-B Actions"] appliesTo {
+            principal: [User],
+            resource: [Workspace],
+        };
+
+        namespace Org {
+            entity Doc;
+            action "ReadAll";
+            action "ReadDoc" in ["ReadAll"];
+        }
+        """,
+    )?
+
+    let store = EntityStore.new()
+    // Pre-populate UpdateWorkspace with an attribute and an existing parent to verify merge.
+    store.insert(Entity {
+        uid: sjst_uid("Action", "UpdateWorkspace"),
+        attrs: [ValueEntry { key: "audited", value: .Bool(true) }],
+        parents: [sjst_uid("Action", "CustomGroup")],
+    })
+    store.add_schema_actions(schema)
+
+    assert(store.is_in(sjst_uid("Action", "UpdateWorkspace"), sjst_uid("Action", "Role-A Actions")))
+    assert(store.is_in(sjst_uid("Action", "UpdateWorkspace"), sjst_uid("Action", "All Actions")))
+    assert(store.is_in(sjst_uid("Action", "UpdateWorkspace"), sjst_uid("Action", "CustomGroup")))
+    assert(!store.is_in(sjst_uid("Action", "UpdateWorkspace"), sjst_uid("Action", "Role-B Actions")))
+    assert(store.is_in(sjst_uid("Action", "ReadWorkspace"), sjst_uid("Action", "Role-A Actions")))
+    assert(store.is_in(sjst_uid("Action", "ReadWorkspace"), sjst_uid("Action", "Role-B Actions")))
+    assert(store.is_in(sjst_ns_uid("Org", "Action", "ReadDoc"), sjst_ns_uid("Org", "Action", "ReadAll")))
+
+    // Existing attributes preserved when merging schema parents.
+    let .Some(upd) = store.get_view(sjst_uid("Action", "UpdateWorkspace")) else {
+        assert(false)
+        return
+    }
+    assert(value_record_get(upd.attrs, "audited") == .Some(.Bool(true)))
+
+    // End-to-end authorize using schema-injected action group hierarchy.
+    let policies = parse_policy_set(
+        """
+        permit (
+            principal is User,
+            action in Action::"Role-A Actions",
+            resource is Workspace
+        );
+        """,
+    )?
+    let req_upd = Request {
+        principal: sjst_uid("User", "joe"),
+        action: sjst_uid("Action", "UpdateWorkspace"),
+        resource: sjst_uid("Workspace", "ws1"),
+        context: [],
+    }
+    let resp_upd = authorize(policies, store, req_upd)
+    assert(resp_upd.decision == .Allow)
+
+    let req_other = Request {
+        principal: sjst_uid("User", "joe"),
+        action: sjst_uid("Action", "Role-B Actions"),
+        resource: sjst_uid("Workspace", "ws1"),
+        context: [],
+    }
+    let resp_other = authorize(policies, store, req_other)
+    assert(resp_other.decision == .Deny)
+}
+
+test "parse_entities_json_with_schema coerces implicit entities, sets, tags, extensions, and common types" {
+    let schema = parse_schema(
+        """
+        type NetInfo = {
+            cidr: ipaddr,
+            score: decimal,
+        };
+        entity Account;
+        entity User;
+        entity Photo = {
+            account: Account,
+            admins: Set<User>,
+            backup: User,
+            net: NetInfo,
+            private: Bool,
+        } tags Set<String>;
+        entity Host = {
+            addr: ipaddr,
+            weight: decimal,
+        } tags ipaddr;
+        action "All";
+        action "View" in ["All"];
+        """,
+    )?
+
+    let entities_json = """
+    [
+      {
+        "uid": { "type": "Photo", "id": "p1" },
+        "attrs": {
+          "account": { "type": "Account", "id": "alice" },
+          "admins": [
+            { "type": "User", "id": "giuseppe" },
+            { "__entity": { "type": "User", "id": "bob" } },
+            "User::\\"carol\\""
+          ],
+          "backup": "User::\\"dave\\"",
+          "net": {
+            "cidr": "10.0.0.1",
+            "score": "0.75"
+          },
+          "private": false,
+          "undeclared_extra": { "__entity": { "type": "User", "id": "extra" } }
+        },
+        "parents": [],
+        "tags": {
+          "env": ["prod", "eu"],
+          "tier": ["gold"]
+        }
+      },
+      {
+        "attrs": {
+          "addr": { "fn": "ip", "arg": "192.168.1.10" },
+          "weight": { "__extn": { "fn": "decimal", "arg": "1.2500" } }
+        },
+        "tags": {
+          "primary": "10.1.2.3",
+          "secondary": { "fn": "ip", "arg": "10.1.2.4" }
+        },
+        "uid": { "type": "Host", "id": "h1" },
+        "parents": []
+      }
+    ]
+    """
+
+    let store = parse_entities_json_with_schema(entities_json, schema)?
+
+    // Schema action hierarchy was injected automatically.
+    assert(store.is_in(sjst_uid("Action", "View"), sjst_uid("Action", "All")))
+
+    let .Some(p1) = store.get_view(sjst_uid("Photo", "p1")) else {
+        assert(false)
+        return
+    }
+    assert(value_record_get(p1.attrs, "account") == .Some(.Entity(sjst_uid("Account", "alice"))))
+    assert(value_record_get(p1.attrs, "backup") == .Some(.Entity(sjst_uid("User", "dave"))))
+    assert(value_record_get(p1.attrs, "undeclared_extra") == .Some(.Entity(sjst_uid("User", "extra"))))
+
+    let expected_admins = value_set_from([
+        .Entity(sjst_uid("User", "giuseppe")),
+        .Entity(sjst_uid("User", "bob")),
+        .Entity(sjst_uid("User", "carol")),
+    ])
+    let .Some(actual_admins) = value_record_get(p1.attrs, "admins") else {
+        assert(false)
+        return
+    }
+    assert(value_eq(actual_admins, expected_admins))
+
+    let .Some(.Record(net_entries)) = value_record_get(p1.attrs, "net") else {
+        assert(false)
+        return
+    }
+    assert(value_record_get(net_entries, "cidr") == .Some(.Ip(IpAddr.parse("10.0.0.1")?)))
+    assert(value_record_get(net_entries, "score") == .Some(.Dec(Decimal.parse("0.75")?)))
+
+    let expected_env_tag = value_set_from([.Str("prod"), .Str("eu")])
+    let .Some(actual_env_tag) = value_record_get(p1.tags, "env") else {
+        assert(false)
+        return
+    }
+    assert(value_eq(actual_env_tag, expected_env_tag))
+
+    // Verify Host (where attrs & tags appeared BEFORE uid!).
+    let .Some(h1) = store.get_view(sjst_uid("Host", "h1")) else {
+        assert(false)
+        return
+    }
+    assert(value_record_get(h1.attrs, "addr") == .Some(.Ip(IpAddr.parse("192.168.1.10")?)))
+    assert(value_record_get(h1.attrs, "weight") == .Some(.Dec(Decimal.parse("1.2500")?)))
+    assert(value_record_get(h1.tags, "primary") == .Some(.Ip(IpAddr.parse("10.1.2.3")?)))
+    assert(value_record_get(h1.tags, "secondary") == .Some(.Ip(IpAddr.parse("10.1.2.4")?)))
+}
+
+test "parse_request_json_with_schema coerces ipaddr, decimal, nested records, and TypeRef in context" {
+    let schema = parse_schema(
+        """
+        namespace Taxpreparer {
+            entity Professional;
+            entity Document;
+            entity Client;
+            type Consent = {
+                client: Client,
+                source_ip: ipaddr,
+                confidence: decimal,
+                regions: Set<String>,
+            };
+            action viewDocument appliesTo {
+                principal: [Professional],
+                resource: [Document],
+                context: {
+                    consent: Consent,
+                    fallback_ip: ipaddr,
+                    score: decimal,
+                }
+            };
+        }
+        """,
+    )?
+
+    // Context intentionally placed BEFORE action to test key-order independence.
+    let req_json = """
+    {
+      "context": {
+        "consent": {
+          "client": { "type": "Taxpreparer::Client", "id": "Ramon" },
+          "source_ip": "10.0.0.5",
+          "confidence": "0.85",
+          "regions": ["us-east", "eu-west"]
+        },
+        "fallback_ip": { "fn": "ip", "arg": "10.0.0.6" },
+        "score": { "__extn": { "fn": "decimal", "arg": "0.99" } }
+      },
+      "principal": { "type": "Taxpreparer::Professional", "id": "Alice" },
+      "action": { "type": "Taxpreparer::Action", "id": "viewDocument" },
+      "resource": { "type": "Taxpreparer::Document", "id": "ABC" }
+    }
+    """
+
+    let req = parse_request_json_with_schema(req_json, schema)?
+    assert(req.principal == sjst_ns_uid("Taxpreparer", "Professional", "Alice"))
+    assert(req.action == sjst_ns_uid("Taxpreparer", "Action", "viewDocument"))
+    assert(req.resource == sjst_ns_uid("Taxpreparer", "Document", "ABC"))
+    assert(value_record_get(req.context, "fallback_ip") == .Some(.Ip(IpAddr.parse("10.0.0.6")?)))
+    assert(value_record_get(req.context, "score") == .Some(.Dec(Decimal.parse("0.99")?)))
+
+    let .Some(.Record(consent)) = value_record_get(req.context, "consent") else {
+        assert(false)
+        return
+    }
+    assert(value_record_get(consent, "client") == .Some(.Entity(sjst_ns_uid("Taxpreparer", "Client", "Ramon"))))
+    assert(value_record_get(consent, "source_ip") == .Some(.Ip(IpAddr.parse("10.0.0.5")?)))
+    assert(value_record_get(consent, "confidence") == .Some(.Dec(Decimal.parse("0.85")?)))
+}
+
+test "end-to-end authorize 4d, 4e, 4f, and multi/3 on verbatim implicit sandbox_b entities" {
+    let schema = parse_schema(sjst_sandbox_b_schema())?
+    let store = parse_entities_json_with_schema(sjst_sandbox_b_entities_verbatim(), schema)?
+
+    // 4D: Owners can perform any action over their own resources via resource.account.owner
+    let p4d = parse_policy_set(
+        """
+        permit (principal, action, resource)
+        when { resource has account && principal == resource.account.owner };
+        """,
+    )?
+    let r4d_allow = parse_request_json_with_schema(
+        """
+        {
+          "principal": { "type": "User", "id": "alice" },
+          "action": { "type": "Action", "id": "view" },
+          "resource": { "type": "Photo", "id": "vacation.jpg" },
+          "context": { "authenticated": true, "source_ip": "123.123.123.123", "confidence_score": "0.6" }
+        }
+        """,
+        schema,
+    )?
+    let r4d_deny = parse_request_json_with_schema(
+        """
+        {
+          "principal": { "type": "User", "id": "alice" },
+          "action": { "type": "Action", "id": "view" },
+          "resource": { "type": "Photo", "id": "prototype_v0.jpg" },
+          "context": { "authenticated": true, "source_ip": "123.123.123.123", "confidence_score": "0.6" }
+        }
+        """,
+        schema,
+    )?
+    assert(authorize(p4d, store, r4d_allow).decision == .Allow)
+    assert(authorize(p4d, store, r4d_deny).decision == .Deny)
+
+    // 4E: Department matching via chained entity deref principal.department == resource.account.owner.department
+    let p4e = parse_policy_set(
+        """
+        permit (principal, action == Action::"view", resource)
+        when { principal.department == resource.account.owner.department };
+        """,
+    )?
+    let r4e_ahmad_allow = parse_request_json_with_schema(
+        """
+        {
+          "principal": { "type": "User", "id": "ahmad" },
+          "action": { "type": "Action", "id": "view" },
+          "resource": { "type": "Photo", "id": "vacation.jpg" },
+          "context": { "authenticated": true, "source_ip": "10.0.0.1", "confidence_score": "0.9" }
+        }
+        """,
+        schema,
+    )?
+    let r4e_stacey_deny = parse_request_json_with_schema(
+        """
+        {
+          "principal": { "type": "User", "id": "stacey" },
+          "action": { "type": "Action", "id": "view" },
+          "resource": { "type": "Photo", "id": "vacation.jpg" },
+          "context": { "authenticated": true, "source_ip": "10.0.0.1", "confidence_score": "0.9" }
+        }
+        """,
+        schema,
+    )?
+    assert(authorize(p4e, store, r4e_ahmad_allow).decision == .Allow)
+    assert(authorize(p4e, store, r4e_stacey_deny).decision == .Deny)
+
+    // 4F: Owner or resource.admins.contains(principal) with implicit Set<User>
+    let p4f = parse_policy_set(
+        """
+        permit (principal, action, resource)
+        when {
+          (resource has account && principal == resource.account.owner) ||
+          resource.admins.contains(principal)
+        };
+        """,
+    )?
+    let r4f_giuseppe_allow = parse_request_json_with_schema(
+        """
+        {
+          "principal": { "type": "User", "id": "giuseppe" },
+          "action": { "type": "Action", "id": "view" },
+          "resource": { "type": "Photo", "id": "sales_projections.jpg" },
+          "context": { "authenticated": true, "source_ip": "10.0.0.2", "confidence_score": "0.8" }
+        }
+        """,
+        schema,
+    )?
+    let r4f_alice_deny = parse_request_json_with_schema(
+        """
+        {
+          "principal": { "type": "User", "id": "alice" },
+          "action": { "type": "Action", "id": "view" },
+          "resource": { "type": "Photo", "id": "sales_projections.jpg" },
+          "context": { "authenticated": true, "source_ip": "10.0.0.2", "confidence_score": "0.8" }
+        }
+        """,
+        schema,
+    )?
+    assert(authorize(p4f, store, r4f_giuseppe_allow).decision == .Allow)
+    assert(authorize(p4f, store, r4f_alice_deny).decision == .Deny)
+
+    // multi/3: permit friends + forbid private unless owner, plus ipaddr/decimal context check
+    let pmulti3 = parse_policy_set(
+        """
+        permit (
+          principal in UserGroup::"alice_friends",
+          action == Action::"view",
+          resource in Account::"alice"
+        )
+        when {
+          context.source_ip.isInRange(ip("123.123.0.0/16")) &&
+          context.confidence_score.greaterThanOrEqual(decimal("0.5"))
+        };
+
+        forbid (principal, action, resource)
+        when { resource.private }
+        unless { resource has account && resource.account.owner == principal };
+        """,
+    )?
+    let rm3_alice_w2 = parse_request_json_with_schema(
+        """
+        {
+          "principal": { "type": "User", "id": "alice" },
+          "action": { "type": "Action", "id": "view" },
+          "resource": { "type": "Photo", "id": "alice_w2.jpg" },
+          "context": { "source_ip": "123.123.123.123", "confidence_score": "0.6", "authenticated": true }
+        }
+        """,
+        schema,
+    )?
+    let rm3_stacey_vac = parse_request_json_with_schema(
+        """
+        {
+          "principal": { "type": "User", "id": "stacey" },
+          "action": { "type": "Action", "id": "view" },
+          "resource": { "type": "Photo", "id": "vacation.jpg" },
+          "context": { "source_ip": "123.123.123.123", "confidence_score": "0.6", "authenticated": true }
+        }
+        """,
+        schema,
+    )?
+    let rm3_stacey_w2 = parse_request_json_with_schema(
+        """
+        {
+          "principal": { "type": "User", "id": "stacey" },
+          "action": { "type": "Action", "id": "view" },
+          "resource": { "type": "Photo", "id": "alice_w2.jpg" },
+          "context": { "source_ip": "123.123.123.123", "confidence_score": "0.6", "authenticated": true }
+        }
+        """,
+        schema,
+    )?
+    assert(authorize(pmulti3, store, rm3_alice_w2).decision == .Allow)
+    assert(authorize(pmulti3, store, rm3_stacey_vac).decision == .Allow)
+    let resp_m3_deny = authorize(pmulti3, store, rm3_stacey_w2)
+    assert(resp_m3_deny.decision == .Deny)
+    assert(resp_m3_deny.determining_policies == [1])
+}
+
+test "parse_entities_json_with_schema graceful fallback and error validation" {
+    let schema = parse_schema(
+        """
+        entity User = {
+            age: Long,
+            ip: ipaddr,
+            score: decimal,
+        };
+        """,
+    )?
+
+    // Unknown entity type and untyped tags gracefully fall back to schema-less Cedar JSON.
+    let store = parse_entities_json_with_schema(
+        """
+        [
+          {
+            "uid": { "type": "Mystery", "id": "m1" },
+            "attrs": {
+              "ref": { "__entity": { "type": "User", "id": "alice" } },
+              "net": { "__extn": { "fn": "ip", "arg": "127.0.0.1" } }
+            },
+            "tags": {
+              "label": "custom",
+              "priority": 3
+            },
+            "parents": []
+          }
+        ]
+        """,
+        schema,
+    )?
+    let .Some(m1) = store.get_view(sjst_uid("Mystery", "m1")) else {
+        assert(false)
+        return
+    }
+    assert(value_record_get(m1.attrs, "ref") == .Some(.Entity(sjst_uid("User", "alice"))))
+    assert(value_record_get(m1.attrs, "net") == .Some(.Ip(IpAddr.parse("127.0.0.1")?)))
+    assert(value_record_get(m1.tags, "label") == .Some(.Str("custom")))
+    assert(value_record_get(m1.tags, "priority") == .Some(.Long(3)))
+
+    // Wrong extension function for ipaddr schema type fails cleanly.
+    let bad_ext = try parse_entities_json_with_schema(
+        """
+        [
+          {
+            "uid": { "type": "User", "id": "u1" },
+            "attrs": { "ip": { "fn": "decimal", "arg": "0.5" } },
+            "parents": []
+          }
+        ]
+        """,
+        schema,
+    )
+    assert(bad_ext.is_err())
+
+    // Invalid bare ip string fails cleanly.
+    let bad_ip = try parse_entities_json_with_schema(
+        """
+        [
+          {
+            "uid": { "type": "User", "id": "u1" },
+            "attrs": { "ip": "not-an-ip" },
+            "parents": []
+          }
+        ]
+        """,
+        schema,
+    )
+    assert(bad_ip.is_err())
+
+    // Wrong primitive type for Long fails cleanly.
+    let bad_long = try parse_entities_json_with_schema(
+        """
+        [
+          {
+            "uid": { "type": "User", "id": "u1" },
+            "attrs": { "age": "forty" },
+            "parents": []
+          }
+        ]
+        """,
+        schema,
+    )
+    assert(bad_long.is_err())
+}

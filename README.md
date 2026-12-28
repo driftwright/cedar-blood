@@ -24,8 +24,8 @@ Every package declares its exact OS capabilities in `package.blood`, enforced st
 
 | Package | Path | Capabilities (`caps`) | Role & Trust Boundary |
 | --- | --- | --- | --- |
-| `cedar` | `pkg/cedar` | `[]` | Pure-Blood Cedar 4.x core: lexer, parser, AST, formatter, evaluator, `ipaddr`/`decimal` extensions, JSON loader, `.cedarschema` validator/linter, partial evaluator, finite-domain analyzer. Zero FFI, zero `unsafe`, zero external deps. |
-| `cedar.wasm` | `apps/cedar-wasm` | `[]` | Freestanding `wasm32-unknown-unknown` `cdylib` with **zero host imports** (**83.1 KiB gzipped** / **216.9 KiB raw** with `--opt z --lto full`). |
+| `cedar` | `pkg/cedar` | `[]` | Pure-Blood Cedar 4.x core: lexer, parser, AST, formatter, evaluator, `ipaddr`/`decimal`/`datetime`/`duration` extensions, entity `tags` (`hasTag`/`getTag`), template linking, schema-guided JSON loader, `.cedarschema` validator/linter, partial evaluator, finite-domain analyzer. Zero FFI, zero `unsafe`, zero external deps. |
+| `cedar.wasm` | `apps/cedar-wasm` | `[]` | Freestanding `wasm32-unknown-unknown` `cdylib` with **zero host imports** (**87.5 KiB gzipped** / **231.9 KiB raw** with `--opt z --lto full`), live at [driftwright.github.io/cedar-blood](https://driftwright.github.io/cedar-blood/). |
 | `cedar.ffi` | `pkg/cedar-ffi` | `[]` | Native C-ABI shared library (`.dll` / `.so` / `.dylib`) + auto-generated C11 header (`cedar_ffi.h`). |
 | `cedar.mcp` | `apps/cedar-mcp` | `[.Stdio]` | Stdio JSON-RPC 2.0 MCP server (`cedar-blood-mcp`). Cannot access filesystem, network, or env vars. |
 | `cedar.cli` | `apps/cedar-cli` | `[.Fs, .Env, .Stdio]` | Agent-first native CLI with universal `--json`, stdin (`-`), `fix_hint` diagnostics, and deterministic exit codes `0`–`4`. |
@@ -42,7 +42,7 @@ Line-delimited JSON-RPC 2.0 server (`protocolVersion: "2024-11-05"`, `serverInfo
 | --- | --- | --- | --- |
 | `cedar_fmt` | `policy` | — | Format a Cedar policy set into canonical Cedar syntax |
 | `cedar_check` | `policy` | `schema` | Parse, statically lint, and optionally schema-validate policies |
-| `cedar_eval` | `policy`, `entities`, `request` | `format` (`"explain"` \| `"json"`) | Evaluate an authorization request with traces or JSON response |
+| `cedar_eval` | `policy`, `entities`, `request` | `schema`, `links`, `format` (`"explain"` \| `"json"`) | Evaluate an authorization request (with optional schema-guided JSON & template links) |
 | `cedar_partial_eval` | `policy`, `entities` | `principal`, `action`, `resource` | Partially evaluate with unknown request fields; emits decision or residual Cedar |
 | `cedar_diff` | `old_policy`, `new_policy`, `entities`, `actions` | — | Exhaustively diff two policy sets for privilege escalations and revocations |
 
@@ -68,7 +68,7 @@ See [`docs/agent-guide.md#2-mcp-server-integration-cedar-mcp`](docs/agent-guide.
 | Command | Synopsis | Key `--json` Fields |
 | --- | --- | --- |
 | `check` | `cedar-cli check <file.cedar \| -> [--schema <file.cedarschema>] [--json]` | `policy_count`, `schema_validated`, `error_count`, `warning_count`, `findings[]` (`severity`, `code`, `policy_index`, `line`, `col`, `start`, `end`, `message`, `fix_hint`) |
-| `eval` | `cedar-cli eval <file.cedar \| -> --entities <e.json> --request <r.json> [--explain \| --json]` | `decision` (`"Allow"`\|`"Deny"`), `determining_policies`, `errors[]`, `traces[]` |
+| `eval` | `cedar-cli eval <file.cedar \| -> --entities <e.json> --request <r.json> [--schema <s.cedarschema>] [--links <links.json>] [--explain \| --json]` | `decision` (`"Allow"`\|`"Deny"`), `determining_policies`, `errors[]`, `traces[]` |
 | `diff` | `cedar-cli diff <old.cedar> <new.cedar> --entities <e.json> --action <Uid> [--action ...] [--json]` | `status` (`"equivalent"`\|`"more_restrictive"`\|`"regression"`\|`"changed"`), `total_checked`, `unchanged_allow`, `unchanged_deny`, `newly_allowed_count`, `newly_denied_count`, `newly_allowed[]`, `newly_denied[]` |
 | `partial` | `cedar-cli partial <file.cedar \| -> --entities <e.json> [--principal <Uid>] [--action <Uid>] [--resource <Uid>] [--json]` | `decision` (`"Allow"`\|`"Deny"`\|`"Residual"`), `satisfied_permits`, `satisfied_forbids`, `residual_count`, `residual_cedar`, `errors[]` |
 | `verify` | `cedar-cli verify <file.cedar \| -> --entities <e.json> --action <Uid> [--action ...] (--never-allow \| --must-allow) [--principal-type <Path>] [--principal <Uid>] [--resource-type <Path>] [--resource <Uid>] [--json]` | `property` (`"never_allow"`\|`"must_allow"`), `verdict` (`"Proved"`\|`"Violated"`), `checked`, `counterexample`, `determining_policies` |

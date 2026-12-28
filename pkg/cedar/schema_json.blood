@@ -1,0 +1,1327 @@
+namespace cedar
+
+// ============================================================================
+// Schema-guided Cedar JSON loaders (`entities.json` and `request.json`)
+// Zero-DOM RFC 8259 streaming scanner with schema-directed type coercion.
+// ============================================================================
+
+@derive(Copy)
+priv struct SjsScanner {
+    pos: u64
+    depth: u64
+}
+
+@derive(Copy, Eq)
+priv struct SjsEntityLoc {
+    ns_idx: u64
+    ent_idx: u64
+}
+
+@derive(Copy, Eq)
+priv struct SjsActionLoc {
+    ns_idx: u64
+    act_idx: u64
+}
+
+@derive(Copy, Eq)
+priv struct SjsCtLoc {
+    ns_idx: u64
+    ct_idx: u64
+}
+
+// ============================================================================
+// Private identifier & type-path helpers (`sjs_*`)
+// ============================================================================
+
+priv fn sjs_is_reserved_keyword(s: str) -> bool {
+    s == "true" || s == "false" || s == "if" || s == "then" || s == "else"
+        || s == "in" || s == "is" || s == "has" || s == "like"
+}
+
+priv fn sjs_is_valid_ident(s: str) -> bool {
+    if s.is_empty() || sjs_is_reserved_keyword(s) {
+        return false
+    }
+    let c0 = s.byte(0)
+    let first_ok = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_'
+    if !first_ok {
+        return false
+    }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sjs_parse_type_path(s: str) -> Path fails { JsonError } {
+    let n = s.len()
+    if n == 0 {
+        fail JsonError.new("entity type cannot be empty")
+    }
+    let namespaces: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == ':' {
+            if i + 1 >= n || s.byte(i + 1) != ':' {
+                fail JsonError.new("invalid Cedar entity type `$s`")
+            }
+            let seg: view str = s[start..i]
+            if !sjs_is_valid_ident(seg) {
+                fail JsonError.new("invalid Cedar entity type `$s`")
+            }
+            namespaces.push(seg.to_owned())
+            i += 2
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    let last: view str = s[start..n]
+    if !sjs_is_valid_ident(last) {
+        fail JsonError.new("invalid Cedar entity type `$s`")
+    }
+    Path {
+        namespaces: move namespaces,
+        basename: last.to_owned(),
+    }
+}
+
+// ============================================================================
+// Private streaming JSON scanner primitives (`sjs_*`)
+// ============================================================================
+
+priv fn sjs_skip_ws(src: str, mut sc: SjsScanner) {
+    let n = src.len()
+    while sc.pos < n {
+        let b = src.byte(sc.pos)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            sc.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn sjs_enter(mut sc: SjsScanner) fails { JsonError } {
+    if sc.depth >= 128 {
+        fail JsonError.new("invalid JSON: maximum nesting depth exceeded")
+    }
+    sc.depth += 1
+}
+
+priv fn sjs_expect_byte(src: str, mut sc: SjsScanner, want: u8, err: str) fails { JsonError } {
+    sjs_skip_ws(src, mut sc)
+    if sc.pos >= src.len() || src.byte(sc.pos) != want {
+        fail JsonError.new(err)
+    }
+    sc.pos += 1
+}
+
+priv fn sjs_expect_eof(src: str, mut sc: SjsScanner) fails { JsonError } {
+    sjs_skip_ws(src, mut sc)
+    if sc.pos != src.len() {
+        fail JsonError.new("invalid JSON: trailing characters after root value")
+    }
+}
+
+priv fn sjs_matches_lit(src: str, pos: u64, lit: str) -> bool {
+    let l = lit.len()
+    if pos + l > src.len() {
+        return false
+    }
+    for i in 0..l {
+        if src.byte(pos + i) != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sjs_hex4(src: str, mut sc: SjsScanner) -> u32 fails { JsonError } {
+    if sc.pos + 4 > src.len() {
+        fail JsonError.new("invalid JSON: incomplete `\\u` escape")
+    }
+    let val: u32 = 0
+    for _ in 0..4 {
+        let b = src.byte(sc.pos)
+        sc.pos += 1
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u32()
+        } else {
+            fail JsonError.new("invalid JSON: invalid hex digit in `\\u` escape")
+        }
+        val = (val << 4) | d
+    }
+    val
+}
+
+priv fn sjs_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7F {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn sjs_read_str(src: str, mut sc: SjsScanner, err_not_str: str) -> str fails { JsonError } {
+    sjs_skip_ws(src, mut sc)
+    let n = src.len()
+    if sc.pos >= n || src.byte(sc.pos) != '"' {
+        fail JsonError.new(err_not_str)
+    }
+    sc.pos += 1
+    let start = sc.pos
+
+    while sc.pos < n {
+        let b = src.byte(sc.pos)
+        if b == '"' {
+            let slice: view str = src[start..sc.pos]
+            sc.pos += 1
+            return slice.to_owned()
+        }
+        if b == '\\' {
+            break
+        }
+        if b < 0x20 {
+            fail JsonError.new("invalid JSON: unescaped control character in string")
+        }
+        sc.pos += 1
+    }
+
+    if sc.pos >= n {
+        fail JsonError.new("invalid JSON: unterminated string")
+    }
+
+    let out = std.bytes.Bytes.with_capacity((sc.pos - start) + 16)
+    if sc.pos > start {
+        let prefix: view str = src[start..sc.pos]
+        out.push_str(prefix)
+    }
+
+    while sc.pos < n {
+        let b = src.byte(sc.pos)
+        if b == '"' {
+            sc.pos += 1
+            return out.to_str() catch {
+                std.Malformed { .. } => fail JsonError.new("invalid JSON: invalid UTF-8 in string")
+            }
+        }
+        if b < 0x20 {
+            fail JsonError.new("invalid JSON: unescaped control character in string")
+        }
+        if b != '\\' {
+            out.push_byte(b)
+            sc.pos += 1
+            continue
+        }
+        sc.pos += 1
+        if sc.pos >= n {
+            fail JsonError.new("invalid JSON: unterminated escape in string")
+        }
+        let esc = src.byte(sc.pos)
+        sc.pos += 1
+        match esc {
+            '"' => out.push_byte('"')
+            '\\' => out.push_byte('\\')
+            '/' => out.push_byte('/')
+            'b' => out.push_byte(8)
+            'f' => out.push_byte(12)
+            'n' => out.push_byte('\n')
+            'r' => out.push_byte('\r')
+            't' => out.push_byte('\t')
+            'u' => {
+                let u1 = sjs_hex4(src, mut sc)?
+                if u1 >= 0xD800 && u1 <= 0xDBFF {
+                    if sc.pos + 2 <= n && src.byte(sc.pos) == '\\' && src.byte(sc.pos + 1) == 'u' {
+                        let saved = sc.pos
+                        sc.pos += 2
+                        let u2 = sjs_hex4(src, mut sc)?
+                        if u2 >= 0xDC00 && u2 <= 0xDFFF {
+                            let cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
+                            sjs_push_utf8(mut out, cp)
+                        } else {
+                            sc.pos = saved
+                            sjs_push_utf8(mut out, 0xFFFD)
+                        }
+                    } else {
+                        sjs_push_utf8(mut out, 0xFFFD)
+                    }
+                } else if u1 >= 0xDC00 && u1 <= 0xDFFF {
+                    sjs_push_utf8(mut out, 0xFFFD)
+                } else {
+                    sjs_push_utf8(mut out, u1)
+                }
+            }
+            _ => fail JsonError.new("invalid JSON: unknown escape sequence")
+        }
+    }
+    fail JsonError.new("invalid JSON: unterminated string")
+}
+
+priv fn sjs_read_i64(src: str, mut sc: SjsScanner) -> i64 fails { JsonError } {
+    sjs_skip_ws(src, mut sc)
+    let n = src.len()
+    let neg = false
+    if sc.pos < n && src.byte(sc.pos) == '-' {
+        neg = true
+        sc.pos += 1
+    }
+    if sc.pos >= n {
+        fail JsonError.new("invalid JSON: expected number")
+    }
+    let first = src.byte(sc.pos)
+    if first < '0' || first > '9' {
+        fail JsonError.new("invalid JSON: expected digit in number")
+    }
+    if first == '0' && sc.pos + 1 < n {
+        let next = src.byte(sc.pos + 1)
+        if next >= '0' && next <= '9' {
+            fail JsonError.new("invalid JSON: leading zero in number")
+        }
+    }
+    let max_mag: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let acc: u64 = 0
+    while sc.pos < n {
+        let b = src.byte(sc.pos)
+        if b < '0' || b > '9' {
+            break
+        }
+        let d = (b - '0').to_u64()
+        if acc > (max_mag - d) / 10 {
+            fail JsonError.new("Cedar Long requires an exact 64-bit integer")
+        }
+        acc = acc * 10 + d
+        sc.pos += 1
+    }
+    if sc.pos < n {
+        let trail = src.byte(sc.pos)
+        if trail == '.' || trail == 'e' || trail == 'E' {
+            fail JsonError.new("Cedar Long requires an exact 64-bit integer")
+        }
+    }
+    if neg {
+        if acc == 9223372036854775808u64 {
+            return std.i64.MIN
+        }
+        return -(acc.to_i64())
+    }
+    acc.to_i64()
+}
+
+/// Skip any valid JSON value without building an AST (used only when `attrs`/`tags`
+/// appears before `uid` or `context` appears before `action`).
+priv fn sjs_skip_value(src: str, mut sc: SjsScanner) fails { JsonError } {
+    sjs_skip_ws(src, mut sc)
+    let n = src.len()
+    if sc.pos >= n {
+        fail JsonError.new("invalid JSON: unexpected end of input")
+    }
+    let c = src.byte(sc.pos)
+    if c == '"' {
+        let _ = sjs_read_str(src, mut sc, "invalid JSON: expected string")?
+        return
+    }
+    if c == 't' && sjs_matches_lit(src, sc.pos, "true") {
+        sc.pos += 4
+        return
+    }
+    if c == 'f' && sjs_matches_lit(src, sc.pos, "false") {
+        sc.pos += 5
+        return
+    }
+    if c == 'n' && sjs_matches_lit(src, sc.pos, "null") {
+        sc.pos += 4
+        return
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        if c == '-' {
+            sc.pos += 1
+        }
+        if sc.pos >= n || src.byte(sc.pos) < '0' || src.byte(sc.pos) > '9' {
+            fail JsonError.new("invalid JSON: expected digit in number")
+        }
+        while sc.pos < n && src.byte(sc.pos) >= '0' && src.byte(sc.pos) <= '9' {
+            sc.pos += 1
+        }
+        if sc.pos < n && src.byte(sc.pos) == '.' {
+            sc.pos += 1
+            if sc.pos >= n || src.byte(sc.pos) < '0' || src.byte(sc.pos) > '9' {
+                fail JsonError.new("invalid JSON: expected digit after decimal point")
+            }
+            while sc.pos < n && src.byte(sc.pos) >= '0' && src.byte(sc.pos) <= '9' {
+                sc.pos += 1
+            }
+        }
+        if sc.pos < n && (src.byte(sc.pos) == 'e' || src.byte(sc.pos) == 'E') {
+            sc.pos += 1
+            if sc.pos < n && (src.byte(sc.pos) == '+' || src.byte(sc.pos) == '-') {
+                sc.pos += 1
+            }
+            if sc.pos >= n || src.byte(sc.pos) < '0' || src.byte(sc.pos) > '9' {
+                fail JsonError.new("invalid JSON: expected digit in exponent")
+            }
+            while sc.pos < n && src.byte(sc.pos) >= '0' && src.byte(sc.pos) <= '9' {
+                sc.pos += 1
+            }
+        }
+        return
+    }
+    if c == '[' {
+        sc.pos += 1
+        sjs_enter(mut sc)?
+        sjs_skip_ws(src, mut sc)
+        if sc.pos < n && src.byte(sc.pos) != ']' {
+            while true {
+                sjs_skip_value(src, mut sc)?
+                sjs_skip_ws(src, mut sc)
+                if sc.pos < n && src.byte(sc.pos) == ',' {
+                    sc.pos += 1
+                    continue
+                }
+                break
+            }
+        }
+        sjs_expect_byte(src, mut sc, ']', "invalid JSON: expected `]` after array")?
+        sc.depth -= 1
+        return
+    }
+    if c == '{' {
+        sc.pos += 1
+        sjs_enter(mut sc)?
+        sjs_skip_ws(src, mut sc)
+        if sc.pos < n && src.byte(sc.pos) != '}' {
+            while true {
+                let _ = sjs_read_str(src, mut sc, "invalid JSON: expected string key in object")?
+                sjs_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in object")?
+                sjs_skip_value(src, mut sc)?
+                sjs_skip_ws(src, mut sc)
+                if sc.pos < n && src.byte(sc.pos) == ',' {
+                    sc.pos += 1
+                    continue
+                }
+                break
+            }
+        }
+        sjs_expect_byte(src, mut sc, '}', "invalid JSON: expected `}` after object")?
+        sc.depth -= 1
+        return
+    }
+    fail JsonError.new("invalid JSON: unexpected character in value")
+}
+
+// ============================================================================
+// Private schema lookup helpers (`sjs_*`)
+// ============================================================================
+
+priv fn sjs_find_entity_decl(schema: Schema, path: Path) -> Option<SjsEntityLoc> {
+    for i in 0..schema.namespaces.len() {
+        let ns = schema.namespaces[i]
+        if ns.name == path.namespaces {
+            for j in 0..ns.entity_types.len() {
+                if ns.entity_types[j].name == path.basename {
+                    return .Some(SjsEntityLoc { ns_idx: i, ent_idx: j })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn sjs_find_action_decl(schema: Schema, uid: EntityUid) -> Option<SjsActionLoc> {
+    if uid.entity_type.basename != "Action" {
+        return .None
+    }
+    for i in 0..schema.namespaces.len() {
+        let ns = schema.namespaces[i]
+        if ns.name == uid.entity_type.namespaces {
+            for j in 0..ns.actions.len() {
+                if ns.actions[j].name == uid.id {
+                    return .Some(SjsActionLoc { ns_idx: i, act_idx: j })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn sjs_find_ct_exact(schema: Schema, ns_path: Vec<str>, name: str) -> Option<SjsCtLoc> {
+    for i in 0..schema.namespaces.len() {
+        let ns = schema.namespaces[i]
+        if ns.name == ns_path {
+            for j in 0..ns.common_types.len() {
+                if ns.common_types[j].name == name {
+                    return .Some(SjsCtLoc { ns_idx: i, ct_idx: j })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn sjs_lookup_ct(schema: Schema, cur_ns_idx: u64, path: Path) -> Option<SjsCtLoc> {
+    if path.namespaces.is_empty() && cur_ns_idx < schema.namespaces.len() {
+        let cur_ns = schema.namespaces[cur_ns_idx]
+        if !cur_ns.name.is_empty() {
+            if sjs_find_ct_exact(schema, cur_ns.name, path.basename) is .Some(loc) {
+                return .Some(loc)
+            }
+        }
+    }
+    sjs_find_ct_exact(schema, path.namespaces, path.basename)
+}
+
+priv fn sjs_find_attr_index(attrs: Vec<AttrDecl>, name: str) -> Option<u64> {
+    for i in 0..attrs.len() {
+        if attrs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn sjs_entries_has_key(entries: Vec<ValueEntry>, key: str) -> bool {
+    for e in entries {
+        if e.key == key {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Private entity UID & extension parsers (`sjs_*`)
+// ============================================================================
+
+priv fn sjs_finish_uid_obj(src: str, mut sc: SjsScanner, move first_key: str) -> EntityUid fails { JsonError } {
+    let ty_opt: Option<str> = .None
+    let id_opt: Option<str> = .None
+    let k = move first_key
+    let is_first = true
+
+    while true {
+        if !is_first {
+            k = sjs_read_str(src, mut sc, "invalid JSON: expected field name in entity UID object")?
+        }
+        is_first = false
+        sjs_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in entity UID object")?
+        if k == "type" {
+            if ty_opt is .Some(_) {
+                fail JsonError.new("duplicate `type` field in entity UID object")
+            }
+            ty_opt = .Some(sjs_read_str(src, mut sc, "entity UID `type` field must be a string")?)
+        } else if k == "id" {
+            if id_opt is .Some(_) {
+                fail JsonError.new("duplicate `id` field in entity UID object")
+            }
+            id_opt = .Some(sjs_read_str(src, mut sc, "entity UID `id` field must be a string")?)
+        } else {
+            fail JsonError.new("unexpected field `$k` in entity UID object")
+        }
+
+        sjs_skip_ws(src, mut sc)
+        if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+            sc.pos += 1
+            continue
+        }
+        break
+    }
+
+    sjs_expect_byte(src, mut sc, '}', "invalid JSON: expected `}` after entity UID object")?
+    sc.depth -= 1
+
+    let .Some(ty_str) = ty_opt else {
+        fail JsonError.new("missing required `type` field in entity UID object")
+    }
+    let .Some(id_str) = id_opt else {
+        fail JsonError.new("missing required `id` field in entity UID object")
+    }
+    let entity_type = sjs_parse_type_path(ty_str)?
+    EntityUid { entity_type: move entity_type, id: move id_str }
+}
+
+priv fn sjs_parse_uid_obj(src: str, mut sc: SjsScanner) -> EntityUid fails { JsonError } {
+    sjs_expect_byte(src, mut sc, '{', "expected JSON object `{\"type\": ..., \"id\": ...}` for entity UID")?
+    sjs_enter(mut sc)?
+    sjs_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) == '}' {
+        sc.pos += 1
+        sc.depth -= 1
+        fail JsonError.new("missing required `type` field in entity UID object")
+    }
+    let first_key = sjs_read_str(src, mut sc, "invalid JSON: expected field name in entity UID object")?
+    sjs_finish_uid_obj(src, mut sc, move first_key)?
+}
+
+priv fn sjs_parse_entity_uid(src: str, mut sc: SjsScanner) -> EntityUid fails { JsonError } {
+    sjs_skip_ws(src, mut sc)
+    if sc.pos >= src.len() {
+        fail JsonError.new("expected entity UID as string, `{\"type\", \"id\"}`, or `{\"__entity\": ...}`")
+    }
+    let c = src.byte(sc.pos)
+    if c == '"' {
+        let s = sjs_read_str(src, mut sc, "expected string entity UID")?
+        return parse_entity_uid_str(s)?
+    }
+    if c == '{' {
+        sc.pos += 1
+        sjs_enter(mut sc)?
+        sjs_skip_ws(src, mut sc)
+        if sc.pos < src.len() && src.byte(sc.pos) == '}' {
+            sc.pos += 1
+            sc.depth -= 1
+            fail JsonError.new("missing required `type` field in entity UID object")
+        }
+        let first_key = sjs_read_str(src, mut sc, "invalid JSON: expected field name in entity UID object")?
+        if first_key == "__entity" {
+            sjs_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` after `__entity`")?
+            let uid = sjs_parse_uid_obj(src, mut sc)?
+            sjs_expect_byte(src, mut sc, '}', "unexpected extra field in `{\"__entity\": ...}` object")?
+            sc.depth -= 1
+            return uid
+        }
+        return sjs_finish_uid_obj(src, mut sc, move first_key)?
+    }
+    fail JsonError.new("expected entity UID as string, `{\"type\", \"id\"}`, or `{\"__entity\": ...}`")
+}
+
+priv fn sjs_eval_extn(fn_name: str, arg_str: str) -> Value fails { JsonError } {
+    if fn_name == "ip" {
+        let ip = IpAddr.parse(arg_str) catch {
+            ExtError { message } => fail JsonError.new("invalid `ip` extension argument `$arg_str`: $message")
+        }
+        return .Ip(ip)
+    }
+    if fn_name == "decimal" {
+        let dec = Decimal.parse(arg_str) catch {
+            ExtError { message } => fail JsonError.new("invalid `decimal` extension argument `$arg_str`: $message")
+        }
+        return .Dec(dec)
+    }
+    if fn_name == "datetime" {
+        let dt = Datetime.parse(arg_str) catch {
+            ExtError { message } => fail JsonError.new("invalid `datetime` extension argument `$arg_str`: $message")
+        }
+        return .Dt(dt)
+    }
+    if fn_name == "duration" {
+        let dur = Duration.parse(arg_str) catch {
+            ExtError { message } => fail JsonError.new("invalid `duration` extension argument `$arg_str`: $message")
+        }
+        return .Dur(dur)
+    }
+    fail JsonError.new("unknown Cedar extension function `$fn_name`")
+}
+
+priv fn sjs_finish_extn_obj(src: str, mut sc: SjsScanner, move first_key: str) -> Value fails { JsonError } {
+    let fn_opt: Option<str> = .None
+    let arg_opt: Option<str> = .None
+    let k = move first_key
+    let is_first = true
+
+    while true {
+        if !is_first {
+            k = sjs_read_str(src, mut sc, "invalid JSON: expected field name in extension object")?
+        }
+        is_first = false
+        sjs_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in extension object")?
+        if k == "fn" {
+            if fn_opt is .Some(_) {
+                fail JsonError.new("duplicate `fn` field in extension object")
+            }
+            fn_opt = .Some(sjs_read_str(src, mut sc, "extension `fn` field must be a string")?)
+        } else if k == "arg" {
+            if arg_opt is .Some(_) {
+                fail JsonError.new("duplicate `arg` field in extension object")
+            }
+            arg_opt = .Some(sjs_read_str(src, mut sc, "extension `arg` field must be a string")?)
+        } else {
+            fail JsonError.new("unexpected field `$k` in extension object")
+        }
+
+        sjs_skip_ws(src, mut sc)
+        if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+            sc.pos += 1
+            continue
+        }
+        break
+    }
+
+    sjs_expect_byte(src, mut sc, '}', "invalid JSON: expected `}` after extension object")?
+    sc.depth -= 1
+
+    let .Some(fn_name) = fn_opt else {
+        fail JsonError.new("missing required `fn` field in extension object")
+    }
+    let .Some(arg_str) = arg_opt else {
+        fail JsonError.new("missing required `arg` field in extension object")
+    }
+    sjs_eval_extn(fn_name, arg_str)?
+}
+
+priv fn sjs_parse_extn_obj(src: str, mut sc: SjsScanner) -> Value fails { JsonError } {
+    sjs_expect_byte(src, mut sc, '{', "`__extn` value must be a JSON object `{\"fn\": ..., \"arg\": ...}`")?
+    sjs_enter(mut sc)?
+    sjs_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) == '}' {
+        sc.pos += 1
+        sc.depth -= 1
+        fail JsonError.new("missing required `fn` field in extension object")
+    }
+    let first_key = sjs_read_str(src, mut sc, "invalid JSON: expected field name in extension object")?
+    sjs_finish_extn_obj(src, mut sc, move first_key)?
+}
+
+priv fn sjs_parse_extn_typed(src: str, mut sc: SjsScanner, ext_name: str) -> Value fails { JsonError } {
+    // Expected constructor name for the declared schema extension type.
+    let want_fn = if ext_name == "ipaddr" {
+        "ip"
+    } else if ext_name == "decimal" {
+        "decimal"
+    } else if ext_name == "datetime" {
+        "datetime"
+    } else if ext_name == "duration" {
+        "duration"
+    } else {
+        return sjs_parse_value_untyped(src, mut sc)?
+    }
+
+    sjs_skip_ws(src, mut sc)
+    if sc.pos >= src.len() {
+        fail JsonError.new("expected `$ext_name` value as string, `{\"fn\", \"arg\"}`, or `{\"__extn\": ...}`")
+    }
+    let c = src.byte(sc.pos)
+    if c == '"' {
+        let arg_str = sjs_read_str(src, mut sc, "expected string for `$ext_name` extension")?
+        return sjs_eval_extn(want_fn, arg_str)?
+    }
+    if c == '{' {
+        sc.pos += 1
+        sjs_enter(mut sc)?
+        sjs_skip_ws(src, mut sc)
+        if sc.pos < src.len() && src.byte(sc.pos) == '}' {
+            sc.pos += 1
+            sc.depth -= 1
+            fail JsonError.new("missing required `fn` field in `$ext_name` extension object")
+        }
+        let first_key = sjs_read_str(src, mut sc, "invalid JSON: expected field name in `$ext_name` extension object")?
+        let val = if first_key == "__extn" {
+            sjs_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` after `__extn`")?
+            let v = sjs_parse_extn_obj(src, mut sc)?
+            sjs_expect_byte(src, mut sc, '}', "unexpected extra field in `{\"__extn\": ...}` object")?
+            sc.depth -= 1
+            move v
+        } else {
+            sjs_finish_extn_obj(src, mut sc, move first_key)?
+        }
+        if ext_name == "ipaddr" && !(val is .Ip(_)) {
+            fail JsonError.new("expected `ip` extension value for schema type `ipaddr`")
+        }
+        if ext_name == "decimal" && !(val is .Dec(_)) {
+            fail JsonError.new("expected `decimal` extension value for schema type `decimal`")
+        }
+        if ext_name == "datetime" && !(val is .Dt(_)) {
+            fail JsonError.new("expected `datetime` extension value for schema type `datetime`")
+        }
+        if ext_name == "duration" && !(val is .Dur(_)) {
+            fail JsonError.new("expected `duration` extension value for schema type `duration`")
+        }
+        return val
+    }
+    fail JsonError.new("expected `$ext_name` value as string, `{\"fn\", \"arg\"}`, or `{\"__extn\": ...}`")
+}
+
+// ============================================================================
+// Private untyped (fallback) and schema-guided value parsers (`sjs_*`)
+// ============================================================================
+
+priv fn sjs_parse_record_entries_untyped(src: str, mut sc: SjsScanner, label: str) -> Vec<ValueEntry> fails { JsonError } {
+    sjs_expect_byte(src, mut sc, '{', "expected JSON object for $label")?
+    sjs_enter(mut sc)?
+    let out: Vec<ValueEntry> = []
+    sjs_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            let k = sjs_read_str(src, mut sc, "invalid JSON: expected string key in $label")?
+            if k == "__entity" || k == "__extn" {
+                fail JsonError.new("reserved key `$k` cannot appear as an attribute in $label")
+            }
+            if sjs_entries_has_key(out, k) {
+                fail JsonError.new("duplicate key `$k` in $label")
+            }
+            sjs_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in $label")?
+            let val = sjs_parse_value_untyped(src, mut sc)?
+            out.push(ValueEntry { key: move k, value: move val })
+            sjs_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    sjs_expect_byte(src, mut sc, '}', "invalid JSON: expected `}` after $label")?
+    sc.depth -= 1
+    out
+}
+
+priv fn sjs_parse_value_untyped(src: str, mut sc: SjsScanner) -> Value fails { JsonError } {
+    sjs_skip_ws(src, mut sc)
+    let n = src.len()
+    if sc.pos >= n {
+        fail JsonError.new("invalid JSON: unexpected end of input")
+    }
+    let c = src.byte(sc.pos)
+    if c == 'n' && sjs_matches_lit(src, sc.pos, "null") {
+        sc.pos += 4
+        fail JsonError.new("Cedar values cannot be JSON null")
+    }
+    if c == 't' && sjs_matches_lit(src, sc.pos, "true") {
+        sc.pos += 4
+        return .Bool(true)
+    }
+    if c == 'f' && sjs_matches_lit(src, sc.pos, "false") {
+        sc.pos += 5
+        return .Bool(false)
+    }
+    if c == '"' {
+        let s = sjs_read_str(src, mut sc, "invalid JSON: expected string")?
+        return .Str(move s)
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        return .Long(sjs_read_i64(src, mut sc)?)
+    }
+    if c == '[' {
+        sc.pos += 1
+        sjs_enter(mut sc)?
+        let vals: Vec<Value> = []
+        sjs_skip_ws(src, mut sc)
+        if sc.pos < n && src.byte(sc.pos) != ']' {
+            while true {
+                vals.push(sjs_parse_value_untyped(src, mut sc)?)
+                sjs_skip_ws(src, mut sc)
+                if sc.pos < n && src.byte(sc.pos) == ',' {
+                    sc.pos += 1
+                    continue
+                }
+                break
+            }
+        }
+        sjs_expect_byte(src, mut sc, ']', "invalid JSON: expected `]` after array")?
+        sc.depth -= 1
+        return value_set_from_owned(move vals)
+    }
+    if c == '{' {
+        sc.pos += 1
+        sjs_enter(mut sc)?
+        sjs_skip_ws(src, mut sc)
+        if sc.pos < n && src.byte(sc.pos) == '}' {
+            sc.pos += 1
+            sc.depth -= 1
+            return .Record([])
+        }
+        let k0 = sjs_read_str(src, mut sc, "invalid JSON: expected string key in Cedar record")?
+        sjs_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in Cedar record")?
+        if k0 == "__entity" {
+            let uid = sjs_parse_uid_obj(src, mut sc)?
+            sjs_expect_byte(src, mut sc, '}', "reserved key `__entity` cannot appear as an attribute in Cedar record")?
+            sc.depth -= 1
+            return .Entity(move uid)
+        }
+        if k0 == "__extn" {
+            let ext = sjs_parse_extn_obj(src, mut sc)?
+            sjs_expect_byte(src, mut sc, '}', "reserved key `__extn` cannot appear as an attribute in Cedar record")?
+            sc.depth -= 1
+            return ext
+        }
+        let v0 = sjs_parse_value_untyped(src, mut sc)?
+        let out: Vec<ValueEntry> = [ValueEntry { key: move k0, value: move v0 }]
+        sjs_skip_ws(src, mut sc)
+        while sc.pos < n && src.byte(sc.pos) == ',' {
+            sc.pos += 1
+            let k = sjs_read_str(src, mut sc, "invalid JSON: expected string key in Cedar record")?
+            if k == "__entity" || k == "__extn" {
+                fail JsonError.new("reserved key `$k` cannot appear as an attribute in Cedar record")
+            }
+            if sjs_entries_has_key(out, k) {
+                fail JsonError.new("duplicate key `$k` in Cedar record")
+            }
+            sjs_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in Cedar record")?
+            let val = sjs_parse_value_untyped(src, mut sc)?
+            out.push(ValueEntry { key: move k, value: move val })
+            sjs_skip_ws(src, mut sc)
+        }
+        sjs_expect_byte(src, mut sc, '}', "invalid JSON: expected `}` after Cedar record")?
+        sc.depth -= 1
+        return .Record(move out)
+    }
+    fail JsonError.new("invalid JSON: unexpected character in value")
+}
+
+priv fn sjs_parse_record_entries_typed(
+    src: str,
+    mut sc: SjsScanner,
+    schema: Schema,
+    cur_ns_idx: u64,
+    attr_decls: Vec<AttrDecl>,
+    label: str,
+) -> Vec<ValueEntry> fails { JsonError } {
+    sjs_expect_byte(src, mut sc, '{', "expected JSON object for $label")?
+    sjs_enter(mut sc)?
+    let out: Vec<ValueEntry> = []
+    sjs_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            let k = sjs_read_str(src, mut sc, "invalid JSON: expected string key in $label")?
+            if k == "__entity" || k == "__extn" {
+                fail JsonError.new("reserved key `$k` cannot appear as an attribute in $label")
+            }
+            if sjs_entries_has_key(out, k) {
+                fail JsonError.new("duplicate key `$k` in $label")
+            }
+            sjs_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in $label")?
+            let val = if sjs_find_attr_index(attr_decls, k) is .Some(ai) {
+                sjs_parse_value_typed(src, mut sc, schema, cur_ns_idx, attr_decls[ai].ty, 0)?
+            } else {
+                sjs_parse_value_untyped(src, mut sc)?
+            }
+            out.push(ValueEntry { key: move k, value: move val })
+            sjs_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    sjs_expect_byte(src, mut sc, '}', "invalid JSON: expected `}` after $label")?
+    sc.depth -= 1
+    out
+}
+
+priv fn sjs_parse_value_typed(
+    src: str,
+    mut sc: SjsScanner,
+    schema: Schema,
+    cur_ns_idx: u64,
+    ty: SchemaType,
+    alias_depth: u64,
+) -> Value fails { JsonError } {
+    match ty {
+        .TypeRef(ref_path) => {
+            if alias_depth >= 32 {
+                fail JsonError.new("cyclic common type alias in schema")
+            }
+            if sjs_lookup_ct(schema, cur_ns_idx, ref_path) is .Some(loc) {
+                return sjs_parse_value_typed(
+                    src,
+                    mut sc,
+                    schema,
+                    loc.ns_idx,
+                    schema.namespaces[loc.ns_idx].common_types[loc.ct_idx].ty,
+                    alias_depth + 1,
+                )?
+            }
+            sjs_parse_value_untyped(src, mut sc)?
+        }
+        .EntityRef(_) => {
+            let uid = sjs_parse_entity_uid(src, mut sc)?
+            .Entity(move uid)
+        }
+        .Extension(ext_name) => {
+            sjs_parse_extn_typed(src, mut sc, ext_name)?
+        }
+        .Set(elem_box) => {
+            sjs_expect_byte(src, mut sc, '[', "expected JSON array for Cedar Set value")?
+            sjs_enter(mut sc)?
+            let vals: Vec<Value> = []
+            sjs_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) != ']' {
+                while true {
+                    vals.push(sjs_parse_value_typed(src, mut sc, schema, cur_ns_idx, elem_box.view(), 0)?)
+                    sjs_skip_ws(src, mut sc)
+                    if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                        sc.pos += 1
+                        continue
+                    }
+                    break
+                }
+            }
+            sjs_expect_byte(src, mut sc, ']', "invalid JSON: expected `]` after Cedar Set array")?
+            sc.depth -= 1
+            value_set_from_owned(move vals)
+        }
+        .Record(attr_decls) => {
+            let entries = sjs_parse_record_entries_typed(src, mut sc, schema, cur_ns_idx, attr_decls, "Cedar record")?
+            .Record(move entries)
+        }
+        .Bool => {
+            sjs_skip_ws(src, mut sc)
+            if sc.pos < src.len() && sjs_matches_lit(src, sc.pos, "true") {
+                sc.pos += 4
+                return .Bool(true)
+            }
+            if sc.pos < src.len() && sjs_matches_lit(src, sc.pos, "false") {
+                sc.pos += 5
+                return .Bool(false)
+            }
+            fail JsonError.new("expected JSON boolean for Cedar Bool value")
+        }
+        .Long => {
+            .Long(sjs_read_i64(src, mut sc)?)
+        }
+        .String => {
+            let s = sjs_read_str(src, mut sc, "expected JSON string for Cedar String value")?
+            .Str(move s)
+        }
+    }
+}
+
+priv fn sjs_parse_tags_entries(
+    src: str,
+    mut sc: SjsScanner,
+    schema: Schema,
+    cur_ns_idx: u64,
+    tag_ty_opt: Option<SchemaType>,
+) -> Vec<ValueEntry> fails { JsonError } {
+    sjs_expect_byte(src, mut sc, '{', "expected JSON object for entity `tags`")?
+    sjs_enter(mut sc)?
+    let out: Vec<ValueEntry> = []
+    sjs_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            let k = sjs_read_str(src, mut sc, "invalid JSON: expected string key in entity `tags`")?
+            if sjs_entries_has_key(out, k) {
+                fail JsonError.new("duplicate tag key `$k` in entity `tags`")
+            }
+            sjs_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in entity `tags`")?
+            let val = match tag_ty_opt {
+                .Some(tag_ty) => sjs_parse_value_typed(src, mut sc, schema, cur_ns_idx, tag_ty, 0)?
+                .None => sjs_parse_value_untyped(src, mut sc)?
+            }
+            out.push(ValueEntry { key: move k, value: move val })
+            sjs_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    sjs_expect_byte(src, mut sc, '}', "invalid JSON: expected `}` after entity `tags`")?
+    sc.depth -= 1
+    out
+}
+
+priv fn sjs_parse_attrs_for_uid(
+    src: str,
+    mut sc: SjsScanner,
+    schema: Schema,
+    uid: EntityUid,
+) -> Vec<ValueEntry> fails { JsonError } {
+    if sjs_find_entity_decl(schema, uid.entity_type) is .Some(loc) {
+        return sjs_parse_record_entries_typed(
+            src,
+            mut sc,
+            schema,
+            loc.ns_idx,
+            schema.namespaces[loc.ns_idx].entity_types[loc.ent_idx].attrs,
+            "entity `attrs`",
+        )?
+    }
+    sjs_parse_record_entries_untyped(src, mut sc, "entity `attrs`")?
+}
+
+priv fn sjs_parse_tags_for_uid(
+    src: str,
+    mut sc: SjsScanner,
+    schema: Schema,
+    uid: EntityUid,
+) -> Vec<ValueEntry> fails { JsonError } {
+    if sjs_find_entity_decl(schema, uid.entity_type) is .Some(loc) {
+        return sjs_parse_tags_entries(
+            src,
+            mut sc,
+            schema,
+            loc.ns_idx,
+            schema.namespaces[loc.ns_idx].entity_types[loc.ent_idx].tags,
+        )?
+    }
+    sjs_parse_tags_entries(src, mut sc, schema, 0, .None)?
+}
+
+priv fn sjs_parse_context_for_action(
+    src: str,
+    mut sc: SjsScanner,
+    schema: Schema,
+    action: EntityUid,
+) -> Vec<ValueEntry> fails { JsonError } {
+    if sjs_find_action_decl(schema, action) is .Some(loc) {
+        if schema.namespaces[loc.ns_idx].actions[loc.act_idx].applies_to is .Some(at) {
+            return sjs_parse_record_entries_typed(
+                src,
+                mut sc,
+                schema,
+                loc.ns_idx,
+                at.context_attrs,
+                "request `context`",
+            )?
+        }
+    }
+    sjs_parse_record_entries_untyped(src, mut sc, "request `context`")?
+}
+
+// ============================================================================
+// Public schema-guided JSON entrypoints
+// ============================================================================
+
+/// Parse a Cedar `entities.json` array using `schema` to guide attribute and tag
+/// coercion (implicit entity objects `{"type", "id"}`, bare extension strings for
+/// `ipaddr` and `decimal`, nested sets/records, and `CommonTypeDecl` aliases), and
+/// automatically inject all schema-defined action hierarchies via
+/// `EntityStore.add_schema_actions`.
+pub fn parse_entities_json_with_schema(src: str, schema: Schema) -> EntityStore fails { JsonError } {
+    let sc = SjsScanner { pos: 0, depth: 0 }
+    sjs_expect_byte(src, mut sc, '[', "entities JSON root must be a JSON array")?
+    sjs_enter(mut sc)?
+
+    let store = EntityStore.new()
+    let idx: u64 = 0
+    sjs_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != ']' {
+        while true {
+            sjs_expect_byte(src, mut sc, '{', "entity entry at index $idx must be a JSON object")?
+            sjs_enter(mut sc)?
+            let uid_opt: Option<EntityUid> = .None
+            let attrs_opt: Option<Vec<ValueEntry>> = .None
+            let parents_opt: Option<Vec<EntityUid>> = .None
+            let tags_opt: Option<Vec<ValueEntry>> = .None
+            let deferred_attrs_pos: Option<u64> = .None
+            let deferred_attrs_depth: u64 = 0
+            let deferred_tags_pos: Option<u64> = .None
+            let deferred_tags_depth: u64 = 0
+
+            sjs_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+                while true {
+                    let k = sjs_read_str(src, mut sc, "invalid JSON: expected field name in entity at index $idx")?
+                    sjs_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in entity at index $idx")?
+                    if k == "uid" {
+                        if uid_opt is .Some(_) {
+                            fail JsonError.new("duplicate `uid` field in entity at index $idx")
+                        }
+                        uid_opt = .Some(sjs_parse_entity_uid(src, mut sc)?)
+                    } else if k == "attrs" {
+                        if attrs_opt is .Some(_) || deferred_attrs_pos is .Some(_) {
+                            fail JsonError.new("duplicate `attrs` field in entity at index $idx")
+                        }
+                        if uid_opt is .Some(uid) {
+                            attrs_opt = .Some(sjs_parse_attrs_for_uid(src, mut sc, schema, uid)?)
+                        } else {
+                            deferred_attrs_pos = .Some(sc.pos)
+                            deferred_attrs_depth = sc.depth
+                            sjs_skip_value(src, mut sc)?
+                        }
+                    } else if k == "parents" {
+                        if parents_opt is .Some(_) {
+                            fail JsonError.new("duplicate `parents` field in entity at index $idx")
+                        }
+                        sjs_expect_byte(src, mut sc, '[', "entity `parents` field at index $idx must be a JSON array")?
+                        sjs_enter(mut sc)?
+                        let ps: Vec<EntityUid> = []
+                        sjs_skip_ws(src, mut sc)
+                        if sc.pos < src.len() && src.byte(sc.pos) != ']' {
+                            while true {
+                                ps.push(sjs_parse_entity_uid(src, mut sc)?)
+                                sjs_skip_ws(src, mut sc)
+                                if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                                    sc.pos += 1
+                                    continue
+                                }
+                                break
+                            }
+                        }
+                        sjs_expect_byte(src, mut sc, ']', "invalid JSON: expected `]` after entity `parents`")?
+                        sc.depth -= 1
+                        parents_opt = .Some(move ps)
+                    } else if k == "tags" {
+                        if tags_opt is .Some(_) || deferred_tags_pos is .Some(_) {
+                            fail JsonError.new("duplicate `tags` field in entity at index $idx")
+                        }
+                        if uid_opt is .Some(uid) {
+                            tags_opt = .Some(sjs_parse_tags_for_uid(src, mut sc, schema, uid)?)
+                        } else {
+                            deferred_tags_pos = .Some(sc.pos)
+                            deferred_tags_depth = sc.depth
+                            sjs_skip_value(src, mut sc)?
+                        }
+                    } else {
+                        fail JsonError.new("unexpected field `$k` in entity at index $idx")
+                    }
+                    sjs_skip_ws(src, mut sc)
+                    if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                        sc.pos += 1
+                        continue
+                    }
+                    break
+                }
+            }
+            sjs_expect_byte(src, mut sc, '}', "invalid JSON: expected `}` after entity at index $idx")?
+            sc.depth -= 1
+
+            let .Some(uid) = uid_opt else {
+                fail JsonError.new("missing required `uid` field in entity at index $idx")
+            }
+            if store.get_view(uid) is .Some(_) {
+                fail JsonError.new("duplicate entity UID `${uid.entity_type.basename}::\"${uid.id}\"` in entities JSON")
+            }
+            let attrs: Vec<ValueEntry> = if deferred_attrs_pos is .Some(apos) {
+                let sub = SjsScanner { pos: apos, depth: deferred_attrs_depth }
+                sjs_parse_attrs_for_uid(src, mut sub, schema, uid)?
+            } else {
+                match move attrs_opt {
+                    .Some(a) => move a
+                    .None => []
+                }
+            }
+            let parents: Vec<EntityUid> = match move parents_opt {
+                .Some(p) => move p
+                .None => []
+            }
+            let tags: Vec<ValueEntry> = if deferred_tags_pos is .Some(tpos) {
+                let sub = SjsScanner { pos: tpos, depth: deferred_tags_depth }
+                sjs_parse_tags_for_uid(src, mut sub, schema, uid)?
+            } else {
+                match move tags_opt {
+                    .Some(t) => move t
+                    .None => []
+                }
+            }
+            store.entities.push(Entity {
+                uid: move uid,
+                attrs: move attrs,
+                parents: move parents,
+                tags: move tags,
+            })
+
+            idx += 1
+            sjs_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+
+    sjs_expect_byte(src, mut sc, ']', "invalid JSON: expected `]` after entities array")?
+    sc.depth -= 1
+    sjs_expect_eof(src, mut sc)?
+    store.add_schema_actions(schema)
+    store
+}
+
+/// Parse a Cedar authorization request JSON object using `schema` to guide `context`
+/// attribute coercion from the matching action's `appliesTo.context_attrs`.
+pub fn parse_request_json_with_schema(src: str, schema: Schema) -> Request fails { JsonError } {
+    let sc = SjsScanner { pos: 0, depth: 0 }
+    sjs_expect_byte(src, mut sc, '{', "request JSON root must be a JSON object")?
+    sjs_enter(mut sc)?
+
+    let principal_opt: Option<EntityUid> = .None
+    let action_opt: Option<EntityUid> = .None
+    let resource_opt: Option<EntityUid> = .None
+    let context_opt: Option<Vec<ValueEntry>> = .None
+    let deferred_ctx_pos: Option<u64> = .None
+    let deferred_ctx_depth: u64 = 0
+
+    sjs_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            let k = sjs_read_str(src, mut sc, "invalid JSON: expected field name in request JSON")?
+            sjs_expect_byte(src, mut sc, ':', "invalid JSON: expected `:` in request JSON")?
+            if k == "principal" {
+                if principal_opt is .Some(_) {
+                    fail JsonError.new("duplicate `principal` field in request JSON")
+                }
+                principal_opt = .Some(sjs_parse_entity_uid(src, mut sc)?)
+            } else if k == "action" {
+                if action_opt is .Some(_) {
+                    fail JsonError.new("duplicate `action` field in request JSON")
+                }
+                action_opt = .Some(sjs_parse_entity_uid(src, mut sc)?)
+            } else if k == "resource" {
+                if resource_opt is .Some(_) {
+                    fail JsonError.new("duplicate `resource` field in request JSON")
+                }
+                resource_opt = .Some(sjs_parse_entity_uid(src, mut sc)?)
+            } else if k == "context" {
+                if context_opt is .Some(_) || deferred_ctx_pos is .Some(_) {
+                    fail JsonError.new("duplicate `context` field in request JSON")
+                }
+                if action_opt is .Some(act) {
+                    context_opt = .Some(sjs_parse_context_for_action(src, mut sc, schema, act)?)
+                } else {
+                    deferred_ctx_pos = .Some(sc.pos)
+                    deferred_ctx_depth = sc.depth
+                    sjs_skip_value(src, mut sc)?
+                }
+            } else {
+                fail JsonError.new("unexpected field `$k` in request JSON")
+            }
+            sjs_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+
+    sjs_expect_byte(src, mut sc, '}', "invalid JSON: expected `}` after request JSON")?
+    sc.depth -= 1
+    sjs_expect_eof(src, mut sc)?
+
+    let .Some(principal) = principal_opt else {
+        fail JsonError.new("missing required `principal` field in request JSON")
+    }
+    let .Some(action) = action_opt else {
+        fail JsonError.new("missing required `action` field in request JSON")
+    }
+    let .Some(resource) = resource_opt else {
+        fail JsonError.new("missing required `resource` field in request JSON")
+    }
+    let context: Vec<ValueEntry> = if deferred_ctx_pos is .Some(cpos) {
+        let sub = SjsScanner { pos: cpos, depth: deferred_ctx_depth }
+        sjs_parse_context_for_action(src, mut sub, schema, action)?
+    } else {
+        match move context_opt {
+            .Some(c) => move c
+            .None => []
+        }
+    }
+    Request {
+        principal: move principal,
+        action: move action,
+        resource: move resource,
+        context: move context,
+    }
+}

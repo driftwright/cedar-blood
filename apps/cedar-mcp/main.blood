@@ -268,6 +268,8 @@ priv fn mcp_tools_list_response(id_opt: Option<std.json.Value>) -> str {
     mcp_write_str_prop(mut w, "policy", "Cedar policy set source text.")
     mcp_write_str_prop(mut w, "entities", "Cedar entities JSON array string.")
     mcp_write_str_prop(mut w, "request", "Cedar authorization request JSON object string.")
+    mcp_write_str_prop(mut w, "schema", "Optional Cedar schema (.cedarschema) for schema-guided JSON coercion and action hierarchy.")
+    mcp_write_str_prop(mut w, "links", "Optional template links JSON array string (`[{template_id, link_id, args}]`).")
     mcp_write_str_enum_prop(
         mut w,
         "format",
@@ -419,6 +421,14 @@ priv fn tool_cedar_eval(args: std.json.Value) -> ToolOutcome {
         .Ok(opt) => opt
         .Err(msg) => return ToolOutcome.err(msg)
     }
+    let schema_opt = match mcp_arg_opt_str(args, "schema") {
+        .Ok(opt) => opt
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
+    let links_opt = match mcp_arg_opt_str(args, "links") {
+        .Ok(opt) => opt
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
 
     let as_json = match fmt_opt {
         .None => false
@@ -433,14 +443,44 @@ priv fn tool_cedar_eval(args: std.json.Value) -> ToolOutcome {
         }
     }
 
-    let set = cedar.parse_policy_set(policy_src) catch {
+    let parsed_set = cedar.parse_policy_set(policy_src) catch {
         err => return ToolOutcome.err(cedar.format_error(policy_src, err))
     }
-    let store = cedar.parse_entities_json(entities_src) catch {
-        err => return ToolOutcome.err("entities error: ${err.message}")
+    let set = match links_opt {
+        .None => move parsed_set
+        .Some(links_src) => {
+            let links = cedar.parse_template_links_json(links_src) catch {
+                err => return ToolOutcome.err("links error: ${err.message}")
+            }
+            cedar.link_policy_set(parsed_set, links) catch {
+                err => return ToolOutcome.err("template link error: ${err.message}")
+            }
+        }
     }
-    let req = cedar.parse_request_json(request_src) catch {
-        err => return ToolOutcome.err("request error: ${err.message}")
+    let schema_parsed: Option<cedar.Schema> = match schema_opt {
+        .None => .None
+        .Some(schema_src) => {
+            let sch = cedar.parse_schema(schema_src) catch {
+                err => return ToolOutcome.err("schema ${cedar.format_error(schema_src, err)}")
+            }
+            .Some(move sch)
+        }
+    }
+    let store = match schema_parsed {
+        .Some(sch) => cedar.parse_entities_json_with_schema(entities_src, sch) catch {
+            err => return ToolOutcome.err("entities error: ${err.message}")
+        }
+        .None => cedar.parse_entities_json(entities_src) catch {
+            err => return ToolOutcome.err("entities error: ${err.message}")
+        }
+    }
+    let req = match schema_parsed {
+        .Some(sch) => cedar.parse_request_json_with_schema(request_src, sch) catch {
+            err => return ToolOutcome.err("request error: ${err.message}")
+        }
+        .None => cedar.parse_request_json(request_src) catch {
+            err => return ToolOutcome.err("request error: ${err.message}")
+        }
     }
 
     let resp = cedar.authorize(set, store, req)

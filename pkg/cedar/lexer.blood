@@ -153,12 +153,6 @@ priv fn lex_next(src: str, mut i: u64, mut tok_start: u64) -> TokenKind fails { 
             } else if b == '"' {
                 i += 1
                 return .StrLit
-            } else if b == '\n' || b == '\r' {
-                fail ParseError.new(
-                    .UnterminatedString,
-                    Span.new(tok_start, i),
-                    "unterminated string literal before newline",
-                )
             } else {
                 i += 1
             }

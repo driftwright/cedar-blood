@@ -505,3 +505,140 @@ test "validate_policies handles cross-namespace appliesTo and IsIn checks" {
     assert !scht_has_code(findings, .UnknownEntityType)
     assert !scht_has_code(findings, .UnknownAction)
 }
+
+test "parse_schema supports unbracketed appliesTo, trailing commas, and bare/string action parents" {
+    // Matches real-world Cedar 4.x schemas: hotel_chains, sales_orgs, streaming_service, tags_n_roles
+    let src = """
+        // Hotel chains style: unbracketed single principal/resource + trailing commas
+        entity Member, Admin;
+        entity Hotel;
+        entity Reservation in Hotel = {
+            hotel: Hotel,
+            guest: Member,
+        };
+        action viewReservation appliesTo {
+            principal: Member,
+            resource: Reservation,
+        };
+        action manageHotel appliesTo {
+            principal: [Member, Admin,],
+            resource: Hotel,
+        };
+
+        // Sales orgs style: bare identifier action parents inside a namespace (bracketed and unbracketed)
+        namespace SalesOrgs {
+            entity SalesRep;
+            entity Presentation;
+
+            action InternalPrezViewActions;
+            action ExternalPrezViewActions;
+
+            action viewInternal in InternalPrezViewActions appliesTo {
+                principal: SalesRep,
+                resource: Presentation,
+            };
+
+            action viewAny in [InternalPrezViewActions, ExternalPrezViewActions,] appliesTo {
+                principal: SalesRep,
+                resource: Presentation,
+            };
+        }
+
+        // Tags-n-roles & streaming service style: string shorthand + qualified Action parents + multiline @doc
+        namespace TagsNRoles {
+            @doc("User entity
+            with multiline docs")
+            entity Role;
+            entity User in Role tags String;
+            entity Resource;
+
+            action "Role-A Actions";
+            action "Read" in ["Role-A Actions"] appliesTo {
+                principal: User,
+                resource: Resource,
+            };
+            action "CrossNs" in [TagsNRoles::Action::"Role-A Actions", Action::"Read"] appliesTo {
+                principal: User,
+                resource: Resource,
+            };
+        }
+    """
+
+    let schema = parse_schema(src)?
+    assert schema.namespaces.len() == 3
+
+    // Root namespace: hotel_chains style
+    let root = schema.namespaces[0]
+    assert root.name.is_empty()
+    assert root.entity_types[3].name == "Reservation"
+    assert root.entity_types[3].member_of == [Path.single("Hotel")]
+
+    let view_res = root.actions[0]
+    assert view_res.name == "viewReservation"
+    let .Some(at_view) = view_res.applies_to else {
+        assert false
+        return
+    }
+    assert at_view.principal_types == [Path.single("Member")]
+    assert at_view.resource_types == [Path.single("Reservation")]
+
+    let manage_hotel = root.actions[1]
+    let .Some(at_manage) = manage_hotel.applies_to else {
+        assert false
+        return
+    }
+    assert at_manage.principal_types == [Path.single("Member"), Path.single("Admin")]
+    assert at_manage.resource_types == [Path.single("Hotel")]
+
+    // SalesOrgs namespace: bare action parent identifiers resolve in current namespace
+    let sales = schema.namespaces[1]
+    assert sales.name == ["SalesOrgs"]
+    let view_internal = sales.actions[2]
+    assert view_internal.name == "viewInternal"
+    assert view_internal.member_of == [scht_uid(["SalesOrgs"], "Action", "InternalPrezViewActions")]
+
+    let view_any = sales.actions[3]
+    assert view_any.name == "viewAny"
+    assert view_any.member_of == [
+        scht_uid(["SalesOrgs"], "Action", "InternalPrezViewActions"),
+        scht_uid(["SalesOrgs"], "Action", "ExternalPrezViewActions"),
+    ]
+
+    // TagsNRoles namespace: bare string action parent resolves in current namespace
+    let tags_ns = schema.namespaces[2]
+    assert tags_ns.name == ["TagsNRoles"]
+    let read_act = tags_ns.actions[1]
+    assert read_act.name == "Read"
+    assert read_act.member_of == [scht_uid(["TagsNRoles"], "Action", "Role-A Actions")]
+
+    let cross_act = tags_ns.actions[2]
+    assert cross_act.name == "CrossNs"
+    assert cross_act.member_of == [
+        scht_uid(["TagsNRoles"], "Action", "Role-A Actions"),
+        scht_uid([], "Action", "Read"),
+    ]
+
+    // Validate policies against parsed bare-parent action hierarchy
+    let pols = parse_policy_set("""
+        permit(
+            principal is SalesOrgs::SalesRep,
+            action in SalesOrgs::Action::"InternalPrezViewActions",
+            resource is SalesOrgs::Presentation
+        );
+        permit(
+            principal is TagsNRoles::User,
+            action in TagsNRoles::Action::"Role-A Actions",
+            resource is TagsNRoles::Resource
+        );
+        permit(
+            principal is Member,
+            action == Action::"viewReservation",
+            resource in Hotel::"h1"
+        );
+    """)?
+    assert validate_policies(pols, schema).is_empty()
+
+    // Reject malformed qualified action parent missing `::"id"`
+    let bad = try parse_schema("action a in [Ns::MissingId];")
+    assert bad.is_err()
+}

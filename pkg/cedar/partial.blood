@@ -65,6 +65,14 @@ pub fn value_to_expr(v: Value) -> Option<Expr> {
             func: Path.single("decimal"),
             args: [.StrLit(d.to_canonical())],
         })
+        .Dt(dt) => .Some(.Call {
+            func: Path.single("datetime"),
+            args: [.StrLit(dt.to_canonical())],
+        })
+        .Dur(dur) => .Some(.Call {
+            func: Path.single("duration"),
+            args: [.StrLit(dur.to_canonical())],
+        })
         .Set(items) => {
             let exprs: Vec<Expr> = Vec.with_capacity<Expr>(items.len())
             for item in items {
@@ -98,26 +106,7 @@ priv fn pe_eval_known_binary(op: BinaryOp, lv: Value, rv: Value, store: EntitySt
     match op {
         .Eq => .Bool(value_eq(lv, rv))
         .Neq => .Bool(!value_eq(lv, rv))
-        .Lt => {
-            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `<` must be Long") }
-            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `<` must be Long") }
-            .Bool(a < b)
-        }
-        .Lte => {
-            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `<=` must be Long") }
-            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `<=` must be Long") }
-            .Bool(a <= b)
-        }
-        .Gt => {
-            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `>` must be Long") }
-            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `>` must be Long") }
-            .Bool(a > b)
-        }
-        .Gte => {
-            let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `>=` must be Long") }
-            let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `>=` must be Long") }
-            .Bool(a >= b)
-        }
+        .Lt | .Lte | .Gt | .Gte => .Bool(ev_eval_ord_pair(op, lv, rv)?)
         .Add => {
             let .Long(a) = lv else { fail EvalError.new(.TypeError, "left operand of `+` must be Long") }
             let .Long(b) = rv else { fail EvalError.new(.TypeError, "right operand of `+` must be Long") }
@@ -305,12 +294,17 @@ priv fn pe_has_walk(cur: Value, attrs: Vec<str>, idx: u64, store: EntityStore) -
 
 priv fn pe_method_arity(method: str) -> Option<u64> {
     if method == "isEmpty" || method == "isIpv4" || method == "isIpv6"
-        || method == "isLoopback" || method == "isMulticast" {
+        || method == "isLoopback" || method == "isMulticast"
+        || method == "toDate" || method == "toTime"
+        || method == "toMilliseconds" || method == "toSeconds"
+        || method == "toMinutes" || method == "toHours" || method == "toDays" {
         return .Some(0)
     }
     if method == "contains" || method == "containsAll" || method == "containsAny"
         || method == "isInRange" || method == "lessThan" || method == "lessThanOrEqual"
-        || method == "greaterThan" || method == "greaterThanOrEqual" {
+        || method == "greaterThan" || method == "greaterThanOrEqual"
+        || method == "offset" || method == "durationSince"
+        || method == "hasTag" || method == "getTag" {
         return .Some(1)
     }
     .None
@@ -323,6 +317,23 @@ priv fn pe_eval_known_method0(recv: Value, method: str) -> Value fails { EvalErr
         }
         return .Bool(items.is_empty())
     }
+    if method == "toDate" || method == "toTime" {
+        let .Dt(dt) = recv else {
+            fail EvalError.new(.TypeError, "receiver of `$method` must be datetime")
+        }
+        if method == "toDate" { return .Dt(dt.to_date()) }
+        return .Dur(dt.to_time())
+    }
+    if method == "toMilliseconds" || method == "toSeconds" || method == "toMinutes" || method == "toHours" || method == "toDays" {
+        let .Dur(dur) = recv else {
+            fail EvalError.new(.TypeError, "receiver of `$method` must be duration")
+        }
+        if method == "toMilliseconds" { return .Long(dur.to_milliseconds()) }
+        if method == "toSeconds" { return .Long(dur.to_seconds()) }
+        if method == "toMinutes" { return .Long(dur.to_minutes()) }
+        if method == "toHours" { return .Long(dur.to_hours()) }
+        return .Long(dur.to_days())
+    }
     let .Ip(ip) = recv else {
         fail EvalError.new(.TypeError, "receiver of `$method` must be ipaddr")
     }
@@ -332,7 +343,7 @@ priv fn pe_eval_known_method0(recv: Value, method: str) -> Value fails { EvalErr
     .Bool(ip.is_multicast())
 }
 
-priv fn pe_eval_known_method1(recv: Value, method: str, arg: Value) -> Value fails { EvalError } {
+priv fn pe_eval_known_method1(recv: Value, method: str, arg: Value, store: EntityStore) -> Value fails { EvalError } {
     if method == "contains" {
         let .Set(items) = recv else {
             fail EvalError.new(.TypeError, "receiver of `contains` must be Set")
@@ -376,6 +387,37 @@ priv fn pe_eval_known_method1(recv: Value, method: str, arg: Value) -> Value fai
         }
         return .Bool(ip.is_in_range(range))
     }
+    if method == "offset" {
+        let .Dt(dt) = recv else { fail EvalError.new(.TypeError, "receiver of `offset` must be datetime") }
+        let .Dur(dur) = arg else { fail EvalError.new(.TypeError, "argument of `offset` must be duration") }
+        let res = dt.offset(dur) catch {
+            ExtError { message } => fail EvalError.new(.IntegerOverflow, message)
+        }
+        return .Dt(res)
+    }
+    if method == "durationSince" {
+        let .Dt(dt) = recv else { fail EvalError.new(.TypeError, "receiver of `durationSince` must be datetime") }
+        let .Dt(other) = arg else { fail EvalError.new(.TypeError, "argument of `durationSince` must be datetime") }
+        let res = dt.duration_since(other) catch {
+            ExtError { message } => fail EvalError.new(.IntegerOverflow, message)
+        }
+        return .Dur(res)
+    }
+    if method == "hasTag" || method == "getTag" {
+        let .Entity(uid) = recv else { fail EvalError.new(.TypeError, "receiver of tag method must be Entity") }
+        let .Str(tag_key) = arg else { fail EvalError.new(.TypeError, "argument of tag method must be String") }
+        if method == "hasTag" {
+            let .Some(ent) = store.get_view(uid) else { return .Bool(false) }
+            return .Bool(value_record_get_view(ent.tags, tag_key).is_some())
+        }
+        let .Some(ent) = store.get_view(uid) else {
+            fail EvalError.new(.EntityNotFound, "entity not found")
+        }
+        let .Some(val) = value_record_get(ent.tags, tag_key) else {
+            fail EvalError.new(.AttrNotFound, "entity does not have tag")
+        }
+        return val
+    }
     let .Dec(a) = recv else {
         fail EvalError.new(.TypeError, "receiver of `$method` must be decimal")
     }
@@ -409,7 +451,7 @@ priv fn pe_eval_method(receiver: Expr, method: str, args: Vec<Expr>, store: Enti
     let av = partial_eval_expr(args[0], store, req)?
     match move rv {
         .Known(rval) => match move av {
-            .Known(aval) => .Known(pe_eval_known_method1(rval, method, aval)?)
+            .Known(aval) => .Known(pe_eval_known_method1(rval, method, aval, store)?)
             .Residual(ae) => .Residual(.MethodCall {
                 receiver: Box.new(pe_pv_into_expr(.Known(move rval), receiver)),
                 method: method.clone(),
@@ -697,6 +739,42 @@ pub fn partial_eval_expr(expr: Expr, store: EntityStore, req: PartialRequest) ->
                             ExtError { message } => fail EvalError.new(.ExtensionError, message)
                         }
                         return .Known(.Dec(dec))
+                    }
+                    .Residual(ae) => return .Residual(.Call { func: func.clone(), args: [move ae] })
+                }
+            }
+            if func.namespaces.is_empty() && func.basename == "datetime" {
+                if args.len() != 1 {
+                    fail EvalError.new(.ArityMismatch, "`datetime` expects 1 argument")
+                }
+                let av = partial_eval_expr(args[0], store, req)?
+                match move av {
+                    .Known(v) => {
+                        let .Str(s) = v else {
+                            fail EvalError.new(.TypeError, "argument to `datetime` must be String")
+                        }
+                        let dt = Datetime.parse(s) catch {
+                            ExtError { message } => fail EvalError.new(.ExtensionError, message)
+                        }
+                        return .Known(.Dt(dt))
+                    }
+                    .Residual(ae) => return .Residual(.Call { func: func.clone(), args: [move ae] })
+                }
+            }
+            if func.namespaces.is_empty() && func.basename == "duration" {
+                if args.len() != 1 {
+                    fail EvalError.new(.ArityMismatch, "`duration` expects 1 argument")
+                }
+                let av = partial_eval_expr(args[0], store, req)?
+                match move av {
+                    .Known(v) => {
+                        let .Str(s) = v else {
+                            fail EvalError.new(.TypeError, "argument to `duration` must be String")
+                        }
+                        let dur = Duration.parse(s) catch {
+                            ExtError { message } => fail EvalError.new(.ExtensionError, message)
+                        }
+                        return .Known(.Dur(dur))
                     }
                     .Residual(ae) => return .Residual(.Call { func: func.clone(), args: [move ae] })
                 }

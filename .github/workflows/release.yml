@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 env:
-  BLOOD_VERSION: "0.0.23"
+  BLOOD_VERSION: "0.0.30"
 
 jobs:
   build-linux-and-wasm:
@@ -37,7 +37,15 @@ jobs:
           rm -rf "${dir}"
           mkdir -p "${HOME}/.local"
           tmp="$(mktemp -d "${HOME}/.local/blood.XXXXXX")"
-          trap 'rm -rf "${tmp}"' EXIT
+          cleanup() {
+            rc=$?
+            if [ -d "${tmp}/install/std-store" ]; then
+              find -P "${tmp}/install/std-store" -type d -exec chmod u+w {} + || true
+            fi
+            rm -rf "${tmp}" || true
+            return "${rc}"
+          }
+          trap cleanup EXIT
 
           curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
           curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"

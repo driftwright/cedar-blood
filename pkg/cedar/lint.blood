@@ -544,11 +544,23 @@ priv fn lnt_type_compatible_in(
     false
 }
 
+@derive(Copy, Eq)
+priv enum LntRole {
+    Principal
+    Resource
+}
+
+@derive(Copy, Eq)
+priv enum LntScopeKind {
+    Direct
+    InEntity
+}
+
 priv fn lnt_check_compat(
     schema: Schema,
-    is_principal: bool,
+    role_kind: LntRole,
     scope_idx: Option<LntIdx>,
-    scope_is_in: bool,
+    scope_kind: LntScopeKind,
     scope_path_opt: Option<view Path>,
     scope_uid_opt: Option<view EntityUid>,
     allowed: Vec<LntIdx>,
@@ -558,29 +570,40 @@ priv fn lnt_check_compat(
     mut findings: Vec<LintFinding>,
 ) {
     let .Some(target_idx) = scope_idx else { return }
-    let code = if is_principal { LintCode.IncompatiblePrincipal } else { LintCode.IncompatibleResource }
-    let role = if is_principal { "principal" } else { "resource" }
+    let code = match role_kind {
+        .Principal => LintCode.IncompatiblePrincipal
+        .Resource => LintCode.IncompatibleResource
+    }
+    let role = match role_kind {
+        .Principal => "principal"
+        .Resource => "resource"
+    }
 
-    if scope_is_in {
-        if !lnt_type_compatible_in(schema, allowed, target_idx, mut bfs_queue) {
-            let uid_str = if scope_uid_opt is .Some(u) { lnt_format_uid(u) } else { "" }
-            findings.push(LintFinding {
-                severity: .Error,
-                code,
-                policy_index,
-                span,
-                message: "$role scope `in $uid_str` cannot match any $role type allowed by the constrained action",
-            })
+    match scope_kind {
+        .InEntity => {
+            if !lnt_type_compatible_in(schema, allowed, target_idx, mut bfs_queue) {
+                let uid_str = if scope_uid_opt is .Some(u) { lnt_format_uid(u) } else { "" }
+                findings.push(LintFinding {
+                    severity: .Error,
+                    code,
+                    policy_index,
+                    span,
+                    message: "$role scope `in $uid_str` cannot match any $role type allowed by the constrained action",
+                })
+            }
         }
-    } else if !lnt_idx_in_list(allowed, target_idx) {
-        let path_str = if scope_path_opt is .Some(p) { lnt_format_path(p) } else { "" }
-        findings.push(LintFinding {
-            severity: .Error,
-            code,
-            policy_index,
-            span,
-            message: "$role type `$path_str` is not allowed by the constrained action's `appliesTo`",
-        })
+        .Direct => {
+            if !lnt_idx_in_list(allowed, target_idx) {
+                let path_str = if scope_path_opt is .Some(p) { lnt_format_path(p) } else { "" }
+                findings.push(LintFinding {
+                    severity: .Error,
+                    code,
+                    policy_index,
+                    span,
+                    message: "$role type `$path_str` is not allowed by the constrained action's `appliesTo`",
+                })
+            }
+        }
     }
 }
 
@@ -682,15 +705,15 @@ pub fn validate_policies(set: PolicySet, schema: Schema) -> Vec<LintFinding> {
 
             if has_applies_to {
                 match pol.principal {
-                    .Eq(.Entity(uid)) => lnt_check_compat(schema, true, p_idx, false, .Some(uid.entity_type), .None, allowed_principals, mut bfs_queue, idx, pol.span, mut findings)
-                    .Is(path) | .IsIn { entity_type: path, .. } => lnt_check_compat(schema, true, p_idx, false, .Some(path), .None, allowed_principals, mut bfs_queue, idx, pol.span, mut findings)
-                    .In(.Entity(uid)) => lnt_check_compat(schema, true, p_idx, true, .None, .Some(uid), allowed_principals, mut bfs_queue, idx, pol.span, mut findings)
+                    .Eq(.Entity(uid)) => lnt_check_compat(schema, .Principal, p_idx, .Direct, .Some(uid.entity_type), .None, allowed_principals, mut bfs_queue, idx, pol.span, mut findings)
+                    .Is(path) | .IsIn { entity_type: path, .. } => lnt_check_compat(schema, .Principal, p_idx, .Direct, .Some(path), .None, allowed_principals, mut bfs_queue, idx, pol.span, mut findings)
+                    .In(.Entity(uid)) => lnt_check_compat(schema, .Principal, p_idx, .InEntity, .None, .Some(uid), allowed_principals, mut bfs_queue, idx, pol.span, mut findings)
                     .Any | .Eq(.Slot(_)) | .In(.Slot(_)) => {}
                 }
                 match pol.resource {
-                    .Eq(.Entity(uid)) => lnt_check_compat(schema, false, r_idx, false, .Some(uid.entity_type), .None, allowed_resources, mut bfs_queue, idx, pol.span, mut findings)
-                    .Is(path) | .IsIn { entity_type: path, .. } => lnt_check_compat(schema, false, r_idx, false, .Some(path), .None, allowed_resources, mut bfs_queue, idx, pol.span, mut findings)
-                    .In(.Entity(uid)) => lnt_check_compat(schema, false, r_idx, true, .None, .Some(uid), allowed_resources, mut bfs_queue, idx, pol.span, mut findings)
+                    .Eq(.Entity(uid)) => lnt_check_compat(schema, .Resource, r_idx, .Direct, .Some(uid.entity_type), .None, allowed_resources, mut bfs_queue, idx, pol.span, mut findings)
+                    .Is(path) | .IsIn { entity_type: path, .. } => lnt_check_compat(schema, .Resource, r_idx, .Direct, .Some(path), .None, allowed_resources, mut bfs_queue, idx, pol.span, mut findings)
+                    .In(.Entity(uid)) => lnt_check_compat(schema, .Resource, r_idx, .InEntity, .None, .Some(uid), allowed_resources, mut bfs_queue, idx, pol.span, mut findings)
                     .Any | .Eq(.Slot(_)) | .In(.Slot(_)) => {}
                 }
             }

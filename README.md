@@ -7,7 +7,7 @@ A pure-Blood, zero-capability (`caps: []`) [Cedar 4.x](https://www.cedarpolicy.c
 | Resource | Purpose |
 | --- | --- |
 | [`llms.txt`](llms.txt) | Machine-readable index of packages, CLI commands, MCP tools, and public APIs |
-| [`AGENTS.md`](AGENTS.md) | Repo build/test commands, capability invariants, and Blood v0.0.23 coding rules |
+| [`AGENTS.md`](AGENTS.md) | Repo build/test commands, capability invariants, and Blood v0.0.30 coding rules |
 | [`skills/cedar-blood/SKILL.md`](skills/cedar-blood/SKILL.md) | Executable agent skill: safe policy-edit loop, CLI `--json` contract, MCP tools, Cedar gotchas |
 | [`docs/agent-guide.md`](docs/agent-guide.md) | Step-by-step autonomous playbook: exit-code branching, MCP JSON-RPC, regression gates, embedding |
 | [`docs/architecture.md`](docs/architecture.md) | Capability isolation model, module pipeline, evaluation semantics, and WASM/C-ABI conventions |

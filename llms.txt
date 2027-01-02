@@ -2,12 +2,12 @@
 
 > Pure-Blood implementation of the Cedar 4.x policy and authorization language with a zero-capability core (`pkg/cedar`, `caps: []`), agent-first CLI (`cedar-cli` with universal `--json`, actionable `fix_hint`s, and deterministic exit codes `0`–`4`), stdio MCP server (`cedar-mcp`), freestanding zero-import WebAssembly (`cedar.wasm`), and native C-ABI shared library (`cedar.ffi`).
 
-Capability boundaries are enforced statically by the Blood compiler (`toolchain: "0.0.23"`): `pkg/cedar`, `apps/cedar-wasm`, and `pkg/cedar-ffi` have `caps: []`; `apps/cedar-mcp` has `caps: [.Stdio]`; `apps/cedar-cli` has `caps: [.Fs, .Env, .Stdio]`.
+Capability boundaries are enforced statically by the Blood compiler (`toolchain: "0.0.30"`): `pkg/cedar`, `apps/cedar-wasm`, and `pkg/cedar-ffi` have `caps: []`; `apps/cedar-mcp` has `caps: [.Stdio]`; `apps/cedar-cli` has `caps: [.Fs, .Env, .Stdio]`.
 
 ## Docs
 
 - [README.md](README.md): Project overview, agent quick-links, capability table, and build/test commands.
-- [AGENTS.md](AGENTS.md): Repository rules for coding agents (capability ceilings, Blood v0.0.23 conventions, inner loop & finish gate, architectural invariants).
+- [AGENTS.md](AGENTS.md): Repository rules for coding agents (capability ceilings, Blood v0.0.30 conventions, inner loop & finish gate, architectural invariants).
 - [skills/cedar-blood/SKILL.md](skills/cedar-blood/SKILL.md): Installable Agent Skill for editing, validating, diffing, verifying, and embedding Cedar policies with `cedar-blood`.
 - [docs/agent-guide.md](docs/agent-guide.md): End-to-end agent workflows (safe policy-edit loop, `cedar-mcp` JSON-RPC integration, formal regression gating, partial evaluation, and Blood/WASM/Python ctypes embedding).
 - [docs/architecture.md](docs/architecture.md): Capability isolation diagram, module map, Cedar evaluation & partial-eval semantics, WASM/C-ABI calling conventions, and testing strategy.
@@ -15,7 +15,7 @@ Capability boundaries are enforced statically by the Blood compiler (`toolchain:
 
 ## Packages & Targets
 
-- [workspace.blood](workspace.blood): Blood workspace manifest (toolchain `0.0.23`).
+- [workspace.blood](workspace.blood): Blood workspace manifest (toolchain `0.0.30`).
 - [pkg/cedar/package.blood](pkg/cedar/package.blood): Core Cedar library (`cedar`, `caps: []`, zero FFI, zero external deps).
 - [apps/cedar-cli/main.blood](apps/cedar-cli/main.blood): Native CLI (`cedar.cli`, `caps: [.Fs, .Env, .Stdio]`) supporting `check`, `eval`, `diff`, `partial`, `verify`, `fmt`, `schema`, `ast` with `--json` and `-` stdin.
 - [apps/cedar-mcp/main.blood](apps/cedar-mcp/main.blood): Stdio JSON-RPC 2.0 / MCP server (`cedar.mcp`, `caps: [.Stdio]`, `cedar-blood-mcp` `0.1.0`).

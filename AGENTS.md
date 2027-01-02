@@ -21,7 +21,7 @@ Hard capability rules:
 
 ## Commands (Inner Loop & Finish Gate)
 
-Toolchain: Blood `0.0.23` (`workspace.blood`). Use `--db <dir>` if running multiple Blood commands concurrently to avoid store lock contention.
+Toolchain: Blood `0.0.30` (`workspace.blood`). Use `--db <dir>` if running multiple Blood commands concurrently to avoid store lock contention.
 
 - **Inner loop** (fast, runs only targeted test file + reachable code):
   ```sh
@@ -32,7 +32,7 @@ Toolchain: Blood `0.0.23` (`workspace.blood`). Use `--db <dir>` if running multi
   ```sh
   blood check
   blood lint
-  blood test --engine vm
+  blood test
   ```
 - **Build targets** (verify when touching apps, FFI, or public APIs):
   ```sh
@@ -48,14 +48,14 @@ Toolchain: Blood `0.0.23` (`workspace.blood`). Use `--db <dir>` if running multi
   blood show --docs cedar.<Symbol>
   ```
 
-## Blood v0.0.23 Coding Conventions
+## Blood v0.0.30 Coding Conventions
 
 - **Visibility:** Mark every top-level declaration and struct field `pub` or `priv` (never bare).
-- **Mutability:** Write `let x: u64 = 0`; `x += 1` — **no `let mut`**. Pass `mut x` or `move x` explicitly at function call sites (method receiver `mut` is automatic).
+- **Mutability:** Write `let x: u64 = 0`; `x += 1` — **no `let mut`**. Pass `mut x` or `move x` explicitly at function call sites (method receiver `mut` is automatic). Do not rebind a borrowed local while an inline slot borrow derived from it is still live, and `.clone()` values taken from borrows when an owned value is required.
 - **Comments:** `//` and `///` only — **`/* */` block comments are rejected by the parser**.
 - **Derives:** **Never put `Clone` in `@derive(...)`** (`.clone()` is built in for cloneable types). Use `@derive(Copy, Eq, Ord, Hash, Show)` for copy enums/small structs and `@derive(Eq, Show)` for owning structs/enums.
 - **Unique `priv fn` names in `namespace cedar`:** All files in `pkg/cedar/` share `namespace cedar`, so `priv fn` names collide across files. Prefix file-private helpers by module (`ev_*` in `eval.blood`, `pe_*` in `partial.blood`, `lnt_*` in `lint.blood`, `jsn_*` in `json.blood`, `an_*` in `analyze.blood`, `ent_*` in `entity.blood`).
-- **Lexicon lint (`blood-lint.json`):** `{"lexicon": true}` is enabled. Follow Blood naming rules (no package-name stutter, `Error`/`*Error`, `as_`/`to_`/`into_`/`from_*`) and pass `blood lint` with zero errors.
+- **Lexicon & style lint (`blood-lint.json`):** `{"lexicon": true}` is enabled. Follow Blood naming rules (no package-name stutter, `Error`/`*Error`, `as_`/`to_`/`into_`/`from_*`), avoid multiple `bool` parameters on a function (group into a named enum or struct to satisfy `lint[bool_param_flag]`), and pass `blood lint` with zero findings.
 - **Error & option handling:** Use `fails { E }` after `-> T`, propagate with `?`, handle with `catch { E { .. } => ... }` or `??`, and use `.Some(v)` / `.None` / `if x is .Some(v)` / `let .Some(v) = x else { ... }`.
 - **No trailing semicolons** on statements. Use `s.len()` / `v.len()` (methods, not fields).
 

@@ -74,7 +74,7 @@ test "mcp initialize handshake" {
     assert test_obj_field(caps, "tools") is .Some(_)
     let .Some(info) = test_obj_field(result, "serverInfo") else { assert false; return }
     assert test_str_field(info, "name") == .Some("cedar-blood-mcp")
-    assert test_str_field(info, "version") == .Some("0.1.0")
+    assert test_str_field(info, "version") == .Some("0.2.0")
 }
 
 test "mcp notifications/initialized returns no response" {

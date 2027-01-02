@@ -18,7 +18,7 @@ Capability boundaries are enforced statically by the Blood compiler (`toolchain:
 - [workspace.blood](workspace.blood): Blood workspace manifest (toolchain `0.0.30`).
 - [pkg/cedar/package.blood](pkg/cedar/package.blood): Core Cedar library (`cedar`, `caps: []`, zero FFI, zero external deps).
 - [apps/cedar-cli/main.blood](apps/cedar-cli/main.blood): Native CLI (`cedar.cli`, `caps: [.Fs, .Env, .Stdio]`) supporting `check`, `eval`, `diff`, `partial`, `verify`, `fmt`, `schema`, `ast` with `--json` and `-` stdin.
-- [apps/cedar-mcp/main.blood](apps/cedar-mcp/main.blood): Stdio JSON-RPC 2.0 / MCP server (`cedar.mcp`, `caps: [.Stdio]`, `cedar-blood-mcp` `0.1.0`).
+- [apps/cedar-mcp/main.blood](apps/cedar-mcp/main.blood): Stdio JSON-RPC 2.0 / MCP server (`cedar.mcp`, `caps: [.Stdio]`, `cedar-blood-mcp` `0.2.0`).
 - [apps/cedar-wasm/main.blood](apps/cedar-wasm/main.blood): Freestanding `wasm32-unknown-unknown` `cdylib` (`cedar.wasm`, `caps: []`, 0 host imports).
 - [pkg/cedar-ffi/main.blood](pkg/cedar-ffi/main.blood): Native C-ABI shared library (`cedar.ffi`, `caps: []`, `--emit-header`).
 - [web/index.html](web/index.html): Zero-dependency interactive browser playground backed by `web/cedar.wasm`.
@@ -44,7 +44,8 @@ Capability boundaries are enforced statically by the Blood compiler (`toolchain:
 - [pkg/cedar/decimal.blood](pkg/cedar/decimal.blood): Pure-Blood 4-decimal fixed-point `Decimal` extension (`decimal(...)`).
 - [pkg/cedar/eval.blood](pkg/cedar/eval.blood): Default-deny / forbid-overrides-permit evaluator (`authorize`, `eval_expr`, `AuthResponse`, `PolicyTrace`, `EvalError`).
 - [pkg/cedar/json.blood](pkg/cedar/json.blood): Cedar JSON loader (`parse_entities_json`, `parse_request_json`, `parse_entity_uid_str`) and response formatters (`format_response_json`, `format_response_explain`).
-- [pkg/cedar/schema.blood](pkg/cedar/schema.blood): `.cedarschema` parser (`parse_schema`, `Schema`).
+- [pkg/cedar/schema.blood](pkg/cedar/schema.blood): Cedar schema parser (`parse_schema`, `Schema`) auto-detecting `.cedarschema` and `.cedarschema.json`.
+- [pkg/cedar/schema_json_format.blood](pkg/cedar/schema_json_format.blood): Cedar 4.x JSON Schema Format (`.cedarschema.json`) parser (`parse_schema_json`, `SchemaError`).
 - [pkg/cedar/schema_json.blood](pkg/cedar/schema_json.blood): Schema-guided Cedar JSON loaders (`parse_entities_json_with_schema`, `parse_request_json_with_schema`).
 - [pkg/cedar/validate.blood](pkg/cedar/validate.blood): Strict pre-evaluation schema validation for entities and requests (`validate_entities`, `validate_request`, `validate_eval_json`, `ValidationFinding`, `ValidationCode`, `ValidationOutcome`).
 - [pkg/cedar/lint.blood](pkg/cedar/lint.blood): Static linter (`lint_policies`) and schema validator (`validate_policies`) with 9 `LintCode` diagnostics.
@@ -60,31 +61,31 @@ Capability boundaries are enforced statically by the Blood compiler (`toolchain:
 ```text
 cedar-cli check   <file.cedar|-> [--schema <file.cedarschema>] [--json]
 cedar-cli eval    <file.cedar|-> --entities <ent.json> --request <req.json> [--schema <s.cedarschema>] [--strict] [--links <links.json>] [--explain|--json]
-cedar-cli diff    <old.cedar> <new.cedar> --entities <ent.json> --action <Uid> [--action ...] [--json]
-cedar-cli partial <file.cedar|-> --entities <ent.json> [--principal <Uid>] [--action <Uid>] [--resource <Uid>] [--json]
-cedar-cli verify  <file.cedar|-> --entities <ent.json> --action <Uid> [--action ...] (--never-allow|--must-allow) [--principal-type <Path>] [--principal <Uid>] [--resource-type <Path>] [--resource <Uid>] [--json]
+cedar-cli diff    <old.cedar> <new.cedar> --entities <ent.json> --action <Uid> [--action ...] [--schema <s.cedarschema>] [--strict] [--json]
+cedar-cli partial <file.cedar|-> --entities <ent.json> [--principal <Uid>] [--action <Uid>] [--resource <Uid>] [--schema <s.cedarschema>] [--strict] [--json]
+cedar-cli verify  <file.cedar|-> --entities <ent.json> --action <Uid> [--action ...] (--never-allow|--must-allow) [--principal-type <Path>] [--principal <Uid>] [--resource-type <Path>] [--resource <Uid>] [--schema <s.cedarschema>] [--strict] [--json]
 cedar-cli fmt     <file.cedar|-> [--check] [--json]
 cedar-cli schema  <file.cedarschema|-> [--json]
 cedar-cli ast     <file.cedar|-> [--json]
 ```
 
 Exit codes: `0` ok/Allow/Proved/no-escalation/formatted; `1` parse/schema/strict-validation/lint-error/JSON/I/O error; `2` CLI usage error (including `--strict` without `--schema`); `3` `eval` Deny; `4` `diff` escalation (`newly_allowed_count > 0`) / `verify` Violated / `fmt --check` dirty.
-Note: `eval --schema` alone performs schema-guided JSON decoding and injects schema action hierarchies; add `--strict` to validate required context fields, closed entity/record/context shapes, types, parents, tags, enum IDs, and action applicability before evaluation (fails with exit `1` and `error.kind == "ValidationError"` + `error.findings[]`, with no `decision` field).
+Note: Every schema-accepting command auto-detects `.cedarschema` and Cedar 4.x JSON Schema Format (`.cedarschema.json`). In `eval`, `partial`, `diff`, and `verify`, `--schema` alone performs schema-guided JSON decoding and injects schema action hierarchies; add `--strict` to validate required entity/record/context fields, closed shapes, types, parents, tags, enum IDs, and action/filter applicability before running (fails with exit `1` and `error.kind == "ValidationError"` + `error.findings[]`, with no policy result).
 JSON fields: `check` (`policy_count`, `schema_validated`, `error_count`, `warning_count`, `findings[].fix_hint`), `eval` (`decision`, `determining_policies`, `errors`, `traces`), `diff` (`status`, `total_checked`, `unchanged_allow`, `unchanged_deny`, `newly_allowed_count`, `newly_denied_count`, `newly_allowed`, `newly_denied`), `partial` (`decision`, `satisfied_permits`, `satisfied_forbids`, `residual_count`, `residual_cedar`, `errors`), `verify` (`property`, `verdict`, `checked`, `counterexample`, `determining_policies`), `fmt` (`changed`, `formatted`), `schema` (`namespaces`, `entity_types`, `actions`, `common_types`), `ast` (`policy_count`, `ast`), error (`error: { kind, message, fix_hint, [line, col, start, end], [findings] }`).
 
 ### MCP Server (`cedar-mcp`, stdio JSON-RPC 2.0, `protocolVersion: "2024-11-05"`)
 
 - `cedar_fmt(policy)` -> canonical Cedar text
-- `cedar_check(policy, [schema])` -> lint/schema findings + summary
-- `cedar_eval(policy, entities, request, [format: "explain"|"json"])` -> decision trace or JSON
+- `cedar_check(policy, [schema])` -> lint/schema findings + summary (accepts `.cedarschema` or `.cedarschema.json`)
+- `cedar_eval(policy, entities, request, [schema], [strict: bool], [links], [format: "explain"|"json"])` -> decision trace or JSON (or structured `ValidationError` JSON when `strict: true` fails)
 - `cedar_partial_eval(policy, entities, [principal], [action], [resource])` -> `ALLOW|DENY|RESIDUAL` + residual Cedar
 - `cedar_diff(old_policy, new_policy, entities, actions: string[])` -> exhaustive diff report
 
 ### WASM (`cedar.wasm`) & C-ABI (`cedar.ffi`)
 
 All exports take `(ptr, len)` byte slices and caller-owned `(out_ptr, out_cap) -> i32`: `>= 0` bytes written, `-1` buffer too small, `< -1` `-len` error diagnostic written.
-- WASM (`0` imports + `memory`, `blood_alloc`, `blood_free`): `cedar_fmt`, `cedar_check`, `cedar_ast`, `cedar_eval`.
-- C-ABI (`cedar_ffi.h` + `blood_last_trap_code`, `blood_last_trap_msg`, `blood_thread_enter`, `blood_thread_leave`): `cedar_ffi_version`, `cedar_ffi_fmt`, `cedar_ffi_check`, `cedar_ffi_eval_explain`, `cedar_ffi_eval_json`.
+- WASM (`0` imports + `memory`, `blood_alloc`, `blood_free`): `cedar_fmt`, `cedar_check`, `cedar_ast`, `cedar_eval`, `cedar_eval_strict`.
+- C-ABI (`cedar_ffi.h` + `blood_last_trap_code`, `blood_last_trap_msg`, `blood_thread_enter`, `blood_thread_leave`): `cedar_ffi_version`, `cedar_ffi_fmt`, `cedar_ffi_check`, `cedar_ffi_eval_explain`, `cedar_ffi_eval_json`, `cedar_ffi_eval_strict_json`.
 
 ### Core `pkg/cedar` Public API (`caps: []`)
 
@@ -96,7 +97,7 @@ eval_expr(Expr, EntityStore, Request)->Value [fails EvalError] | authorize(Polic
 parse_entities_json(str)->EntityStore | parse_request_json(str)->Request | parse_entity_uid_str(str)->EntityUid [fails JsonError]
 format_response_json(AuthResponse)->str | format_response_explain(PolicySet, AuthResponse)->str
 IpAddr.{parse, to_canonical, is_ipv4, is_ipv6, is_loopback, is_multicast, is_in_range} | Decimal.{parse, to_canonical, less_than, less_than_or_equal, greater_than, greater_than_or_equal}
-parse_schema(str)->Schema [fails ParseError] | Schema.{has_entity_type(Path), has_action(EntityUid)}
+parse_schema(str)->Schema [fails ParseError] (auto-detects .cedarschema & .cedarschema.json) | parse_schema_json(str)->Schema [fails SchemaError] | Schema.{has_entity_type(Path), has_action(EntityUid)}
 lint_policies(PolicySet)->Vec<LintFinding> | validate_policies(PolicySet, Schema)->Vec<LintFinding>
 validate_entities(EntityStore, Schema)->Vec<ValidationFinding> | validate_request(Request, Schema)->Vec<ValidationFinding> | validate_eval_json(str, str, Schema)->ValidationOutcome [fails JsonError]
 partial_eval_expr(Expr, EntityStore, PartialRequest)->PartialValue [fails EvalError] | partial_eval_policy(Policy, EntityStore, PartialRequest)->PartialPolicyOutcome | partial_authorize(PolicySet, EntityStore, PartialRequest)->PartialResponse | value_to_expr(Value)->Option<Expr>

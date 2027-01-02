@@ -198,7 +198,24 @@ jobs:
             assert.equal(evalRes.ok, true, `cedar_eval failed: ${evalRes.text}`);
             assert.match(evalRes.text, /Decision: ALLOW/);
 
-            console.log("WASM smoke tests passed (cedar_fmt, cedar_check, cedar_eval).");
+            const strictOk = callWasm("cedar_eval_strict", [pol, schema, entities, request]);
+            assert.equal(strictOk.ok, true, `cedar_eval_strict failed: ${strictOk.text}`);
+            assert.match(strictOk.text, /Decision: ALLOW/);
+
+            const badReq = JSON.stringify({
+              principal: { type: "PhotoFlash::User", id: "alice" },
+              action: { type: "PhotoFlash::Action", id: "viewPhoto" },
+              resource: { type: "PhotoFlash::Photo", id: "sunset.jpg" },
+              context: {}
+            });
+            const strictFail = callWasm("cedar_eval_strict", [pol, schema, entities, badReq]);
+            assert.equal(strictFail.ok, false, `expected cedar_eval_strict to reject missing context`);
+            const strictErr = JSON.parse(strictFail.text);
+            assert.equal(strictErr.ok, false);
+            assert.equal(strictErr.error.kind, "ValidationError");
+            assert.ok(Array.isArray(strictErr.error.findings) && strictErr.error.findings.length > 0);
+
+            console.log("WASM smoke tests passed (cedar_fmt, cedar_check, cedar_eval, cedar_eval_strict).");
           })().catch((err) => {
             console.error(err);
             process.exit(1);

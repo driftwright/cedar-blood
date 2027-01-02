@@ -91,9 +91,9 @@ flowchart LR
 | --- | --- | --- |
 | **Syntax, AST & Formatter** | `token.blood`, `error.blood`, `lexer.blood`, `parser.blood`, `ast.blood`, `format.blood`, `template.blood` | Full Cedar 4.x lexing and recursive-descent parsing with byte spans and `line_col` diagnostics; annotations (`@id`, `@advice`, etc.), `permit`/`forbid`, `==`/`in`/`is`/`is ... in` scopes, template slots (`?principal`, `?resource`) & linking, `when`/`unless` clauses, `has`/`like`/`is`, sets, records, and canonical formatting. |
 | **Evaluator, Extensions & JSON** | `value.blood`, `entity.blood`, `ipaddr.blood`, `decimal.blood`, `datetime.blood`, `eval.blood`, `json.blood`, `schema_json.blood` | Runtime `Value` representation, cycle-safe `EntityStore` (`is_in`, entity `tags`, `hasTag`/`getTag`, schema action hierarchies), pure-Blood `ipaddr`, `decimal`, `datetime`, and `duration` extensions, polynomial-time `like` wildcard matching, overflow-checked `i64` arithmetic, schema-less & schema-guided Cedar JSON loaders, and explainable `PolicyTrace` + JSON response formatting. |
-| **Schema Parser & Static Validator** | `schema.blood`, `lint.blood` | Human-readable `.cedarschema` parser (namespaces, `type` aliases, `entity` declarations and parent hierarchies, `action` declarations and `appliesTo` principal/resource/context shapes) and static linter/validator emitting structured `LintFinding` diagnostics (`UnknownEntityType`, `UnknownAction`, `IncompatiblePrincipal`, `IncompatibleResource`, `EmptyActionSet`, `AlwaysFalseCondition`, `AlwaysTrueUnless`, `DuplicatePolicyId`, `UnboundTemplateSlot`). |
+| **Schema Parser & Static Validator** | `schema.blood`, `schema_json_format.blood`, `validate.blood`, `lint.blood` | Human-readable `.cedarschema` and Cedar 4.x JSON Schema Format (`.cedarschema.json`) parsers (auto-detected by `parse_schema`), strict pre-evaluation entity/request validator (`validate_entities`, `validate_request`, `validate_eval_json`), and static linter/validator emitting structured `LintFinding` diagnostics (`UnknownEntityType`, `UnknownAction`, `IncompatiblePrincipal`, `IncompatibleResource`, `EmptyActionSet`, `AlwaysFalseCondition`, `AlwaysTrueUnless`, `DuplicatePolicyId`, `UnboundTemplateSlot`). |
 | **Partial Evaluation & Policy Analyzer** | `partial.blood`, `analyze.blood` | Error-sound partial evaluation (`PartialRequest`, `PartialValue`, `partial_eval_expr`, `partial_authorize`, `value_to_expr`) emitting simplified residual Cedar policies; exhaustive finite-domain analyzer (`AnalysisDomain`, `RequestFilter`, `verify_never_allow`, `verify_must_allow`, `find_shadowed_permits`, `diff_policy_sets`, `PolicyDiffReport`). |
-| **Freestanding WASM & Playground** | `apps/cedar-wasm`, `web/index.html` | Zero-import `wasm32-unknown-unknown` cdylib exporting `cedar_fmt`, `cedar_check`, `cedar_ast`, and `cedar_eval`, backing the zero-dependency interactive browser playground deployed to GitHub Pages. |
+| **Freestanding WASM & Playground** | `apps/cedar-wasm`, `web/index.html` | Zero-import `wasm32-unknown-unknown` cdylib exporting `cedar_fmt`, `cedar_check`, `cedar_ast`, `cedar_eval`, and `cedar_eval_strict`, backing the zero-dependency interactive browser playground deployed to GitHub Pages. |
 | **CLI, MCP & C-ABI Targets** | `apps/cedar-cli`, `pkg/cedar-ffi`, `apps/cedar-mcp` | Agent-first native CLI (`check`, `eval`, `diff`, `partial`, `verify`, `fmt`, `ast`, `schema`), C-ABI shared library (`cedar_ffi_*`) with generated C11 header (`cedar_ffi.h`), and stdio JSON-RPC 2.0 MCP server exposing Cedar tooling to AI agents. |
 
 ---
@@ -142,12 +142,14 @@ Blood compiles `[u8]` slice parameters at the WASM/C-ABI boundary as `(ptr, len)
      - `cedar_check(pol_ptr, pol_len, schema_ptr, schema_len, out_ptr, out_cap) -> i32`
      - `cedar_ast(src_ptr, src_len, out_ptr, out_cap) -> i32`
      - `cedar_eval(pol_ptr, pol_len, ent_ptr, ent_len, req_ptr, req_len, out_ptr, out_cap) -> i32`
+     - `cedar_eval_strict(pol_ptr, pol_len, schema_ptr, schema_len, ent_ptr, ent_len, req_ptr, req_len, out_ptr, out_cap) -> i32`
    - **C ABI (`cedar.ffi`):**
      - `cedar_ffi_version(out_ptr, out_cap) -> i32`
      - `cedar_ffi_fmt(src_ptr, src_len, out_ptr, out_cap) -> i32`
      - `cedar_ffi_check(pol_ptr, pol_len, schema_ptr, schema_len, out_ptr, out_cap) -> i32`
      - `cedar_ffi_eval_explain(pol_ptr, pol_len, ent_ptr, ent_len, req_ptr, req_len, out_ptr, out_cap) -> i32`
      - `cedar_ffi_eval_json(pol_ptr, pol_len, ent_ptr, ent_len, req_ptr, req_len, out_ptr, out_cap) -> i32`
+     - `cedar_ffi_eval_strict_json(pol_ptr, pol_len, schema_ptr, schema_len, ent_ptr, ent_len, req_ptr, req_len, out_ptr, out_cap) -> i32`
 4. **Decode result & free buffers:** Copy output bytes out of linear/native memory before freeing; in WASM, release the output buffer and every non-zero input buffer with `blood_free(ptr, size)` inside a `finally` block.
 
 ### Return-Code (`i32`) Contract

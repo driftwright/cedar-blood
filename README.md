@@ -24,8 +24,8 @@ Every package declares its exact OS capabilities in `package.blood`, enforced st
 
 | Package | Path | Capabilities (`caps`) | Role & Trust Boundary |
 | --- | --- | --- | --- |
-| `cedar` | `pkg/cedar` | `[]` | Pure-Blood Cedar 4.x core: lexer, parser, AST, formatter, evaluator, `ipaddr`/`decimal`/`datetime`/`duration` extensions, entity `tags` (`hasTag`/`getTag`), template linking, schema-guided JSON loader, `.cedarschema` validator/linter, partial evaluator, finite-domain analyzer. Zero FFI, zero `unsafe`, zero external deps. |
-| `cedar.wasm` | `apps/cedar-wasm` | `[]` | Freestanding `wasm32-unknown-unknown` `cdylib` with **zero host imports** (**87.5 KiB gzipped** / **231.9 KiB raw** with `--opt z --lto full`), live at [driftwright.github.io/cedar-blood](https://driftwright.github.io/cedar-blood/). |
+| `cedar` | `pkg/cedar` | `[]` | Pure-Blood Cedar 4.x core: lexer, parser, AST, formatter, evaluator, `ipaddr`/`decimal`/`datetime`/`duration` extensions, entity `tags` (`hasTag`/`getTag`), template linking, schema-guided JSON loader, `.cedarschema` & Cedar 4.x JSON schema (`.cedarschema.json`) parser/validator/linter, partial evaluator, finite-domain analyzer. Zero FFI, zero `unsafe`, zero external deps. |
+| `cedar.wasm` | `apps/cedar-wasm` | `[]` | Freestanding `wasm32-unknown-unknown` `cdylib` with **zero host imports** (**115.1 KiB gzipped** / **324.9 KiB raw** with `--opt z --lto full`), live at [driftwright.github.io/cedar-blood](https://driftwright.github.io/cedar-blood/). |
 | `cedar.ffi` | `pkg/cedar-ffi` | `[]` | Native C-ABI shared library (`.dll` / `.so` / `.dylib`) + auto-generated C11 header (`cedar_ffi.h`). |
 | `cedar.mcp` | `apps/cedar-mcp` | `[.Stdio]` | Stdio JSON-RPC 2.0 MCP server (`cedar-blood-mcp`). Cannot access filesystem, network, or env vars. |
 | `cedar.cli` | `apps/cedar-cli` | `[.Fs, .Env, .Stdio]` | Agent-first native CLI with universal `--json`, stdin (`-`), `fix_hint` diagnostics, and deterministic exit codes `0`–`4`. |
@@ -42,7 +42,7 @@ Line-delimited JSON-RPC 2.0 server (`protocolVersion: "2024-11-05"`, `serverInfo
 | --- | --- | --- | --- |
 | `cedar_fmt` | `policy` | — | Format a Cedar policy set into canonical Cedar syntax |
 | `cedar_check` | `policy` | `schema` | Parse, statically lint, and optionally schema-validate policies |
-| `cedar_eval` | `policy`, `entities`, `request` | `schema`, `links`, `format` (`"explain"` \| `"json"`) | Evaluate an authorization request (with optional schema-guided JSON & template links) |
+| `cedar_eval` | `policy`, `entities`, `request` | `schema`, `strict` (`bool`), `links`, `format` (`"explain"` \| `"json"`) | Evaluate an authorization request (with optional schema-guided JSON, strict pre-evaluation schema validation, & template links) |
 | `cedar_partial_eval` | `policy`, `entities` | `principal`, `action`, `resource` | Partially evaluate with unknown request fields; emits decision or residual Cedar |
 | `cedar_diff` | `old_policy`, `new_policy`, `entities`, `actions` | — | Exhaustively diff two policy sets for privilege escalations and revocations |
 
@@ -69,23 +69,24 @@ See [`docs/agent-guide.md#2-mcp-server-integration-cedar-mcp`](docs/agent-guide.
 | --- | --- | --- |
 | `check` | `cedar-cli check <file.cedar \| -> [--schema <file.cedarschema>] [--json]` | `policy_count`, `schema_validated`, `error_count`, `warning_count`, `findings[]` (`severity`, `code`, `policy_index`, `line`, `col`, `start`, `end`, `message`, `fix_hint`) |
 | `eval` | `cedar-cli eval <file.cedar \| -> --entities <e.json> --request <r.json> [--schema <s.cedarschema>] [--strict] [--links <links.json>] [--explain \| --json]` | `decision` (`"Allow"`\|`"Deny"`), `determining_policies`, `errors[]`, `traces[]` (or `error.kind == "ValidationError"` + `error.findings[]` on `--strict` failure) |
-| `diff` | `cedar-cli diff <old.cedar> <new.cedar> --entities <e.json> --action <Uid> [--action ...] [--json]` | `status` (`"equivalent"`\|`"more_restrictive"`\|`"regression"`\|`"changed"`), `total_checked`, `unchanged_allow`, `unchanged_deny`, `newly_allowed_count`, `newly_denied_count`, `newly_allowed[]`, `newly_denied[]` |
-| `partial` | `cedar-cli partial <file.cedar \| -> --entities <e.json> [--principal <Uid>] [--action <Uid>] [--resource <Uid>] [--json]` | `decision` (`"Allow"`\|`"Deny"`\|`"Residual"`), `satisfied_permits`, `satisfied_forbids`, `residual_count`, `residual_cedar`, `errors[]` |
-| `verify` | `cedar-cli verify <file.cedar \| -> --entities <e.json> --action <Uid> [--action ...] (--never-allow \| --must-allow) [--principal-type <Path>] [--principal <Uid>] [--resource-type <Path>] [--resource <Uid>] [--json]` | `property` (`"never_allow"`\|`"must_allow"`), `verdict` (`"Proved"`\|`"Violated"`), `checked`, `counterexample`, `determining_policies` |
+| `diff` | `cedar-cli diff <old.cedar> <new.cedar> --entities <e.json> --action <Uid> [--action ...] [--schema <s.cedarschema>] [--strict] [--json]` | `status` (`"equivalent"`\|`"more_restrictive"`\|`"regression"`\|`"changed"`), `total_checked`, `unchanged_allow`, `unchanged_deny`, `newly_allowed_count`, `newly_denied_count`, `newly_allowed[]`, `newly_denied[]` |
+| `partial` | `cedar-cli partial <file.cedar \| -> --entities <e.json> [--principal <Uid>] [--action <Uid>] [--resource <Uid>] [--schema <s.cedarschema>] [--strict] [--json]` | `decision` (`"Allow"`\|`"Deny"`\|`"Residual"`), `satisfied_permits`, `satisfied_forbids`, `residual_count`, `residual_cedar`, `errors[]` |
+| `verify` | `cedar-cli verify <file.cedar \| -> --entities <e.json> --action <Uid> [--action ...] (--never-allow \| --must-allow) [--principal-type <Path>] [--principal <Uid>] [--resource-type <Path>] [--resource <Uid>] [--schema <s.cedarschema>] [--strict] [--json]` | `property` (`"never_allow"`\|`"must_allow"`), `verdict` (`"Proved"`\|`"Violated"`), `checked`, `counterexample`, `determining_policies` |
 | `fmt` | `cedar-cli fmt <file.cedar \| -> [--check] [--json]` | `changed`, `formatted` |
 | `schema` | `cedar-cli schema <file.cedarschema \| -> [--json]` | `namespaces`, `entity_types`, `actions`, `common_types` |
 | `ast` | `cedar-cli ast <file.cedar \| -> [--json]` | `policy_count`, `ast` |
 
-**`eval --schema` vs `eval --schema --strict`:**
-- `--schema <s.cedarschema>` alone performs **schema-guided JSON decoding** (coercing implicit entity UIDs and extension strings like `ipaddr`/`decimal`/`datetime`/`duration`) and injects schema-declared action hierarchies; it does not reject missing or extra attributes before evaluation.
-- Adding `--strict` (requires `--schema`) validates **required context fields, closed entity/record/context shapes, recursive attribute/tag types, entity `memberOf` parent types, `enum` entity IDs, and action `appliesTo` applicability** before evaluation. Validation failures return exit code `1` with a structured `ValidationError` (`error.findings[]`) and no `decision` field, distinct from `Allow` (`0`) and `Deny` (`3`).
+**Schema formats (`.cedarschema` and `.cedarschema.json`) & `--schema` vs `--schema --strict`:**
+- Every schema-accepting command and API (`cedar-cli`, `cedar-mcp`, `cedar.wasm`, `cedar.ffi`, and `cedar.parse_schema`) automatically accepts both human-readable Cedar schemas (`.cedarschema`) and **Cedar 4.x JSON Schema Format** (`.cedarschema.json`), auto-detected by `parse_schema`.
+- In `eval`, `partial`, `diff`, and `verify`, `--schema <file>` alone performs **schema-guided JSON decoding** (coercing implicit entity UIDs and extension strings like `ipaddr`/`decimal`/`datetime`/`duration`) and injects schema-declared action hierarchies; it does not reject missing or extra attributes before running.
+- Adding `--strict` (requires `--schema`) validates **required entity/record/context fields, closed shapes, recursive attribute/tag types, entity `memberOf` parent types, `enum` entity IDs, and action/filter applicability** before running. Validation failures return exit code `1` with a structured `ValidationError` (`error.findings[]`) instead of a policy result, distinct from `Allow` (`0`), `Deny` (`3`), and gate failures (`4`).
 
 **Deterministic Exit Codes** (in `--json` mode, `ok` is always `exit_code == 0`):
 
 | Exit Code | Meaning | Triggered By |
 | --- | --- | --- |
 | `0` | Success | `check` (0 errors), `eval` (`Allow`), `diff` (`newly_allowed_count == 0`), `partial`, `verify` (`Proved`), `fmt` (formatted or `--check` clean), `schema`, `ast`, `--help` |
-| `1` | Input / validation error | Parse error, schema error, `eval --schema --strict` validation error (`ValidationError`), `check` (`error_count > 0`), invalid JSON input, file I/O or UTF-8 error |
+| `1` | Input / validation error | Parse error, schema error, `--schema --strict` validation error (`ValidationError`) in `eval`/`partial`/`diff`/`verify`, `check` (`error_count > 0`), invalid JSON input, file I/O or UTF-8 error |
 | `2` | Invalid CLI usage | Unknown command/flag, missing required args, `--strict` without `--schema`, invalid EntityUid/Path arg, missing or conflicting `--never-allow`/`--must-allow` |
 | `3` | Authorization `DENY` | `eval` returns `Deny` |
 | `4` | Policy gate failure | `diff` detects privilege escalation (`newly_allowed_count > 0`), `verify` returns `Violated`, or `fmt --check` finds unformatted input (`changed == true`) |
@@ -95,23 +96,24 @@ See [`docs/agent-guide.md#2-mcp-server-integration-cedar-mcp`](docs/agent-guide.
 Add directly to any Blood project:
 
 ```sh
-blood pkg add github:driftwright/cedar-blood@v0.1.0 --path pkg/cedar
+blood pkg add github:driftwright/cedar-blood@v0.2.0 --path pkg/cedar
 ```
 
-Import `Dep { name: "cedar", caps: [] }` in any Blood package for zero-capability parsing (`parse_policy_set`, `parse_schema`), formatting (`format_policy_set`), linting/validation (`lint_policies`, `validate_policies`), evaluation (`authorize`, `format_response_json`, `format_response_explain`), template linking (`link_policy_set`), partial evaluation (`partial_authorize`), and formal analysis (`verify_never_allow`, `verify_must_allow`, `find_shadowed_permits`, `diff_policy_sets`).
+Import `Dep { name: "cedar", caps: [] }` in any Blood package for zero-capability parsing (`parse_policy_set`, `parse_schema` — auto-detecting `.cedarschema` and `.cedarschema.json`, plus `parse_schema_json`), formatting (`format_policy_set`), linting/validation (`lint_policies`, `validate_policies`, `validate_entities`, `validate_request`, `validate_eval_json`), evaluation (`authorize`, `format_response_json`, `format_response_explain`), template linking (`link_policy_set`), partial evaluation (`partial_authorize`), and formal analysis (`verify_never_allow`, `verify_must_allow`, `find_shadowed_permits`, `diff_policy_sets`).
 
 ### 4. `cedar.wasm` — Freestanding WebAssembly (`caps: []`)
 
-Zero-import `wasm32-unknown-unknown` `cdylib` exporting `memory`, `blood_alloc`, `blood_free`, and four UTF-8 slice entrypoints (`i32`: `>= 0` bytes written, `-1` buffer too small, `< -1` negative error byte length):
+Zero-import `wasm32-unknown-unknown` `cdylib` exporting `memory`, `blood_alloc`, `blood_free`, and five UTF-8 slice entrypoints (`i32`: `>= 0` bytes written, `-1` buffer too small, `< -1` negative error byte length):
 
 | Export | Signature `(ptr, len, ..., out_ptr, out_cap) -> i32` | Purpose |
 | --- | --- | --- |
 | `cedar_fmt` | `(src, out)` | Canonical Cedar formatter |
-| `cedar_check` | `(pol, schema, out)` | Lint + optional schema validation |
+| `cedar_check` | `(pol, schema, out)` | Lint + optional schema validation (`.cedarschema` or `.cedarschema.json`) |
 | `cedar_ast` | `(src, out)` | Structured AST dump |
 | `cedar_eval` | `(pol, entities, request, out)` | Request evaluation with explainable trace |
+| `cedar_eval_strict` | `(pol, schema, entities, request, out)` | Strict pre-evaluation schema validation + explainable trace (returns structured `ValidationError` JSON on failure) |
 
-Powers the zero-dependency interactive browser playground in [`web/index.html`](web/index.html).
+Powers the zero-dependency interactive browser playground (with a **Strict Schema** toggle) in [`web/index.html`](web/index.html).
 
 ### 5. `cedar.ffi` — Native C-ABI Shared Library (`caps: []`)
 
@@ -119,11 +121,12 @@ Compiles to a standalone `.dll` / `.so` / `.dylib` with auto-generated C11 heade
 
 | Symbol | Purpose |
 | --- | --- |
-| `cedar_ffi_version(out, out_len)` | Library version string (`cedar-blood 0.1.0`) |
+| `cedar_ffi_version(out, out_len)` | Library version string (`cedar-blood 0.2.0`) |
 | `cedar_ffi_fmt(src, src_len, out, out_len)` | Canonical Cedar formatting |
-| `cedar_ffi_check(pol, pol_len, schema, schema_len, out, out_len)` | Linting + optional schema validation (`(NULL, 0)` for lint-only) |
+| `cedar_ffi_check(pol, pol_len, schema, schema_len, out, out_len)` | Linting + optional schema validation (`(NULL, 0)` for lint-only; accepts `.cedarschema` or `.cedarschema.json`) |
 | `cedar_ffi_eval_explain(pol, ..., entities, ..., req, ..., out, out_len)` | Human-readable decision + per-policy trace |
 | `cedar_ffi_eval_json(pol, ..., entities, ..., req, ..., out, out_len)` | Structured JSON decision, determining policies, errors, and traces |
+| `cedar_ffi_eval_strict_json(pol, ..., schema, ..., entities, ..., req, ..., out, out_len)` | Strict pre-evaluation schema validation + decision JSON (or structured `ValidationError` JSON on failure) |
 
 ---
 

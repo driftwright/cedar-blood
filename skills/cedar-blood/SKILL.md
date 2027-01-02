@@ -40,9 +40,9 @@ When `ok` is `false`, inspect `error.fix_hint` or `findings[].fix_hint`, patch t
 |---|---|
 | `check` | `cedar-cli check <file.cedar \| -> [--schema <file.cedarschema>] [--json]` |
 | `eval` | `cedar-cli eval <file.cedar \| -> --entities <ent.json> --request <req.json> [--schema <s.cedarschema>] [--strict] [--links <links.json>] [--explain \| --json]` |
-| `diff` | `cedar-cli diff <old.cedar> <new.cedar> --entities <ent.json> --action <Uid> [--action ...] [--json]` |
-| `partial` | `cedar-cli partial <file.cedar \| -> --entities <ent.json> [--principal <Uid>] [--action <Uid>] [--resource <Uid>] [--json]` |
-| `verify` | `cedar-cli verify <file.cedar \| -> --entities <ent.json> --action <Uid> [--action ...] (--never-allow \| --must-allow) [--principal-type <Path>] [--principal <Uid>] [--resource-type <Path>] [--resource <Uid>] [--json]` |
+| `diff` | `cedar-cli diff <old.cedar> <new.cedar> --entities <ent.json> --action <Uid> [--action ...] [--schema <s.cedarschema>] [--strict] [--json]` |
+| `partial` | `cedar-cli partial <file.cedar \| -> --entities <ent.json> [--principal <Uid>] [--action <Uid>] [--resource <Uid>] [--schema <s.cedarschema>] [--strict] [--json]` |
+| `verify` | `cedar-cli verify <file.cedar \| -> --entities <ent.json> --action <Uid> [--action ...] (--never-allow \| --must-allow) [--principal-type <Path>] [--principal <Uid>] [--resource-type <Path>] [--resource <Uid>] [--schema <s.cedarschema>] [--strict] [--json]` |
 | `fmt` | `cedar-cli fmt <file.cedar \| -> [--check] [--json]` |
 | `schema` | `cedar-cli schema <file.cedarschema \| -> [--json]` |
 | `ast` | `cedar-cli ast <file.cedar \| -> [--json]` |
@@ -52,7 +52,7 @@ When `ok` is `false`, inspect `error.fix_hint` or `findings[].fix_hint`, patch t
 | Exit | Meaning |
 |---|---|
 | `0` | Success (`check` 0 errors, `eval` `Allow`, `diff` `newly_allowed_count == 0`, `partial` ok, `verify` `Proved`, `fmt` ok/`--check` clean, `schema`/`ast` valid, `--help`) |
-| `1` | Parse, schema, `eval --schema --strict` validation error (`ValidationError`), lint-error (`check` `error_count > 0`), JSON input, or file I/O / UTF-8 error |
+| `1` | Parse, schema, `--schema --strict` validation error (`ValidationError` in `eval`/`partial`/`diff`/`verify`), lint-error (`check` `error_count > 0`), JSON input, or file I/O / UTF-8 error |
 | `2` | Invalid CLI usage (unknown command/flag, missing args, `--strict` without `--schema`, invalid UID/Path, missing/conflicting `--never-allow`/`--must-allow`) |
 | `3` | Authorization `Deny` (`eval`) |
 | `4` | Security regression (`diff` `newly_allowed_count > 0`), invariant `Violated` (`verify`), or unformatted policy (`fmt --check` with `changed: true`) |
@@ -72,19 +72,19 @@ Every `--json` response emits one compact JSON object on `stdout` with envelope:
 | `fmt` | `changed: bool`, `formatted: str` |
 | `schema` | `namespaces`, `entity_types`, `actions`, `common_types` |
 | `ast` | `policy_count`, `ast: str` |
-| *Error* | `error: { kind, message, fix_hint }` (parse errors add `line`, `col`, `start`, `end`; `ValidationError` from `eval --schema --strict` adds `findings: [{ code, target, path, message, fix_hint }]` with no `decision` field; non-parse `kind`: `ValidationError`\|`IoError`\|`Utf8Error`\|`JsonError`\|`UsageError`) |
+| *Error* | `error: { kind, message, fix_hint }` (parse errors add `line`, `col`, `start`, `end`; `ValidationError` from `--schema --strict` in `eval`/`partial`/`diff`/`verify` adds `findings: [{ code, target, path, message, fix_hint }]` with no policy result; non-parse `kind`: `ValidationError`\|`IoError`\|`Utf8Error`\|`JsonError`\|`UsageError`) |
 
-> **`eval --schema` vs `eval --schema --strict`:** `--schema` alone guides Cedar JSON decoding and loads schema action hierarchies. Add `--strict` to validate required context fields, closed entity/record/context shapes, recursive types, parent types, tags, enum IDs, and action applicability before evaluation (exits `1` with `ValidationError`, never `Allow`/`Deny`).
+> **Schema formats (`.cedarschema` & `.cedarschema.json`) and `--schema` vs `--schema --strict`:** Every schema-accepting command and API auto-detects both human-readable `.cedarschema` and Cedar 4.x JSON Schema Format (`.cedarschema.json`). In `eval`, `partial`, `diff`, and `verify`, `--schema` alone guides Cedar JSON decoding and loads schema action hierarchies. Add `--strict` to validate required entity/record/context fields, closed shapes, recursive types, parent types, tags, enum IDs, and action/filter applicability before running (exits `1` with `ValidationError`, never a policy decision/verdict).
 
 ## MCP Server (`cedar-mcp`)
 
-Build: `blood build cedar.mcp.main -o target/cedar-mcp`. Capabilities: `[.Stdio]` only (no filesystem, network, or env). Line-delimited JSON-RPC 2.0 (`protocolVersion`: `"2024-11-05"`, `serverInfo`: `{"name":"cedar-blood-mcp","version":"0.1.0"}`). Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`.
+Build: `blood build cedar.mcp.main -o target/cedar-mcp`. Capabilities: `[.Stdio]` only (no filesystem, network, or env). Line-delimited JSON-RPC 2.0 (`protocolVersion`: `"2024-11-05"`, `serverInfo`: `{"name":"cedar-blood-mcp","version":"0.2.0"}`). Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`.
 
 | Tool | Required args | Optional args | Output (`result.content[0].text`) |
 |---|---|---|---|
 | `cedar_fmt` | `policy` | — | Canonical formatted Cedar policy set |
-| `cedar_check` | `policy` | `schema` | Lint/schema findings + `ok:` / `failed:` summary (`isError: true` on errors) |
-| `cedar_eval` | `policy`, `entities`, `request` | `schema`, `links`, `format` (`"explain"` default \| `"json"`) | Human-readable trace or `format_response_json` JSON (supports schema-guided JSON & template links) |
+| `cedar_check` | `policy` | `schema` | Lint/schema findings + `ok:` / `failed:` summary (`isError: true` on errors; accepts `.cedarschema` or `.cedarschema.json`) |
+| `cedar_eval` | `policy`, `entities`, `request` | `schema`, `strict` (`bool`), `links`, `format` (`"explain"` default \| `"json"`) | Human-readable trace or `format_response_json` JSON (supports schema-guided JSON, strict pre-evaluation schema validation returning `ValidationError` JSON with `isError: true`, & template links) |
 | `cedar_partial_eval` | `policy`, `entities` | `principal`, `action`, `resource` (UID strings) | `Decision: ALLOW\|DENY\|RESIDUAL`, satisfied indices, errors, formatted residual policies |
 | `cedar_diff` | `old_policy`, `new_policy`, `entities`, `actions` (`string[]`) | — | Exhaustive diff report (`newly_allowed` / `newly_denied` / summary) |
 
@@ -122,7 +122,8 @@ Extensions:
   Decimal.parse(str)->Decimal fails { ExtError } | .to_canonical()->str | .less_than/.less_than_or_equal/.greater_than/.greater_than_or_equal(Decimal)->bool
 
 Schema, Validation & Lint:
-  parse_schema(str)->Schema fails { ParseError } | Schema.has_entity_type(Path)->bool | Schema.has_action(EntityUid)->bool
+  parse_schema(str)->Schema fails { ParseError } (auto-detects .cedarschema & .cedarschema.json) | parse_schema_json(str)->Schema fails { SchemaError }
+  Schema.has_entity_type(Path)->bool | Schema.has_action(EntityUid)->bool
   lint_policies(PolicySet)->Vec<LintFinding> | validate_policies(PolicySet,Schema)->Vec<LintFinding>
   validate_entities(EntityStore,Schema)->Vec<ValidationFinding> | validate_request(Request,Schema)->Vec<ValidationFinding>
   validate_eval_json(str,str,Schema)->ValidationOutcome fails { JsonError }
@@ -145,8 +146,8 @@ Both have `caps: []` and pass every byte slice as `(ptr, len)` followed by calle
 - **`rc < -1`**: error/validation failure (`-rc` UTF-8 diagnostic bytes written to `out[0..-rc]`).
 
 Exports:
-- **`apps/cedar-wasm`** (`0` host imports; also exports `memory`, `blood_alloc(len, 16)`, `blood_free(ptr, len)`): `cedar_fmt(src, out)`, `cedar_check(pol, schema, out)`, `cedar_ast(src, out)`, `cedar_eval(pol, ent, req, out)`.
-- **`pkg/cedar-ffi`** (`--emit cdylib --emit-header cedar_ffi.h`; plus `blood_last_trap_code`, `blood_last_trap_msg`, `blood_thread_enter`, `blood_thread_leave`): `cedar_ffi_version(out)`, `cedar_ffi_fmt(src, out)`, `cedar_ffi_check(pol, schema, out)`, `cedar_ffi_eval_explain(pol, ent, req, out)`, `cedar_ffi_eval_json(pol, ent, req, out)`. Pass `(NULL, 0)` for `schema` to lint without a schema.
+- **`apps/cedar-wasm`** (`0` host imports; also exports `memory`, `blood_alloc(len, 16)`, `blood_free(ptr, len)`): `cedar_fmt(src, out)`, `cedar_check(pol, schema, out)`, `cedar_ast(src, out)`, `cedar_eval(pol, ent, req, out)`, `cedar_eval_strict(pol, schema, ent, req, out)`.
+- **`pkg/cedar-ffi`** (`--emit cdylib --emit-header cedar_ffi.h`; plus `blood_last_trap_code`, `blood_last_trap_msg`, `blood_thread_enter`, `blood_thread_leave`): `cedar_ffi_version(out)`, `cedar_ffi_fmt(src, out)`, `cedar_ffi_check(pol, schema, out)`, `cedar_ffi_eval_explain(pol, ent, req, out)`, `cedar_ffi_eval_json(pol, ent, req, out)`, `cedar_ffi_eval_strict_json(pol, schema, ent, req, out)`. Pass `(NULL, 0)` for `schema` to lint without a schema.
 
 ## Cedar Pitfalls & Gotchas
 

@@ -160,7 +160,7 @@ priv fn eval_inner(pol: [u8], entities: [u8], request: [u8], as_json: bool, mut 
 /// Returns bytes written (`>= 0`) on success, or `-1` if `out` is too small.
 @export("cedar_ffi_version")
 pub fn ffi_version(mut out: [u8]) -> i32 {
-    write_ok("cedar-blood 0.1.0", mut out)
+    write_ok("cedar-blood 0.2.0", mut out)
 }
 
 /// Parse and format a Cedar policy set into canonical Cedar syntax.

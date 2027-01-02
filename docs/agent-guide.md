@@ -112,7 +112,7 @@ Exit `0` means zero privilege escalations (`newly_allowed_count == 0`, status `"
   --json
 ```
 
-> **Schema semantics in `eval`:** Passing `--schema` alone guides Cedar JSON decoding (implicit entity refs, extension strings) and injects schema action hierarchies, without rejecting omitted or unexpected attributes. Add `--strict` (which requires `--schema`) to enforce full pre-evaluation validation of required context fields, closed entity/record/context shapes, recursive attribute/tag types, entity parent types (`memberOf`), `enum` entity IDs, and action `appliesTo` applicability. On strict validation failure, `eval` exits with code `1` and returns `{"schema_version":1,"ok":false,"command":"eval","exit_code":1,"error":{"kind":"ValidationError","message":"...","fix_hint":"...","findings":[{"code":"...","target":"request"|"entities","path":"...","message":"...","fix_hint":"..."}]}}` with no `decision` field (distinct from `Allow` exit `0` and `Deny` exit `3`).
+> **Schema semantics in `eval`, `partial`, `diff`, and `verify` (`.cedarschema` & `.cedarschema.json`):** Every schema-accepting command auto-detects both human-readable `.cedarschema` and Cedar 4.x JSON Schema Format (`.cedarschema.json`). Passing `--schema` alone guides Cedar JSON decoding (implicit entity refs, extension strings) and injects schema action hierarchies, without rejecting omitted or unexpected attributes. Add `--strict` (which requires `--schema`) to enforce full pre-evaluation validation of required entity/record/context fields, closed shapes, recursive attribute/tag types, entity parent types (`memberOf`), `enum` entity IDs, and action/filter applicability (`appliesTo`). On strict validation failure, the command exits with code `1` and returns `{"schema_version":1,"ok":false,"command":"<cmd>","exit_code":1,"error":{"kind":"ValidationError","message":"...","fix_hint":"...","findings":[{"code":"...","target":"request"|"entities","path":"...","message":"...","fix_hint":"..."}]}}` with no policy result (distinct from `Allow` exit `0`, `Deny` exit `3`, and gate failure exit `4`).
 
 Expected `--json` output on `Allow` (exit `0`; `Deny` returns exit `3` with `"ok":false`):
 
@@ -167,7 +167,7 @@ Send one compact JSON-RPC 2.0 object per newline on `stdin`; read one JSON-RPC 2
 
 **Response:**
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"cedar-blood-mcp","version":"0.1.0"}}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"cedar-blood-mcp","version":"0.2.0"}}}
 ```
 
 **Notification (produces no response line):**
@@ -199,7 +199,7 @@ Response (`isError: false`):
 {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"ok: 1 policy(s) checked (0 warning(s))"}],"isError":false}}
 ```
 
-#### 2. `cedar_eval` (`format`: `"explain"` default, or `"json"`)
+#### 2. `cedar_eval` (`schema`, `strict`, `links`, `format`: `"explain"` default or `"json"`)
 
 ```json
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cedar_eval","arguments":{"policy":"@id(\"allow-alice\") permit (principal == User::\"alice\", action == Action::\"view\", resource == Photo::\"p1\");","entities":"[{\"uid\":{\"type\":\"User\",\"id\":\"alice\"},\"attrs\":{},\"parents\":[]},{\"uid\":{\"type\":\"Photo\",\"id\":\"p1\"},\"attrs\":{},\"parents\":[]}]","request":"{\"principal\":{\"type\":\"User\",\"id\":\"alice\"},\"action\":{\"type\":\"Action\",\"id\":\"view\"},\"resource\":{\"type\":\"Photo\",\"id\":\"p1\"},\"context\":{}}","format":"json"}}}
@@ -210,7 +210,7 @@ Response (`result.content[0].text` is a JSON string with `decision`, `determinin
 {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"decision\":\"Allow\",\"determining_policies\":[0],\"errors\":[],\"traces\":[{\"index\":0,\"id\":\"allow-alice\",\"effect\":\"permit\",\"scope_matched\":true,\"outcome\":\"Satisfied\",\"error\":null}]}"}],"isError":false}}
 ```
 
-Pass `"format": "explain"` (or omit `format`) for a multi-line human-readable trace including `@advice` annotations.
+Pass `"format": "explain"` (or omit `format`) for a multi-line human-readable trace including `@advice` annotations. Pass `"schema"` (`.cedarschema` or `.cedarschema.json`) for schema-guided JSON coercion and action hierarchies, and set `"strict": true` (requires `"schema"`) to enforce strict pre-evaluation schema validation (returning `isError: true` with structured `ValidationError` JSON on failure).
 
 #### 3. `cedar_partial_eval` (unknown request fields -> residual Cedar)
 
@@ -452,7 +452,7 @@ Build with zero host imports:
 blood build cedar.wasm --target wasm32-unknown-unknown --emit cdylib -o web/cedar.wasm
 ```
 
-Call from Node.js or the browser (exports: `memory`, `blood_alloc`, `blood_free`, `cedar_fmt`, `cedar_check`, `cedar_ast`, `cedar_eval`):
+Call from Node.js or the browser (exports: `memory`, `blood_alloc`, `blood_free`, `cedar_fmt`, `cedar_check`, `cedar_ast`, `cedar_eval`, `cedar_eval_strict`):
 
 ```js
 import fs from "node:fs";
@@ -556,4 +556,4 @@ res = json.loads(raw_json)
 print(res["decision"], res["determining_policies"])  # Allow [1]
 ```
 
-See [`pkg/cedar-ffi/README.md`](../pkg/cedar-ffi/README.md) for the complete C11 header (`cedar_ffi_version`, `cedar_ffi_fmt`, `cedar_ffi_check`, `cedar_ffi_eval_explain`, `cedar_ffi_eval_json`), aliasing rules, and multi-threaded `blood_thread_enter()`/`blood_thread_leave()` helpers.
+See [`pkg/cedar-ffi/README.md`](../pkg/cedar-ffi/README.md) for the complete C11 header (`cedar_ffi_version`, `cedar_ffi_fmt`, `cedar_ffi_check`, `cedar_ffi_eval_explain`, `cedar_ffi_eval_json`, `cedar_ffi_eval_strict_json`), aliasing rules, and multi-threaded `blood_thread_enter()`/`blood_thread_leave()` helpers.

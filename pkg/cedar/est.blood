@@ -1,0 +1,2601 @@
+namespace cedar
+
+// ============================================================================
+// Cedar 4.x JSON Policy Format (EST — Entity Syntax Tree)
+// Zero-DOM RFC 8259 streaming parser and canonical JSON serializer (`est_*`).
+// ============================================================================
+
+@derive(Copy)
+priv struct EstScanner {
+    priv pos: u64
+    priv depth: u64
+}
+
+priv enum EstScopeConstraint {
+    Any
+    Eq(EntityOrSlot)
+    In(EntityOrSlot)
+    Is(Path)
+    IsIn { entity_type: Path, target: EntityOrSlot }
+}
+
+priv struct EstTemplateEntry {
+    priv id: str
+    priv policy: Policy
+}
+
+priv struct EstLinkValues {
+    priv principal: Option<EntityUid>
+    priv resource: Option<EntityUid>
+}
+
+priv struct EstLinkEntry {
+    priv template_id: str
+    priv new_id: str
+    priv principal: Option<EntityUid>
+    priv resource: Option<EntityUid>
+    priv span: Span
+}
+
+// ============================================================================
+// Scanner & identifier primitives (`est_*`)
+// ============================================================================
+
+priv fn est_err_at(pos: u64, kind: ErrorKind, msg: str) -> ParseError {
+    ParseError.new(kind, Span.new(pos, pos), msg)
+}
+
+priv fn est_skip_ws(src: str, mut sc: EstScanner) {
+    let n = src.len()
+    while sc.pos < n {
+        let b = src.byte(sc.pos)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            sc.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn est_enter(mut sc: EstScanner) fails { ParseError } {
+    if sc.depth >= 128 {
+        fail est_err_at(sc.pos, .UnexpectedToken, "invalid EST JSON: maximum nesting depth exceeded")
+    }
+    sc.depth += 1
+}
+
+priv fn est_expect_byte(src: str, mut sc: EstScanner, want: u8, err: str) fails { ParseError } {
+    est_skip_ws(src, mut sc)
+    if sc.pos >= src.len() {
+        fail est_err_at(sc.pos, .UnexpectedEof, err)
+    }
+    if src.byte(sc.pos) != want {
+        fail est_err_at(sc.pos, .UnexpectedToken, err)
+    }
+    sc.pos += 1
+}
+
+priv fn est_expect_eof(src: str, mut sc: EstScanner) fails { ParseError } {
+    est_skip_ws(src, mut sc)
+    if sc.pos != src.len() {
+        fail est_err_at(sc.pos, .UnexpectedToken, "invalid EST JSON: trailing characters after root value")
+    }
+}
+
+priv fn est_matches_lit(src: str, pos: u64, lit: str) -> bool {
+    let l = lit.len()
+    if pos + l > src.len() {
+        return false
+    }
+    for i in 0..l {
+        if src.byte(pos + i) != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn est_hex4(src: str, mut sc: EstScanner) -> u32 fails { ParseError } {
+    if sc.pos + 4 > src.len() {
+        fail est_err_at(sc.pos, .InvalidEscape, "invalid EST JSON: incomplete `\\u` escape")
+    }
+    let val: u32 = 0
+    for _ in 0..4 {
+        let b = src.byte(sc.pos)
+        sc.pos += 1
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u32()
+        } else {
+            fail est_err_at(sc.pos - 1, .InvalidEscape, "invalid EST JSON: invalid hex digit in `\\u` escape")
+        }
+        val = (val << 4) | d
+    }
+    val
+}
+
+priv fn est_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7F {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn est_read_str(src: str, mut sc: EstScanner, err_not_str: str) -> str fails { ParseError } {
+    est_skip_ws(src, mut sc)
+    let n = src.len()
+    if sc.pos >= n {
+        fail est_err_at(sc.pos, .UnexpectedEof, err_not_str)
+    }
+    if src.byte(sc.pos) != '"' {
+        fail est_err_at(sc.pos, .UnexpectedToken, err_not_str)
+    }
+    let str_start = sc.pos
+    sc.pos += 1
+    let start = sc.pos
+
+    // Fast path: unescaped JSON string
+    while sc.pos < n {
+        let b = src.byte(sc.pos)
+        if b == '"' {
+            let slice: view str = src[start..sc.pos]
+            sc.pos += 1
+            return slice.to_owned()
+        }
+        if b == '\\' {
+            break
+        }
+        if b < 0x20 {
+            fail est_err_at(sc.pos, .InvalidEscape, "invalid EST JSON: unescaped control character in string")
+        }
+        sc.pos += 1
+    }
+
+    if sc.pos >= n {
+        fail ParseError.new(.UnterminatedString, Span.new(str_start, n), "invalid EST JSON: unterminated string")
+    }
+
+    // Slow path: decode JSON escapes
+    let out = std.bytes.Bytes.with_capacity((sc.pos - start) + 16)
+    if sc.pos > start {
+        let prefix: view str = src[start..sc.pos]
+        out.push_str(prefix)
+    }
+
+    while sc.pos < n {
+        let b = src.byte(sc.pos)
+        if b == '"' {
+            sc.pos += 1
+            return out.to_str() catch {
+                std.Malformed { .. } => fail ParseError.new(
+                    .InvalidEscape,
+                    Span.new(str_start, sc.pos),
+                    "invalid EST JSON: invalid UTF-8 in string",
+                )
+            }
+        }
+        if b < 0x20 {
+            fail est_err_at(sc.pos, .InvalidEscape, "invalid EST JSON: unescaped control character in string")
+        }
+        if b != '\\' {
+            out.push_byte(b)
+            sc.pos += 1
+            continue
+        }
+        sc.pos += 1
+        if sc.pos >= n {
+            fail ParseError.new(.UnterminatedString, Span.new(str_start, n), "invalid EST JSON: unterminated escape in string")
+        }
+        let esc = src.byte(sc.pos)
+        sc.pos += 1
+        match esc {
+            '"' => out.push_byte('"')
+            '\\' => out.push_byte('\\')
+            '/' => out.push_byte('/')
+            'b' => out.push_byte(8)
+            'f' => out.push_byte(12)
+            'n' => out.push_byte('\n')
+            'r' => out.push_byte('\r')
+            't' => out.push_byte('\t')
+            'u' => {
+                let u1 = est_hex4(src, mut sc)?
+                if u1 >= 0xD800 && u1 <= 0xDBFF {
+                    if sc.pos + 2 <= n && src.byte(sc.pos) == '\\' && src.byte(sc.pos + 1) == 'u' {
+                        let saved = sc.pos
+                        sc.pos += 2
+                        let u2 = est_hex4(src, mut sc)?
+                        if u2 >= 0xDC00 && u2 <= 0xDFFF {
+                            let cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
+                            est_push_utf8(mut out, cp)
+                        } else {
+                            sc.pos = saved
+                            est_push_utf8(mut out, 0xFFFD)
+                        }
+                    } else {
+                        est_push_utf8(mut out, 0xFFFD)
+                    }
+                } else if u1 >= 0xDC00 && u1 <= 0xDFFF {
+                    est_push_utf8(mut out, 0xFFFD)
+                } else {
+                    est_push_utf8(mut out, u1)
+                }
+            }
+            _ => fail est_err_at(sc.pos - 1, .InvalidEscape, "invalid EST JSON: unknown escape sequence")
+        }
+    }
+    fail ParseError.new(.UnterminatedString, Span.new(str_start, n), "invalid EST JSON: unterminated string")
+}
+
+priv fn est_read_i64(src: str, mut sc: EstScanner) -> i64 fails { ParseError } {
+    est_skip_ws(src, mut sc)
+    let n = src.len()
+    let num_start = sc.pos
+    let neg = false
+    if sc.pos < n && src.byte(sc.pos) == '-' {
+        neg = true
+        sc.pos += 1
+    }
+    if sc.pos >= n {
+        fail ParseError.new(.InvalidInteger, Span.new(num_start, sc.pos), "invalid EST JSON: expected integer")
+    }
+    let first = src.byte(sc.pos)
+    if first < '0' || first > '9' {
+        fail ParseError.new(.InvalidInteger, Span.new(num_start, sc.pos), "invalid EST JSON: expected digit in integer")
+    }
+    if first == '0' && sc.pos + 1 < n {
+        let next = src.byte(sc.pos + 1)
+        if next >= '0' && next <= '9' {
+            fail ParseError.new(.InvalidInteger, Span.new(num_start, sc.pos + 2), "invalid EST JSON: leading zero in number")
+        }
+    }
+    let max_mag: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let acc: u64 = 0
+    while sc.pos < n {
+        let b = src.byte(sc.pos)
+        if b < '0' || b > '9' {
+            break
+        }
+        let d = (b - '0').to_u64()
+        if acc > (max_mag - d) / 10 {
+            fail ParseError.new(.InvalidInteger, Span.new(num_start, sc.pos + 1), "Cedar Long requires an exact 64-bit integer")
+        }
+        acc = acc * 10 + d
+        sc.pos += 1
+    }
+    if sc.pos < n {
+        let trail = src.byte(sc.pos)
+        if trail == '.' || trail == 'e' || trail == 'E' {
+            fail ParseError.new(.InvalidInteger, Span.new(num_start, sc.pos + 1), "Cedar Long requires an exact 64-bit integer")
+        }
+    }
+    if neg {
+        if acc == 9223372036854775808u64 {
+            return std.i64.MIN
+        }
+        return -(acc.to_i64())
+    }
+    acc.to_i64()
+}
+
+priv fn est_is_reserved_keyword(s: str) -> bool {
+    s == "true" || s == "false" || s == "if" || s == "then" || s == "else"
+        || s == "in" || s == "is" || s == "has" || s == "like"
+}
+
+priv fn est_is_valid_any_ident(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let c0 = s.byte(0)
+    let first_ok = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_'
+    if !first_ok {
+        return false
+    }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn est_is_valid_ident(s: str) -> bool {
+    !est_is_reserved_keyword(s) && est_is_valid_any_ident(s)
+}
+
+priv fn est_parse_type_path(s: str, span: Span) -> Path fails { ParseError } {
+    let n = s.len()
+    if n == 0 {
+        fail ParseError.new(.InvalidEntityUid, span, "entity type cannot be empty")
+    }
+    let namespaces: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == ':' {
+            if i + 1 >= n || s.byte(i + 1) != ':' {
+                fail ParseError.new(.InvalidEntityUid, span, "invalid Cedar type path `$s`")
+            }
+            let seg: view str = s[start..i]
+            if !est_is_valid_ident(seg) {
+                fail ParseError.new(.InvalidEntityUid, span, "invalid Cedar type path `$s`")
+            }
+            namespaces.push(seg.to_owned())
+            i += 2
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    let last: view str = s[start..n]
+    if !est_is_valid_ident(last) {
+        fail ParseError.new(.InvalidEntityUid, span, "invalid Cedar type path `$s`")
+    }
+    Path {
+        namespaces: move namespaces,
+        basename: last.to_owned(),
+    }
+}
+
+priv fn est_parse_slot_str(s: str, span: Span) -> SlotId fails { ParseError } {
+    if s == "?principal" {
+        return .Principal
+    }
+    if s == "?resource" {
+        return .Resource
+    }
+    fail ParseError.new(.InvalidScope, span, "unknown template slot `$s`; expected `?principal` or `?resource`")
+}
+
+priv fn est_check_expected_slot(slot: SlotId, expected: SlotId, span: Span) -> SlotId fails { ParseError } {
+    if slot != expected {
+        let want = if expected is .Principal { "?principal" } else { "?resource" }
+        fail ParseError.new(.InvalidScope, span, "expected slot `$want` in this scope position")
+    }
+    slot
+}
+
+// ============================================================================
+// Entity UID parsing (`est_*`)
+// ============================================================================
+
+priv fn est_finish_uid_obj(src: str, mut sc: EstScanner, move first_key: str, first_span: Span) -> EntityUid fails { ParseError } {
+    let ty_opt: Option<str> = .None
+    let ty_span = first_span
+    let id_opt: Option<str> = .None
+    let k = move first_key
+    let k_span = first_span
+    let is_first = true
+
+    while true {
+        if !is_first {
+            est_skip_ws(src, mut sc)
+            let ks = sc.pos
+            k = est_read_str(src, mut sc, "invalid EST JSON: expected field name in entity UID object")?
+            k_span = Span.new(ks, sc.pos)
+        }
+        is_first = false
+        est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` in entity UID object")?
+        if k == "type" {
+            if ty_opt is .Some(_) {
+                fail ParseError.new(.InvalidEntityUid, k_span, "duplicate `type` field in entity UID object")
+            }
+            est_skip_ws(src, mut sc)
+            let vs = sc.pos
+            let ty_s = est_read_str(src, mut sc, "entity UID `type` field must be a string")?
+            ty_span = Span.new(vs, sc.pos)
+            ty_opt = .Some(move ty_s)
+        } else if k == "id" {
+            if id_opt is .Some(_) {
+                fail ParseError.new(.InvalidEntityUid, k_span, "duplicate `id` field in entity UID object")
+            }
+            id_opt = .Some(est_read_str(src, mut sc, "entity UID `id` field must be a string")?)
+        } else {
+            fail ParseError.new(.InvalidEntityUid, k_span, "unexpected field `$k` in entity UID object")
+        }
+
+        est_skip_ws(src, mut sc)
+        if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+            sc.pos += 1
+            continue
+        }
+        break
+    }
+
+    est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after entity UID object")?
+    let .Some(ty_str) = ty_opt else {
+        fail est_err_at(sc.pos, .InvalidEntityUid, "missing required `type` field in entity UID object")
+    }
+    let .Some(id_str) = id_opt else {
+        fail est_err_at(sc.pos, .InvalidEntityUid, "missing required `id` field in entity UID object")
+    }
+    let entity_type = est_parse_type_path(ty_str, ty_span)?
+    EntityUid { entity_type: move entity_type, id: move id_str }
+}
+
+priv fn est_parse_uid_plain(src: str, mut sc: EstScanner) -> EntityUid fails { ParseError } {
+    est_expect_byte(src, mut sc, '{', "expected JSON object `{\"type\": ..., \"id\": ...}` for entity UID")?
+    est_enter(mut sc)?
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) == '}' {
+        let end_pos = sc.pos
+        sc.pos += 1
+        sc.depth -= 1
+        fail est_err_at(end_pos, .InvalidEntityUid, "missing required `type` and `id` fields in entity UID object")
+    }
+    let ks = sc.pos
+    let first_key = est_read_str(src, mut sc, "invalid EST JSON: expected field name in entity UID object")?
+    let first_span = Span.new(ks, sc.pos)
+    let uid = est_finish_uid_obj(src, mut sc, move first_key, first_span)?
+    sc.depth -= 1
+    uid
+}
+
+/// Parse an entity UID object accepting either `{"type": ..., "id": ...}` or `{"__entity": {"type": ..., "id": ...}}`.
+priv fn est_parse_uid_any_obj(src: str, mut sc: EstScanner) -> EntityUid fails { ParseError } {
+    est_expect_byte(src, mut sc, '{', "expected JSON object for entity UID")?
+    est_enter(mut sc)?
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) == '}' {
+        let end_pos = sc.pos
+        sc.pos += 1
+        sc.depth -= 1
+        fail est_err_at(end_pos, .InvalidEntityUid, "empty object is not a valid entity UID")
+    }
+    let ks = sc.pos
+    let first_key = est_read_str(src, mut sc, "invalid EST JSON: expected field name in entity UID object")?
+    let first_span = Span.new(ks, sc.pos)
+    if first_key == "__entity" {
+        est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` after `__entity`")?
+        let uid = est_parse_uid_plain(src, mut sc)?
+        est_expect_byte(src, mut sc, '}', "unexpected extra field in `{\"__entity\": ...}` object")?
+        sc.depth -= 1
+        return uid
+    }
+    let uid = est_finish_uid_obj(src, mut sc, move first_key, first_span)?
+    sc.depth -= 1
+    uid
+}
+
+// ============================================================================
+// EST Expression parsing (`est_*`)
+// ============================================================================
+
+priv fn est_parse_extn_obj(src: str, mut sc: EstScanner) -> Expr fails { ParseError } {
+    est_expect_byte(src, mut sc, '{', "expected JSON object for `__extn` value")?
+    est_enter(mut sc)?
+    let fn_opt: Option<str> = .None
+    let fn_span = Span.new(sc.pos, sc.pos)
+    let arg_opt: Option<Expr> = .None
+
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            est_skip_ws(src, mut sc)
+            let ks = sc.pos
+            let k = est_read_str(src, mut sc, "invalid EST JSON: expected field name in `__extn` object")?
+            let k_span = Span.new(ks, sc.pos)
+            est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` in `__extn` object")?
+            if k == "fn" {
+                if fn_opt is .Some(_) {
+                    fail ParseError.new(.UnexpectedToken, k_span, "duplicate `fn` field in `__extn` object")
+                }
+                est_skip_ws(src, mut sc)
+                let vs = sc.pos
+                let fn_name = est_read_str(src, mut sc, "`__extn.fn` must be a string")?
+                fn_span = Span.new(vs, sc.pos)
+                fn_opt = .Some(move fn_name)
+            } else if k == "arg" {
+                if arg_opt is .Some(_) {
+                    fail ParseError.new(.UnexpectedToken, k_span, "duplicate `arg` field in `__extn` object")
+                }
+                arg_opt = .Some(est_parse_value(src, mut sc)?)
+            } else {
+                fail ParseError.new(.UnexpectedToken, k_span, "unexpected field `$k` in `__extn` object")
+            }
+
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after `__extn` object")?
+    sc.depth -= 1
+
+    let .Some(fn_name) = fn_opt else {
+        fail est_err_at(sc.pos, .UnexpectedToken, "missing required `fn` field in `__extn` object")
+    }
+    let .Some(arg_expr) = arg_opt else {
+        fail est_err_at(sc.pos, .UnexpectedToken, "missing required `arg` field in `__extn` object")
+    }
+    let path = est_parse_type_path(fn_name, fn_span)?
+    .Call { func: move path, args: [move arg_expr] }
+}
+
+priv fn est_parse_value(src: str, mut sc: EstScanner) -> Expr fails { ParseError } {
+    est_skip_ws(src, mut sc)
+    if sc.pos >= src.len() {
+        fail est_err_at(sc.pos, .UnexpectedEof, "invalid EST JSON: expected literal value")
+    }
+    let b = src.byte(sc.pos)
+    if b == '"' {
+        let s = est_read_str(src, mut sc, "expected string literal")?
+        return .StrLit(move s)
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        let n = est_read_i64(src, mut sc)?
+        return .IntLit(n)
+    }
+    if b == 't' && est_matches_lit(src, sc.pos, "true") {
+        sc.pos += 4
+        return .BoolLit(true)
+    }
+    if b == 'f' && est_matches_lit(src, sc.pos, "false") {
+        sc.pos += 5
+        return .BoolLit(false)
+    }
+    if b == '{' {
+        sc.pos += 1
+        est_enter(mut sc)?
+        est_skip_ws(src, mut sc)
+        if sc.pos < src.len() && src.byte(sc.pos) == '}' {
+            let p = sc.pos
+            sc.pos += 1
+            sc.depth -= 1
+            fail est_err_at(p, .UnexpectedToken, "invalid EST `Value` object: expected `{\"__entity\": ...}` or `{\"__extn\": ...}`")
+        }
+        let ks = sc.pos
+        let k = est_read_str(src, mut sc, "invalid EST JSON: expected field name in `Value` object")?
+        let k_span = Span.new(ks, sc.pos)
+        est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` in `Value` object")?
+        let res: Expr = if k == "__entity" {
+            let uid = est_parse_uid_plain(src, mut sc)?
+            .EntityUid(move uid)
+        } else if k == "__extn" {
+            est_parse_extn_obj(src, mut sc)?
+        } else {
+            fail ParseError.new(.UnexpectedToken, k_span, "unexpected key `$k` in EST `Value` object; expected `__entity` or `__extn`")
+        }
+        est_expect_byte(src, mut sc, '}', "unexpected extra field in EST `Value` object")?
+        sc.depth -= 1
+        return res
+    }
+    fail est_err_at(sc.pos, .UnexpectedToken, "invalid EST `Value`: expected bool, integer, string, `__entity`, or `__extn`")
+}
+
+priv fn est_parse_unary_arg(src: str, mut sc: EstScanner, op_name: str) -> Expr fails { ParseError } {
+    est_expect_byte(src, mut sc, '{', "EST operator `$op_name` expects an object `{\"arg\": ...}`")?
+    est_enter(mut sc)?
+    let arg_opt: Option<Expr> = .None
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            est_skip_ws(src, mut sc)
+            let ks = sc.pos
+            let k = est_read_str(src, mut sc, "invalid EST JSON: expected field name in `$op_name`")?
+            let k_span = Span.new(ks, sc.pos)
+            est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` in `$op_name`")?
+            if k == "arg" {
+                if arg_opt is .Some(_) {
+                    fail ParseError.new(.UnexpectedToken, k_span, "duplicate `arg` field in `$op_name`")
+                }
+                arg_opt = .Some(est_parse_expr(src, mut sc)?)
+            } else {
+                fail ParseError.new(.UnexpectedToken, k_span, "unexpected field `$k` in `$op_name`; expected `arg`")
+            }
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after `$op_name`")?
+    sc.depth -= 1
+    let .Some(arg) = arg_opt else {
+        fail est_err_at(sc.pos, .UnexpectedToken, "missing required `arg` field in `$op_name`")
+    }
+    arg
+}
+
+priv fn est_parse_binary_args(src: str, mut sc: EstScanner, op_name: str) -> (Expr, Expr) fails { ParseError } {
+    est_expect_byte(src, mut sc, '{', "EST operator `$op_name` expects an object `{\"left\": ..., \"right\": ...}`")?
+    est_enter(mut sc)?
+    let left_opt: Option<Expr> = .None
+    let right_opt: Option<Expr> = .None
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            est_skip_ws(src, mut sc)
+            let ks = sc.pos
+            let k = est_read_str(src, mut sc, "invalid EST JSON: expected field name in `$op_name`")?
+            let k_span = Span.new(ks, sc.pos)
+            est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` in `$op_name`")?
+            if k == "left" {
+                if left_opt is .Some(_) {
+                    fail ParseError.new(.UnexpectedToken, k_span, "duplicate `left` field in `$op_name`")
+                }
+                left_opt = .Some(est_parse_expr(src, mut sc)?)
+            } else if k == "right" {
+                if right_opt is .Some(_) {
+                    fail ParseError.new(.UnexpectedToken, k_span, "duplicate `right` field in `$op_name`")
+                }
+                right_opt = .Some(est_parse_expr(src, mut sc)?)
+            } else {
+                fail ParseError.new(.UnexpectedToken, k_span, "unexpected field `$k` in `$op_name`; expected `left` or `right`")
+            }
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after `$op_name`")?
+    sc.depth -= 1
+    let .Some(left) = left_opt else {
+        fail est_err_at(sc.pos, .UnexpectedToken, "missing required `left` field in `$op_name`")
+    }
+    let .Some(right) = right_opt else {
+        fail est_err_at(sc.pos, .UnexpectedToken, "missing required `right` field in `$op_name`")
+    }
+    (move left, move right)
+}
+
+priv fn est_parse_left_attr(src: str, mut sc: EstScanner, op_name: str) -> (Expr, str) fails { ParseError } {
+    est_expect_byte(src, mut sc, '{', "EST operator `$op_name` expects an object `{\"left\": ..., \"attr\": ...}`")?
+    est_enter(mut sc)?
+    let left_opt: Option<Expr> = .None
+    let attr_opt: Option<str> = .None
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            est_skip_ws(src, mut sc)
+            let ks = sc.pos
+            let k = est_read_str(src, mut sc, "invalid EST JSON: expected field name in `$op_name`")?
+            let k_span = Span.new(ks, sc.pos)
+            est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` in `$op_name`")?
+            if k == "left" {
+                if left_opt is .Some(_) {
+                    fail ParseError.new(.UnexpectedToken, k_span, "duplicate `left` field in `$op_name`")
+                }
+                left_opt = .Some(est_parse_expr(src, mut sc)?)
+            } else if k == "attr" {
+                if attr_opt is .Some(_) {
+                    fail ParseError.new(.UnexpectedToken, k_span, "duplicate `attr` field in `$op_name`")
+                }
+                attr_opt = .Some(est_read_str(src, mut sc, "`attr` field in `$op_name` must be a string")?)
+            } else {
+                fail ParseError.new(.UnexpectedToken, k_span, "unexpected field `$k` in `$op_name`; expected `left` or `attr`")
+            }
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after `$op_name`")?
+    sc.depth -= 1
+    let .Some(left) = left_opt else {
+        fail est_err_at(sc.pos, .UnexpectedToken, "missing required `left` field in `$op_name`")
+    }
+    let .Some(attr) = attr_opt else {
+        fail est_err_at(sc.pos, .UnexpectedToken, "missing required `attr` field in `$op_name`")
+    }
+    (move left, move attr)
+}
+
+priv fn est_parse_is_expr(src: str, mut sc: EstScanner) -> Expr fails { ParseError } {
+    est_expect_byte(src, mut sc, '{', "EST `is` expects an object")?
+    est_enter(mut sc)?
+    let left_opt: Option<Expr> = .None
+    let ty_opt: Option<str> = .None
+    let ty_span = Span.new(sc.pos, sc.pos)
+    let in_opt: Option<Expr> = .None
+
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            est_skip_ws(src, mut sc)
+            let ks = sc.pos
+            let k = est_read_str(src, mut sc, "invalid EST JSON: expected field name in `is`")?
+            let k_span = Span.new(ks, sc.pos)
+            est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` in `is`")?
+            if k == "left" {
+                if left_opt is .Some(_) {
+                    fail ParseError.new(.UnexpectedToken, k_span, "duplicate `left` field in `is`")
+                }
+                left_opt = .Some(est_parse_expr(src, mut sc)?)
+            } else if k == "entity_type" {
+                if ty_opt is .Some(_) {
+                    fail ParseError.new(.UnexpectedToken, k_span, "duplicate `entity_type` field in `is`")
+                }
+                est_skip_ws(src, mut sc)
+                let vs = sc.pos
+                let s = est_read_str(src, mut sc, "`entity_type` field in `is` must be a string")?
+                ty_span = Span.new(vs, sc.pos)
+                ty_opt = .Some(move s)
+            } else if k == "in" {
+                if in_opt is .Some(_) {
+                    fail ParseError.new(.UnexpectedToken, k_span, "duplicate `in` field in `is`")
+                }
+                in_opt = .Some(est_parse_expr(src, mut sc)?)
+            } else {
+                fail ParseError.new(.UnexpectedToken, k_span, "unexpected field `$k` in `is`")
+            }
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after `is`")?
+    sc.depth -= 1
+
+    let .Some(left) = left_opt else {
+        fail est_err_at(sc.pos, .UnexpectedToken, "missing required `left` field in `is`")
+    }
+    let .Some(ty_str) = ty_opt else {
+        fail est_err_at(sc.pos, .UnexpectedToken, "missing required `entity_type` field in `is`")
+    }
+    let path = est_parse_type_path(ty_str, ty_span)?
+    let in_box: Option<Box<Expr>> = match move in_opt {
+        .Some(e) => .Some(Box.new(move e))
+        .None => .None
+    }
+    .Is {
+        target: Box.new(move left),
+        entity_type: move path,
+        in_entity: move in_box,
+    }
+}
+
+priv fn est_parse_pattern_array(src: str, mut sc: EstScanner) -> Vec<PatternElem> fails { ParseError } {
+    est_expect_byte(src, mut sc, '[', "expected JSON array for `like` pattern")?
+    est_enter(mut sc)?
+    let elems: Vec<PatternElem> = []
+    let lit_buf = std.bytes.Bytes.new()
+
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != ']' {
+        while true {
+            est_skip_ws(src, mut sc)
+            if sc.pos >= src.len() {
+                fail est_err_at(sc.pos, .UnexpectedEof, "unterminated `like` pattern array")
+            }
+            let b = src.byte(sc.pos)
+            if b == '"' {
+                let s_start = sc.pos
+                let tag = est_read_str(src, mut sc, "expected `\"Wildcard\"` in `like` pattern array")?
+                if tag != "Wildcard" {
+                    fail ParseError.new(.UnexpectedToken, Span.new(s_start, sc.pos), "unexpected string `$tag` in `like` pattern array; expected `\"Wildcard\"`")
+                }
+                if !lit_buf.is_empty() {
+                    let lit = lit_buf.to_str() catch {
+                        std.Malformed { .. } => fail est_err_at(s_start, .InvalidEscape, "invalid UTF-8 in `like` pattern")
+                    }
+                    elems.push(.Literal(move lit))
+                    lit_buf.clear()
+                }
+                let prev_is_wild = if elems.len() > 0 {
+                    elems[elems.len() - 1] is .Wildcard
+                } else {
+                    false
+                }
+                if !prev_is_wild {
+                    elems.push(.Wildcard)
+                }
+            } else if b == '{' {
+                sc.pos += 1
+                est_enter(mut sc)?
+                let ks = sc.pos
+                let k = est_read_str(src, mut sc, "expected `\"Literal\"` key in `like` pattern element")?
+                if k != "Literal" {
+                    fail ParseError.new(.UnexpectedToken, Span.new(ks, sc.pos), "unexpected key `$k` in `like` pattern element; expected `\"Literal\"`")
+                }
+                est_expect_byte(src, mut sc, ':', "expected `:` after `\"Literal\"` in `like` pattern element")?
+                let lit_s = est_read_str(src, mut sc, "`Literal` pattern element value must be a string")?
+                lit_buf.push_str(lit_s)
+                est_expect_byte(src, mut sc, '}', "expected `}` after `{\"Literal\": ...}` element")?
+                sc.depth -= 1
+            } else {
+                fail est_err_at(sc.pos, .UnexpectedToken, "expected `\"Wildcard\"` or `{\"Literal\": ...}` in `like` pattern array")
+            }
+
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    est_expect_byte(src, mut sc, ']', "expected `]` after `like` pattern array")?
+    sc.depth -= 1
+
+    if !lit_buf.is_empty() {
+        let lit = lit_buf.to_str() catch {
+            std.Malformed { .. } => fail est_err_at(sc.pos, .InvalidEscape, "invalid UTF-8 in `like` pattern")
+        }
+        elems.push(.Literal(move lit))
+    }
+    elems
+}
+
+priv fn est_parse_like_expr(src: str, mut sc: EstScanner) -> Expr fails { ParseError } {
+    est_expect_byte(src, mut sc, '{', "EST `like` expects an object")?
+    est_enter(mut sc)?
+    let left_opt: Option<Expr> = .None
+    let pat_opt: Option<Vec<PatternElem>> = .None
+
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            est_skip_ws(src, mut sc)
+            let ks = sc.pos
+            let k = est_read_str(src, mut sc, "invalid EST JSON: expected field name in `like`")?
+            let k_span = Span.new(ks, sc.pos)
+            est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` in `like`")?
+            if k == "left" {
+                if left_opt is .Some(_) {
+                    fail ParseError.new(.UnexpectedToken, k_span, "duplicate `left` field in `like`")
+                }
+                left_opt = .Some(est_parse_expr(src, mut sc)?)
+            } else if k == "pattern" {
+                if pat_opt is .Some(_) {
+                    fail ParseError.new(.UnexpectedToken, k_span, "duplicate `pattern` field in `like`")
+                }
+                est_skip_ws(src, mut sc)
+                if sc.pos >= src.len() {
+                    fail est_err_at(sc.pos, .UnexpectedEof, "expected `like` pattern string or array")
+                }
+                let c = src.byte(sc.pos)
+                if c == '"' {
+                    let ps = sc.pos
+                    let raw = est_read_str(src, mut sc, "expected string pattern in `like`")?
+                    let decoded = decode_pattern(raw, Span.new(ps, sc.pos))?
+                    pat_opt = .Some(move decoded)
+                } else if c == '[' {
+                    pat_opt = .Some(est_parse_pattern_array(src, mut sc)?)
+                } else {
+                    fail est_err_at(sc.pos, .UnexpectedToken, "`like` pattern must be a string or pattern element array")
+                }
+            } else {
+                fail ParseError.new(.UnexpectedToken, k_span, "unexpected field `$k` in `like`")
+            }
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after `like`")?
+    sc.depth -= 1
+
+    let .Some(left) = left_opt else {
+        fail est_err_at(sc.pos, .UnexpectedToken, "missing required `left` field in `like`")
+    }
+    let .Some(pat) = pat_opt else {
+        fail est_err_at(sc.pos, .UnexpectedToken, "missing required `pattern` field in `like`")
+    }
+    .Like { target: Box.new(move left), pattern: move pat }
+}
+
+priv fn est_parse_if_expr(src: str, mut sc: EstScanner) -> Expr fails { ParseError } {
+    est_expect_byte(src, mut sc, '{', "EST `if-then-else` expects an object")?
+    est_enter(mut sc)?
+    let if_opt: Option<Expr> = .None
+    let then_opt: Option<Expr> = .None
+    let else_opt: Option<Expr> = .None
+
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            est_skip_ws(src, mut sc)
+            let ks = sc.pos
+            let k = est_read_str(src, mut sc, "invalid EST JSON: expected field name in `if-then-else`")?
+            let k_span = Span.new(ks, sc.pos)
+            est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` in `if-then-else`")?
+            if k == "if" {
+                if if_opt is .Some(_) {
+                    fail ParseError.new(.UnexpectedToken, k_span, "duplicate `if` field in `if-then-else`")
+                }
+                if_opt = .Some(est_parse_expr(src, mut sc)?)
+            } else if k == "then" {
+                if then_opt is .Some(_) {
+                    fail ParseError.new(.UnexpectedToken, k_span, "duplicate `then` field in `if-then-else`")
+                }
+                then_opt = .Some(est_parse_expr(src, mut sc)?)
+            } else if k == "else" {
+                if else_opt is .Some(_) {
+                    fail ParseError.new(.UnexpectedToken, k_span, "duplicate `else` field in `if-then-else`")
+                }
+                else_opt = .Some(est_parse_expr(src, mut sc)?)
+            } else {
+                fail ParseError.new(.UnexpectedToken, k_span, "unexpected field `$k` in `if-then-else`")
+            }
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after `if-then-else`")?
+    sc.depth -= 1
+
+    let .Some(cond) = if_opt else {
+        fail est_err_at(sc.pos, .UnexpectedToken, "missing required `if` field in `if-then-else`")
+    }
+    let .Some(then_expr) = then_opt else {
+        fail est_err_at(sc.pos, .UnexpectedToken, "missing required `then` field in `if-then-else`")
+    }
+    let .Some(else_expr) = else_opt else {
+        fail est_err_at(sc.pos, .UnexpectedToken, "missing required `else` field in `if-then-else`")
+    }
+    .If {
+        cond: Box.new(move cond),
+        then_expr: Box.new(move then_expr),
+        else_expr: Box.new(move else_expr),
+    }
+}
+
+priv fn est_parse_expr_array(src: str, mut sc: EstScanner, label: str) -> Vec<Expr> fails { ParseError } {
+    est_expect_byte(src, mut sc, '[', "EST `$label` expects a JSON array of expressions")?
+    est_enter(mut sc)?
+    let items: Vec<Expr> = []
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != ']' {
+        while true {
+            items.push(est_parse_expr(src, mut sc)?)
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    est_expect_byte(src, mut sc, ']', "invalid EST JSON: expected `]` after `$label` array")?
+    sc.depth -= 1
+    items
+}
+
+priv fn est_parse_record_expr(src: str, mut sc: EstScanner) -> Expr fails { ParseError } {
+    est_expect_byte(src, mut sc, '{', "EST `Record` expects a JSON object")?
+    est_enter(mut sc)?
+    let entries: Vec<RecordEntry> = []
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            est_skip_ws(src, mut sc)
+            let ks = sc.pos
+            let k = est_read_str(src, mut sc, "invalid EST JSON: expected attribute name in `Record`")?
+            let k_span = Span.new(ks, sc.pos)
+            for existing in entries {
+                if existing.key == k {
+                    fail ParseError.new(.UnexpectedToken, k_span, "duplicate key `$k` in EST `Record`")
+                }
+            }
+            est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` in `Record`")?
+            let v = est_parse_expr(src, mut sc)?
+            entries.push(RecordEntry { key: move k, value: move v })
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after `Record`")?
+    sc.depth -= 1
+    .Record(move entries)
+}
+
+priv fn est_binary_op_from_key(op: str) -> Option<BinaryOp> {
+    if op == "&&" { return .Some(.And) }
+    if op == "||" { return .Some(.Or) }
+    if op == "==" { return .Some(.Eq) }
+    if op == "!=" { return .Some(.Neq) }
+    if op == "<" { return .Some(.Lt) }
+    if op == "<=" { return .Some(.Lte) }
+    if op == ">" { return .Some(.Gt) }
+    if op == ">=" { return .Some(.Gte) }
+    if op == "in" { return .Some(.In) }
+    if op == "+" { return .Some(.Add) }
+    if op == "-" { return .Some(.Sub) }
+    if op == "*" { return .Some(.Mul) }
+    .None
+}
+
+priv fn est_is_binary_method_op(op: str) -> bool {
+    op == "contains" || op == "containsAll" || op == "containsAny" || op == "getTag" || op == "hasTag"
+}
+
+priv fn est_is_ext_constructor(op: str) -> bool {
+    op == "ip" || op == "decimal" || op == "datetime" || op == "duration"
+}
+
+priv fn est_is_ext_method(op: str) -> bool {
+    op == "lessThan"
+        || op == "lessThanOrEqual"
+        || op == "greaterThan"
+        || op == "greaterThanOrEqual"
+        || op == "isIpv4"
+        || op == "isIpv6"
+        || op == "isLoopback"
+        || op == "isMulticast"
+        || op == "isInRange"
+        || op == "offset"
+        || op == "durationSince"
+        || op == "toDate"
+        || op == "toTime"
+        || op == "toMilliseconds"
+        || op == "toSeconds"
+        || op == "toMinutes"
+        || op == "toHours"
+        || op == "toDays"
+}
+
+priv fn est_parse_expr(src: str, mut sc: EstScanner) -> Expr fails { ParseError } {
+    est_expect_byte(src, mut sc, '{', "EST expression must be a JSON object")?
+    est_enter(mut sc)?
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) == '}' {
+        let p = sc.pos
+        sc.pos += 1
+        sc.depth -= 1
+        fail est_err_at(p, .UnexpectedToken, "empty JSON object is not a valid EST expression")
+    }
+    let ks = sc.pos
+    let op = est_read_str(src, mut sc, "invalid EST JSON: expected expression operator key")?
+    let op_span = Span.new(ks, sc.pos)
+    est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` after expression operator `$op`")?
+
+    let expr: Expr = if op == "Value" {
+        est_parse_value(src, mut sc)?
+    } else if op == "Var" {
+        est_skip_ws(src, mut sc)
+        let vs = sc.pos
+        let v = est_read_str(src, mut sc, "EST `Var` expects a string variable name")?
+        let v_span = Span.new(vs, sc.pos)
+        if v == "principal" {
+            .Var(.Principal)
+        } else if v == "action" {
+            .Var(.Action)
+        } else if v == "resource" {
+            .Var(.Resource)
+        } else if v == "context" {
+            .Var(.Context)
+        } else {
+            fail ParseError.new(.UnexpectedToken, v_span, "unknown EST variable `$v`")
+        }
+    } else if op == "Slot" {
+        est_skip_ws(src, mut sc)
+        let vs = sc.pos
+        let s = est_read_str(src, mut sc, "EST `Slot` expects a string slot name")?
+        .Slot(est_parse_slot_str(s, Span.new(vs, sc.pos))?)
+    } else if op == "!" {
+        let arg = est_parse_unary_arg(src, mut sc, "!")?
+        .Unary { op: .Not, expr: Box.new(move arg) }
+    } else if op == "neg" {
+        let arg = est_parse_unary_arg(src, mut sc, "neg")?
+        .Unary { op: .Neg, expr: Box.new(move arg) }
+    } else if op == "isEmpty" {
+        let arg = est_parse_unary_arg(src, mut sc, "isEmpty")?
+        .MethodCall { receiver: Box.new(move arg), method: "isEmpty", args: [] }
+    } else if est_binary_op_from_key(op) is .Some(bop) {
+        let (lhs, rhs) = est_parse_binary_args(src, mut sc, op)?
+        .Binary { op: bop, lhs: Box.new(move lhs), rhs: Box.new(move rhs) }
+    } else if est_is_binary_method_op(op) {
+        let (lhs, rhs) = est_parse_binary_args(src, mut sc, op)?
+        .MethodCall { receiver: Box.new(move lhs), method: move op, args: [move rhs] }
+    } else if op == "is" {
+        est_parse_is_expr(src, mut sc)?
+    } else if op == "like" {
+        est_parse_like_expr(src, mut sc)?
+    } else if op == "has" {
+        let (lhs, attr) = est_parse_left_attr(src, mut sc, "has")?
+        .Has { target: Box.new(move lhs), attrs: [move attr] }
+    } else if op == "." {
+        let (lhs, attr) = est_parse_left_attr(src, mut sc, ".")?
+        .GetAttr { target: Box.new(move lhs), attr: move attr }
+    } else if op == "if-then-else" {
+        est_parse_if_expr(src, mut sc)?
+    } else if op == "Set" {
+        .Set(est_parse_expr_array(src, mut sc, "Set")?)
+    } else if op == "Record" {
+        est_parse_record_expr(src, mut sc)?
+    } else if est_is_ext_constructor(op) {
+        let args = est_parse_expr_array(src, mut sc, op)?
+        .Call { func: Path.single(op), args: move args }
+    } else if est_is_ext_method(op) {
+        let raw_args = est_parse_expr_array(src, mut sc, op)?
+        if raw_args.is_empty() {
+            fail ParseError.new(.UnexpectedToken, op_span, "EST extension method `$op` requires at least a receiver argument")
+        }
+        let recv = raw_args[0].clone()
+        let rest: Vec<Expr> = Vec.with_capacity<Expr>(raw_args.len() - 1)
+        for i in 1..raw_args.len() {
+            rest.push(raw_args[i].clone())
+        }
+        .MethodCall { receiver: Box.new(move recv), method: move op, args: move rest }
+    } else {
+        fail ParseError.new(.UnexpectedToken, op_span, "unknown EST expression operator `$op`")
+    }
+
+    est_expect_byte(src, mut sc, '}', "EST expression object must contain exactly one operator key")?
+    sc.depth -= 1
+    expr
+}
+
+// ============================================================================
+// Scope, condition, and single policy parsing (`est_*`)
+// ============================================================================
+
+priv fn est_parse_is_in_target(src: str, mut sc: EstScanner, expected_slot: SlotId) -> EntityOrSlot fails { ParseError } {
+    est_expect_byte(src, mut sc, '{', "EST `is` scope `in` field must be a JSON object")?
+    est_enter(mut sc)?
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) == '}' {
+        let p = sc.pos
+        sc.pos += 1
+        sc.depth -= 1
+        fail est_err_at(p, .InvalidScope, "empty `in` object in EST `is` scope constraint")
+    }
+    let ks = sc.pos
+    let first_key = est_read_str(src, mut sc, "invalid EST JSON: expected field name in `is` scope `in` object")?
+    let first_span = Span.new(ks, sc.pos)
+
+    if first_key == "entity" {
+        est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` after `entity`")?
+        let uid = est_parse_uid_any_obj(src, mut sc)?
+        est_expect_byte(src, mut sc, '}', "unexpected extra field in `{\"entity\": ...}`")?
+        sc.depth -= 1
+        return .Entity(move uid)
+    }
+    if first_key == "slot" {
+        est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` after `slot`")?
+        est_skip_ws(src, mut sc)
+        let vs = sc.pos
+        let slot_str = est_read_str(src, mut sc, "`slot` field must be a string")?
+        let slot = est_check_expected_slot(est_parse_slot_str(slot_str, Span.new(vs, sc.pos))?, expected_slot, Span.new(vs, sc.pos))?
+        est_expect_byte(src, mut sc, '}', "unexpected extra field in `{\"slot\": ...}`")?
+        sc.depth -= 1
+        return .Slot(slot)
+    }
+    if first_key == "__entity" {
+        est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` after `__entity`")?
+        let uid = est_parse_uid_plain(src, mut sc)?
+        est_expect_byte(src, mut sc, '}', "unexpected extra field in `{\"__entity\": ...}`")?
+        sc.depth -= 1
+        return .Entity(move uid)
+    }
+    // Also accept direct `{"type": ..., "id": ...}` inside `in`
+    let uid = est_finish_uid_obj(src, mut sc, move first_key, first_span)?
+    sc.depth -= 1
+    .Entity(move uid)
+}
+
+priv fn est_parse_scope_constraint(src: str, mut sc: EstScanner, expected_slot: SlotId) -> EstScopeConstraint fails { ParseError } {
+    est_expect_byte(src, mut sc, '{', "EST scope constraint must be a JSON object")?
+    est_enter(mut sc)?
+    let scope_start = sc.pos
+    let op_opt: Option<str> = .None
+    let op_span = Span.new(sc.pos, sc.pos)
+    let entity_opt: Option<EntityUid> = .None
+    let slot_opt: Option<SlotId> = .None
+    let ty_opt: Option<str> = .None
+    let ty_span = Span.new(sc.pos, sc.pos)
+    let in_opt: Option<EntityOrSlot> = .None
+
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            est_skip_ws(src, mut sc)
+            let ks = sc.pos
+            let k = est_read_str(src, mut sc, "invalid EST JSON: expected field name in scope constraint")?
+            let k_span = Span.new(ks, sc.pos)
+            est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` in scope constraint")?
+            if k == "op" {
+                if op_opt is .Some(_) {
+                    fail ParseError.new(.InvalidScope, k_span, "duplicate `op` field in scope constraint")
+                }
+                est_skip_ws(src, mut sc)
+                let vs = sc.pos
+                let s = est_read_str(src, mut sc, "scope constraint `op` must be a string")?
+                op_span = Span.new(vs, sc.pos)
+                op_opt = .Some(move s)
+            } else if k == "entity" {
+                if entity_opt is .Some(_) {
+                    fail ParseError.new(.InvalidScope, k_span, "duplicate `entity` field in scope constraint")
+                }
+                entity_opt = .Some(est_parse_uid_any_obj(src, mut sc)?)
+            } else if k == "slot" {
+                if slot_opt is .Some(_) {
+                    fail ParseError.new(.InvalidScope, k_span, "duplicate `slot` field in scope constraint")
+                }
+                est_skip_ws(src, mut sc)
+                let vs = sc.pos
+                let slot_str = est_read_str(src, mut sc, "scope constraint `slot` must be a string")?
+                let slot = est_check_expected_slot(est_parse_slot_str(slot_str, Span.new(vs, sc.pos))?, expected_slot, Span.new(vs, sc.pos))?
+                slot_opt = .Some(slot)
+            } else if k == "entity_type" {
+                if ty_opt is .Some(_) {
+                    fail ParseError.new(.InvalidScope, k_span, "duplicate `entity_type` field in scope constraint")
+                }
+                est_skip_ws(src, mut sc)
+                let vs = sc.pos
+                let s = est_read_str(src, mut sc, "scope constraint `entity_type` must be a string")?
+                ty_span = Span.new(vs, sc.pos)
+                ty_opt = .Some(move s)
+            } else if k == "in" {
+                if in_opt is .Some(_) {
+                    fail ParseError.new(.InvalidScope, k_span, "duplicate `in` field in scope constraint")
+                }
+                in_opt = .Some(est_parse_is_in_target(src, mut sc, expected_slot)?)
+            } else {
+                fail ParseError.new(.InvalidScope, k_span, "unexpected field `$k` in scope constraint")
+            }
+
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after scope constraint")?
+    sc.depth -= 1
+    let scope_span = Span.new(scope_start, sc.pos)
+
+    let .Some(op) = op_opt else {
+        fail ParseError.new(.InvalidScope, scope_span, "missing required `op` field in scope constraint")
+    }
+    if op == "All" {
+        if entity_opt.is_some() || slot_opt.is_some() || ty_opt.is_some() || in_opt.is_some() {
+            fail ParseError.new(.InvalidScope, scope_span, "`All` scope constraint must not contain extra fields")
+        }
+        return .Any
+    }
+    if op == "==" || op == "in" {
+        if ty_opt.is_some() || in_opt.is_some() {
+            fail ParseError.new(.InvalidScope, scope_span, "`$op` scope constraint cannot specify `entity_type` or `in`")
+        }
+        if entity_opt.is_some() && slot_opt.is_some() {
+            fail ParseError.new(.InvalidScope, scope_span, "`$op` scope constraint cannot specify both `entity` and `slot`")
+        }
+        let target: EntityOrSlot = if entity_opt is .Some(uid) {
+            .Entity(move uid)
+        } else if slot_opt is .Some(slot) {
+            .Slot(slot)
+        } else {
+            fail ParseError.new(.InvalidScope, scope_span, "`$op` scope constraint requires `entity` or `slot`")
+        }
+        return if op == "==" { .Eq(move target) } else { .In(move target) }
+    }
+    if op == "is" {
+        if entity_opt.is_some() || slot_opt.is_some() {
+            fail ParseError.new(.InvalidScope, scope_span, "`is` scope constraint cannot specify `entity` or `slot` directly; use `in`")
+        }
+        let .Some(ty_str) = ty_opt else {
+            fail ParseError.new(.InvalidScope, scope_span, "`is` scope constraint requires `entity_type`")
+        }
+        let path = est_parse_type_path(ty_str, ty_span)?
+        return match move in_opt {
+            .Some(target) => .IsIn { entity_type: move path, target: move target }
+            .None => .Is(move path)
+        }
+    }
+    fail ParseError.new(.InvalidScope, op_span, "unknown scope constraint op `$op`")
+}
+
+priv fn est_parse_principal_scope(src: str, mut sc: EstScanner) -> PrincipalConstraint fails { ParseError } {
+    match move est_parse_scope_constraint(src, mut sc, .Principal)? {
+        .Any => .Any
+        .Eq(t) => .Eq(move t)
+        .In(t) => .In(move t)
+        .Is(ty) => .Is(move ty)
+        .IsIn { entity_type, target } => .IsIn { entity_type: move entity_type, target: move target }
+    }
+}
+
+priv fn est_parse_resource_scope(src: str, mut sc: EstScanner) -> ResourceConstraint fails { ParseError } {
+    match move est_parse_scope_constraint(src, mut sc, .Resource)? {
+        .Any => .Any
+        .Eq(t) => .Eq(move t)
+        .In(t) => .In(move t)
+        .Is(ty) => .Is(move ty)
+        .IsIn { entity_type, target } => .IsIn { entity_type: move entity_type, target: move target }
+    }
+}
+
+priv fn est_parse_action_scope(src: str, mut sc: EstScanner) -> ActionConstraint fails { ParseError } {
+    est_expect_byte(src, mut sc, '{', "EST action constraint must be a JSON object")?
+    est_enter(mut sc)?
+    let scope_start = sc.pos
+    let op_opt: Option<str> = .None
+    let op_span = Span.new(sc.pos, sc.pos)
+    let entity_opt: Option<EntityUid> = .None
+    let entities_opt: Option<Vec<EntityUid>> = .None
+
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            est_skip_ws(src, mut sc)
+            let ks = sc.pos
+            let k = est_read_str(src, mut sc, "invalid EST JSON: expected field name in action constraint")?
+            let k_span = Span.new(ks, sc.pos)
+            est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` in action constraint")?
+            if k == "op" {
+                if op_opt is .Some(_) {
+                    fail ParseError.new(.InvalidScope, k_span, "duplicate `op` field in action constraint")
+                }
+                est_skip_ws(src, mut sc)
+                let vs = sc.pos
+                let s = est_read_str(src, mut sc, "action constraint `op` must be a string")?
+                op_span = Span.new(vs, sc.pos)
+                op_opt = .Some(move s)
+            } else if k == "entity" {
+                if entity_opt is .Some(_) {
+                    fail ParseError.new(.InvalidScope, k_span, "duplicate `entity` field in action constraint")
+                }
+                entity_opt = .Some(est_parse_uid_any_obj(src, mut sc)?)
+            } else if k == "entities" {
+                if entities_opt is .Some(_) {
+                    fail ParseError.new(.InvalidScope, k_span, "duplicate `entities` field in action constraint")
+                }
+                est_expect_byte(src, mut sc, '[', "action constraint `entities` must be a JSON array")?
+                est_enter(mut sc)?
+                let uids: Vec<EntityUid> = []
+                est_skip_ws(src, mut sc)
+                if sc.pos < src.len() && src.byte(sc.pos) != ']' {
+                    while true {
+                        uids.push(est_parse_uid_any_obj(src, mut sc)?)
+                        est_skip_ws(src, mut sc)
+                        if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                            sc.pos += 1
+                            continue
+                        }
+                        break
+                    }
+                }
+                est_expect_byte(src, mut sc, ']', "invalid EST JSON: expected `]` after action `entities`")?
+                sc.depth -= 1
+                entities_opt = .Some(move uids)
+            } else {
+                fail ParseError.new(.InvalidScope, k_span, "unexpected field `$k` in action constraint")
+            }
+
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after action constraint")?
+    sc.depth -= 1
+    let scope_span = Span.new(scope_start, sc.pos)
+
+    let .Some(op) = op_opt else {
+        fail ParseError.new(.InvalidScope, scope_span, "missing required `op` field in action constraint")
+    }
+    if op == "All" {
+        if entity_opt.is_some() || entities_opt.is_some() {
+            fail ParseError.new(.InvalidScope, scope_span, "`All` action constraint must not contain `entity` or `entities`")
+        }
+        return .Any
+    }
+    if op == "==" {
+        if entities_opt.is_some() {
+            fail ParseError.new(.InvalidScope, scope_span, "`==` action constraint cannot specify `entities`")
+        }
+        let .Some(uid) = entity_opt else {
+            fail ParseError.new(.InvalidScope, scope_span, "`==` action constraint requires `entity`")
+        }
+        return .Eq(move uid)
+    }
+    if op == "in" {
+        if entity_opt.is_some() && entities_opt.is_some() {
+            fail ParseError.new(.InvalidScope, scope_span, "`in` action constraint cannot specify both `entity` and `entities`")
+        }
+        if entity_opt is .Some(uid) {
+            return .In(move uid)
+        }
+        if entities_opt is .Some(uids) {
+            return .InSet(move uids)
+        }
+        fail ParseError.new(.InvalidScope, scope_span, "`in` action constraint requires `entity` or `entities`")
+    }
+    fail ParseError.new(.InvalidScope, op_span, "unknown action constraint op `$op`")
+}
+
+priv fn est_parse_annotations(src: str, mut sc: EstScanner) -> Vec<Annotation> fails { ParseError } {
+    est_expect_byte(src, mut sc, '{', "EST `annotations` must be a JSON object")?
+    est_enter(mut sc)?
+    let anns: Vec<Annotation> = []
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            est_skip_ws(src, mut sc)
+            let ks = sc.pos
+            let key = est_read_str(src, mut sc, "invalid EST JSON: expected annotation key string")?
+            let k_span = Span.new(ks, sc.pos)
+            if !est_is_valid_any_ident(key) {
+                fail ParseError.new(.UnexpectedToken, k_span, "invalid Cedar annotation key `$key`")
+            }
+            for existing in anns {
+                if existing.key == key {
+                    fail ParseError.new(.DuplicateAnnotation, k_span, "duplicate annotation `@$key` on policy")
+                }
+            }
+            est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` after annotation key")?
+            est_skip_ws(src, mut sc)
+            let val: Option<str> = if sc.pos < src.len() && src.byte(sc.pos) == 'n' && est_matches_lit(src, sc.pos, "null") {
+                sc.pos += 4
+                .None
+            } else {
+                .Some(est_read_str(src, mut sc, "annotation value must be a string")?)
+            }
+            anns.push(Annotation {
+                key: move key,
+                value: move val,
+                span: Span.new(ks, sc.pos),
+            })
+
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after `annotations`")?
+    sc.depth -= 1
+    anns
+}
+
+priv fn est_parse_conditions(src: str, mut sc: EstScanner) -> Vec<Condition> fails { ParseError } {
+    est_expect_byte(src, mut sc, '[', "EST `conditions` must be a JSON array")?
+    est_enter(mut sc)?
+    let conds: Vec<Condition> = []
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != ']' {
+        while true {
+            est_skip_ws(src, mut sc)
+            let c_start = sc.pos
+            est_expect_byte(src, mut sc, '{', "EST condition entry must be a JSON object")?
+            est_enter(mut sc)?
+            let kind_opt: Option<ConditionKind> = .None
+            let body_opt: Option<Expr> = .None
+
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+                while true {
+                    est_skip_ws(src, mut sc)
+                    let ks = sc.pos
+                    let k = est_read_str(src, mut sc, "invalid EST JSON: expected field name in condition object")?
+                    let k_span = Span.new(ks, sc.pos)
+                    est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` in condition object")?
+                    if k == "kind" {
+                        if kind_opt is .Some(_) {
+                            fail ParseError.new(.UnexpectedToken, k_span, "duplicate `kind` field in condition")
+                        }
+                        est_skip_ws(src, mut sc)
+                        let vs = sc.pos
+                        let ks_val = est_read_str(src, mut sc, "condition `kind` must be `\"when\"` or `\"unless\"`")?
+                        let v_span = Span.new(vs, sc.pos)
+                        if ks_val == "when" {
+                            kind_opt = .Some(.When)
+                        } else if ks_val == "unless" {
+                            kind_opt = .Some(.Unless)
+                        } else {
+                            fail ParseError.new(.UnexpectedToken, v_span, "unknown condition kind `$ks_val`; expected `when` or `unless`")
+                        }
+                    } else if k == "body" {
+                        if body_opt is .Some(_) {
+                            fail ParseError.new(.UnexpectedToken, k_span, "duplicate `body` field in condition")
+                        }
+                        body_opt = .Some(est_parse_expr(src, mut sc)?)
+                    } else {
+                        fail ParseError.new(.UnexpectedToken, k_span, "unexpected field `$k` in condition object")
+                    }
+
+                    est_skip_ws(src, mut sc)
+                    if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                        sc.pos += 1
+                        continue
+                    }
+                    break
+                }
+            }
+            est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after condition object")?
+            sc.depth -= 1
+            let c_span = Span.new(c_start, sc.pos)
+
+            let .Some(kind) = kind_opt else {
+                fail ParseError.new(.UnexpectedToken, c_span, "missing required `kind` field in condition")
+            }
+            let .Some(body) = body_opt else {
+                fail ParseError.new(.UnexpectedToken, c_span, "missing required `body` field in condition")
+            }
+            conds.push(Condition { kind, body: move body, span: c_span })
+
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    est_expect_byte(src, mut sc, ']', "invalid EST JSON: expected `]` after `conditions` array")?
+    sc.depth -= 1
+    conds
+}
+
+priv fn est_finish_policy_obj(
+    src: str,
+    mut sc: EstScanner,
+    move first_key: str,
+    first_span: Span,
+    obj_start: u64,
+) -> Policy fails { ParseError } {
+    let effect_opt: Option<Effect> = .None
+    let principal_opt: Option<PrincipalConstraint> = .None
+    let action_opt: Option<ActionConstraint> = .None
+    let resource_opt: Option<ResourceConstraint> = .None
+    let conditions_opt: Option<Vec<Condition>> = .None
+    let annotations_opt: Option<Vec<Annotation>> = .None
+
+    let k = move first_key
+    let k_span = first_span
+    let is_first = true
+
+    while true {
+        if !is_first {
+            est_skip_ws(src, mut sc)
+            let ks = sc.pos
+            k = est_read_str(src, mut sc, "invalid EST JSON: expected field name in policy object")?
+            k_span = Span.new(ks, sc.pos)
+        }
+        is_first = false
+        est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` after field `$k` in policy object")?
+
+        if k == "effect" {
+            if effect_opt is .Some(_) {
+                fail ParseError.new(.UnexpectedToken, k_span, "duplicate `effect` field in policy object")
+            }
+            est_skip_ws(src, mut sc)
+            let vs = sc.pos
+            let eff_s = est_read_str(src, mut sc, "policy `effect` must be `\"permit\"` or `\"forbid\"`")?
+            let v_span = Span.new(vs, sc.pos)
+            if eff_s == "permit" {
+                effect_opt = .Some(.Permit)
+            } else if eff_s == "forbid" {
+                effect_opt = .Some(.Forbid)
+            } else {
+                fail ParseError.new(.UnexpectedToken, v_span, "unknown policy effect `$eff_s`; expected `permit` or `forbid`")
+            }
+        } else if k == "principal" {
+            if principal_opt is .Some(_) {
+                fail ParseError.new(.UnexpectedToken, k_span, "duplicate `principal` field in policy object")
+            }
+            principal_opt = .Some(est_parse_principal_scope(src, mut sc)?)
+        } else if k == "action" {
+            if action_opt is .Some(_) {
+                fail ParseError.new(.UnexpectedToken, k_span, "duplicate `action` field in policy object")
+            }
+            action_opt = .Some(est_parse_action_scope(src, mut sc)?)
+        } else if k == "resource" {
+            if resource_opt is .Some(_) {
+                fail ParseError.new(.UnexpectedToken, k_span, "duplicate `resource` field in policy object")
+            }
+            resource_opt = .Some(est_parse_resource_scope(src, mut sc)?)
+        } else if k == "conditions" {
+            if conditions_opt is .Some(_) {
+                fail ParseError.new(.UnexpectedToken, k_span, "duplicate `conditions` field in policy object")
+            }
+            conditions_opt = .Some(est_parse_conditions(src, mut sc)?)
+        } else if k == "annotations" {
+            if annotations_opt is .Some(_) {
+                fail ParseError.new(.UnexpectedToken, k_span, "duplicate `annotations` field in policy object")
+            }
+            annotations_opt = .Some(est_parse_annotations(src, mut sc)?)
+        } else {
+            fail ParseError.new(.UnexpectedToken, k_span, "unexpected field `$k` in EST policy object")
+        }
+
+        est_skip_ws(src, mut sc)
+        if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+            sc.pos += 1
+            continue
+        }
+        break
+    }
+
+    est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after policy object")?
+    let pol_span = Span.new(obj_start, sc.pos)
+
+    let .Some(effect) = effect_opt else {
+        fail ParseError.new(.UnexpectedToken, pol_span, "missing required `effect` field in EST policy")
+    }
+    let .Some(principal) = principal_opt else {
+        fail ParseError.new(.InvalidScope, pol_span, "missing required `principal` field in EST policy")
+    }
+    let .Some(action) = action_opt else {
+        fail ParseError.new(.InvalidScope, pol_span, "missing required `action` field in EST policy")
+    }
+    let .Some(resource) = resource_opt else {
+        fail ParseError.new(.InvalidScope, pol_span, "missing required `resource` field in EST policy")
+    }
+    let conditions: Vec<Condition> = match move conditions_opt {
+        .Some(c) => move c
+        .None => []
+    }
+    let annotations: Vec<Annotation> = match move annotations_opt {
+        .Some(a) => move a
+        .None => []
+    }
+
+    Policy {
+        annotations: move annotations,
+        effect,
+        principal: move principal,
+        action: move action,
+        resource: move resource,
+        conditions: move conditions,
+        span: pol_span,
+    }
+}
+
+priv fn est_parse_policy_obj(src: str, mut sc: EstScanner) -> Policy fails { ParseError } {
+    est_skip_ws(src, mut sc)
+    let obj_start = sc.pos
+    est_expect_byte(src, mut sc, '{', "EST policy must be a JSON object")?
+    est_enter(mut sc)?
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) == '}' {
+        let p = sc.pos
+        sc.pos += 1
+        sc.depth -= 1
+        fail est_err_at(p, .UnexpectedToken, "empty JSON object is not a valid EST policy")
+    }
+    let ks = sc.pos
+    let first_key = est_read_str(src, mut sc, "invalid EST JSON: expected field name in policy object")?
+    let first_span = Span.new(ks, sc.pos)
+    let pol = est_finish_policy_obj(src, mut sc, move first_key, first_span, obj_start)?
+    sc.depth -= 1
+    pol
+}
+
+priv fn est_parse_policy_or_str(src: str, mut sc: EstScanner) -> Policy fails { ParseError } {
+    est_skip_ws(src, mut sc)
+    if sc.pos >= src.len() {
+        fail est_err_at(sc.pos, .UnexpectedEof, "expected EST policy object or Cedar policy string")
+    }
+    let c = src.byte(sc.pos)
+    if c == '"' {
+        let s = est_read_str(src, mut sc, "expected Cedar policy string")?
+        return parse_policy(s)?
+    }
+    if c == '{' {
+        return est_parse_policy_obj(src, mut sc)?
+    }
+    fail est_err_at(sc.pos, .UnexpectedToken, "policy map entry must be an EST JSON object or a Cedar policy string")
+}
+
+// ============================================================================
+// PolicySet JSON parsing (`staticPolicies`, `templates`, `templateLinks`)
+// ============================================================================
+
+priv fn est_parse_link_uid(src: str, mut sc: EstScanner) -> EntityUid fails { ParseError } {
+    est_skip_ws(src, mut sc)
+    if sc.pos >= src.len() {
+        fail est_err_at(sc.pos, .UnexpectedEof, "expected entity UID in template link values")
+    }
+    let c = src.byte(sc.pos)
+    if c == '"' {
+        let s_start = sc.pos
+        let s = est_read_str(src, mut sc, "expected entity UID string")?
+        let expr = parse_expr(s)?
+        match expr {
+            .EntityUid(uid) => return uid
+            _ => fail ParseError.new(.InvalidEntityUid, Span.new(s_start, sc.pos), "expected entity UID, got `$s`")
+        }
+    }
+    if c == '{' {
+        return est_parse_uid_any_obj(src, mut sc)?
+    }
+    fail est_err_at(sc.pos, .InvalidEntityUid, "expected entity UID object or string in template link values")
+}
+
+priv fn est_parse_link_values(src: str, mut sc: EstScanner) -> EstLinkValues fails { ParseError } {
+    est_expect_byte(src, mut sc, '{', "template link `values` must be a JSON object")?
+    est_enter(mut sc)?
+    let principal_opt: Option<EntityUid> = .None
+    let resource_opt: Option<EntityUid> = .None
+
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            est_skip_ws(src, mut sc)
+            let ks = sc.pos
+            let k = est_read_str(src, mut sc, "invalid EST JSON: expected slot name in template link `values`")?
+            let k_span = Span.new(ks, sc.pos)
+            est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` in template link `values`")?
+            if k == "?principal" || k == "principal" {
+                if principal_opt is .Some(_) {
+                    fail ParseError.new(.InvalidScope, k_span, "duplicate `?principal` binding in template link `values`")
+                }
+                principal_opt = .Some(est_parse_link_uid(src, mut sc)?)
+            } else if k == "?resource" || k == "resource" {
+                if resource_opt is .Some(_) {
+                    fail ParseError.new(.InvalidScope, k_span, "duplicate `?resource` binding in template link `values`")
+                }
+                resource_opt = .Some(est_parse_link_uid(src, mut sc)?)
+            } else {
+                fail ParseError.new(.InvalidScope, k_span, "unexpected slot `$k` in template link `values`")
+            }
+
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after template link `values`")?
+    sc.depth -= 1
+    EstLinkValues {
+        principal: move principal_opt,
+        resource: move resource_opt,
+    }
+}
+
+priv fn est_parse_template_links(src: str, mut sc: EstScanner) -> Vec<EstLinkEntry> fails { ParseError } {
+    est_expect_byte(src, mut sc, '[', "`templateLinks` must be a JSON array")?
+    est_enter(mut sc)?
+    let out: Vec<EstLinkEntry> = []
+
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != ']' {
+        while true {
+            est_skip_ws(src, mut sc)
+            let entry_start = sc.pos
+            est_expect_byte(src, mut sc, '{', "template link entry must be a JSON object")?
+            est_enter(mut sc)?
+            let tpl_id_opt: Option<str> = .None
+            let new_id_opt: Option<str> = .None
+            let vals_opt: Option<EstLinkValues> = .None
+
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+                while true {
+                    est_skip_ws(src, mut sc)
+                    let ks = sc.pos
+                    let k = est_read_str(src, mut sc, "invalid EST JSON: expected field name in template link")?
+                    let k_span = Span.new(ks, sc.pos)
+                    est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` in template link")?
+                    if k == "templateId" || k == "template_id" {
+                        if tpl_id_opt is .Some(_) {
+                            fail ParseError.new(.UnexpectedToken, k_span, "duplicate `templateId` field in template link")
+                        }
+                        tpl_id_opt = .Some(est_read_str(src, mut sc, "`templateId` must be a string")?)
+                    } else if k == "newId" || k == "link_id" {
+                        if new_id_opt is .Some(_) {
+                            fail ParseError.new(.UnexpectedToken, k_span, "duplicate `newId` field in template link")
+                        }
+                        new_id_opt = .Some(est_read_str(src, mut sc, "`newId` must be a string")?)
+                    } else if k == "values" || k == "args" {
+                        if vals_opt is .Some(_) {
+                            fail ParseError.new(.UnexpectedToken, k_span, "duplicate `values` field in template link")
+                        }
+                        vals_opt = .Some(est_parse_link_values(src, mut sc)?)
+                    } else {
+                        fail ParseError.new(.UnexpectedToken, k_span, "unexpected field `$k` in template link")
+                    }
+
+                    est_skip_ws(src, mut sc)
+                    if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                        sc.pos += 1
+                        continue
+                    }
+                    break
+                }
+            }
+            est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after template link")?
+            sc.depth -= 1
+            let entry_span = Span.new(entry_start, sc.pos)
+
+            let .Some(template_id) = tpl_id_opt else {
+                fail ParseError.new(.UnexpectedToken, entry_span, "missing required `templateId` field in template link")
+            }
+            let .Some(new_id) = new_id_opt else {
+                fail ParseError.new(.UnexpectedToken, entry_span, "missing required `newId` field in template link")
+            }
+            let vals = match move vals_opt {
+                .Some(v) => move v
+                .None => EstLinkValues { principal: .None, resource: .None }
+            }
+            out.push(EstLinkEntry {
+                template_id: move template_id,
+                new_id: move new_id,
+                principal: move vals.principal,
+                resource: move vals.resource,
+                span: entry_span,
+            })
+
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    est_expect_byte(src, mut sc, ']', "invalid EST JSON: expected `]` after `templateLinks`")?
+    sc.depth -= 1
+    out
+}
+
+priv fn est_parse_static_policies_map(src: str, mut sc: EstScanner) -> (Vec<str>, Vec<Policy>) fails { ParseError } {
+    est_expect_byte(src, mut sc, '{', "`staticPolicies` must be a JSON object")?
+    est_enter(mut sc)?
+    let ids: Vec<str> = []
+    let policies: Vec<Policy> = []
+
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            est_skip_ws(src, mut sc)
+            let ks = sc.pos
+            let id = est_read_str(src, mut sc, "invalid EST JSON: expected policy ID string in `staticPolicies`")?
+            let k_span = Span.new(ks, sc.pos)
+            for existing in ids {
+                if existing == id {
+                    fail ParseError.new(.UnexpectedToken, k_span, "duplicate policy ID `$id` in `staticPolicies`")
+                }
+            }
+            est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` after policy ID in `staticPolicies`")?
+            let pol = est_parse_policy_or_str(src, mut sc)?
+            if policy_has_slots(pol) {
+                fail ParseError.new(.InvalidScope, k_span, "static policy `$id` cannot contain template slots")
+            }
+            ids.push(move id)
+            policies.push(move pol)
+
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after `staticPolicies`")?
+    sc.depth -= 1
+    (move ids, move policies)
+}
+
+priv fn est_parse_templates_map(src: str, mut sc: EstScanner) -> Vec<EstTemplateEntry> fails { ParseError } {
+    est_expect_byte(src, mut sc, '{', "`templates` must be a JSON object")?
+    est_enter(mut sc)?
+    let templates: Vec<EstTemplateEntry> = []
+
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            est_skip_ws(src, mut sc)
+            let ks = sc.pos
+            let id = est_read_str(src, mut sc, "invalid EST JSON: expected template ID string in `templates`")?
+            let k_span = Span.new(ks, sc.pos)
+            for existing in templates {
+                if existing.id == id {
+                    fail ParseError.new(.UnexpectedToken, k_span, "duplicate template ID `$id` in `templates`")
+                }
+            }
+            est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` after template ID in `templates`")?
+            let pol = est_parse_policy_or_str(src, mut sc)?
+            if !policy_has_slots(pol) {
+                fail ParseError.new(.InvalidScope, k_span, "template `$id` must contain at least one template slot")
+            }
+            templates.push(EstTemplateEntry { id: move id, policy: move pol })
+
+            est_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after `templates`")?
+    sc.depth -= 1
+    templates
+}
+
+priv fn est_finish_policy_set_obj(
+    src: str,
+    mut sc: EstScanner,
+    move first_key: str,
+    first_span: Span,
+) -> PolicySet fails { ParseError } {
+    let seen_static = false
+    let seen_templates = false
+    let seen_links = false
+    let static_ids: Vec<str> = []
+    let static_policies: Vec<Policy> = []
+    let templates: Vec<EstTemplateEntry> = []
+    let links: Vec<EstLinkEntry> = []
+
+    let k = move first_key
+    let k_span = first_span
+    let is_first = true
+
+    while true {
+        if !is_first {
+            est_skip_ws(src, mut sc)
+            let ks = sc.pos
+            k = est_read_str(src, mut sc, "invalid EST JSON: expected field name in policy set object")?
+            k_span = Span.new(ks, sc.pos)
+        }
+        is_first = false
+        est_expect_byte(src, mut sc, ':', "invalid EST JSON: expected `:` after field `$k` in policy set object")?
+
+        if k == "staticPolicies" {
+            if seen_static {
+                fail ParseError.new(.UnexpectedToken, k_span, "duplicate `staticPolicies` field in policy set")
+            }
+            seen_static = true
+            let (ids, pols) = est_parse_static_policies_map(src, mut sc)?
+            static_ids = move ids
+            static_policies = move pols
+        } else if k == "templates" {
+            if seen_templates {
+                fail ParseError.new(.UnexpectedToken, k_span, "duplicate `templates` field in policy set")
+            }
+            seen_templates = true
+            templates = est_parse_templates_map(src, mut sc)?
+        } else if k == "templateLinks" {
+            if seen_links {
+                fail ParseError.new(.UnexpectedToken, k_span, "duplicate `templateLinks` field in policy set")
+            }
+            seen_links = true
+            links = est_parse_template_links(src, mut sc)?
+        } else {
+            fail ParseError.new(.UnexpectedToken, k_span, "unexpected field `$k` in Cedar JSON policy set")
+        }
+
+        est_skip_ws(src, mut sc)
+        if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+            sc.pos += 1
+            continue
+        }
+        break
+    }
+
+    est_expect_byte(src, mut sc, '}', "invalid EST JSON: expected `}` after policy set object")?
+
+    // Reject policy ID collisions between `staticPolicies` and `templates`
+    for t in templates {
+        for sid in static_ids {
+            if sid == t.id {
+                fail ParseError.new(.UnexpectedToken, t.policy.span, "duplicate policy/template ID `${t.id}` across `staticPolicies` and `templates`")
+            }
+        }
+    }
+
+    let out: Vec<Policy> = Vec.with_capacity<Policy>(static_policies.len() + templates.len() + links.len())
+    for p in static_policies {
+        out.push(p.clone())
+    }
+
+    if links.is_empty() {
+        for t in templates {
+            out.push(t.policy.clone())
+        }
+    } else {
+        let used_link_ids: Vec<str> = Vec.with_capacity<str>(static_ids.len() + templates.len() + links.len())
+        for sid in static_ids {
+            used_link_ids.push(sid.clone())
+        }
+        for t in templates {
+            used_link_ids.push(t.id.clone())
+        }
+        for link in links {
+            for uid_s in used_link_ids {
+                if uid_s == link.new_id {
+                    fail ParseError.new(.UnexpectedToken, link.span, "duplicate policy ID `${link.new_id}` in `templateLinks`")
+                }
+            }
+            used_link_ids.push(link.new_id.clone())
+
+            let found_idx: Option<u64> = .None
+            for i in 0..templates.len() {
+                if templates[i].id == link.template_id {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = found_idx else {
+                fail ParseError.new(.InvalidScope, link.span, "template `${link.template_id}` referenced by `templateLinks` not found")
+            }
+            let tlink = TemplateLink {
+                template_id: link.template_id.clone(),
+                link_id: link.new_id.clone(),
+                principal: link.principal.clone(),
+                resource: link.resource.clone(),
+            }
+            let linked = link_policy(templates[idx].policy, tlink) catch {
+                EvalError { message, .. } => fail ParseError.new(.InvalidScope, link.span, message)
+            }
+            out.push(move linked)
+        }
+    }
+
+    PolicySet { policies: move out }
+}
+
+// ============================================================================
+// Public EST JSON parser entrypoints
+// ============================================================================
+
+/// Parse a single Cedar 4.x JSON EST policy object into a `Policy`.
+pub fn parse_policy_json(src: str) -> Policy fails { ParseError } {
+    let sc = EstScanner { pos: 0, depth: 0 }
+    let pol = est_parse_policy_obj(src, mut sc)?
+    est_expect_eof(src, mut sc)?
+    pol
+}
+
+/// Parse a Cedar 4.x JSON PolicySet (`{"staticPolicies": ..., "templates": ..., "templateLinks": ...}`)
+/// or a single Cedar 4.x JSON EST Policy object (`{"effect": ..., ...}`) into a `PolicySet`.
+pub fn parse_policy_set_json(src: str) -> PolicySet fails { ParseError } {
+    let sc = EstScanner { pos: 0, depth: 0 }
+    est_skip_ws(src, mut sc)
+    let obj_start = sc.pos
+    est_expect_byte(src, mut sc, '{', "Cedar JSON policy set must be a JSON object")?
+    est_enter(mut sc)?
+    est_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) == '}' {
+        let p = sc.pos
+        sc.pos += 1
+        sc.depth -= 1
+        fail est_err_at(p, .UnexpectedToken, "empty JSON object is not a valid Cedar policy or policy set")
+    }
+    let ks = sc.pos
+    let first_key = est_read_str(src, mut sc, "invalid EST JSON: expected field name in root object")?
+    let first_span = Span.new(ks, sc.pos)
+
+    let ps: PolicySet = if first_key == "staticPolicies" || first_key == "templates" || first_key == "templateLinks" {
+        est_finish_policy_set_obj(src, mut sc, move first_key, first_span)?
+    } else if first_key == "effect"
+        || first_key == "principal"
+        || first_key == "action"
+        || first_key == "resource"
+        || first_key == "conditions"
+        || first_key == "annotations"
+    {
+        let pol = est_finish_policy_obj(src, mut sc, move first_key, first_span, obj_start)?
+        PolicySet { policies: [move pol] }
+    } else {
+        fail ParseError.new(.UnexpectedToken, first_span, "unexpected field `$first_key` in Cedar JSON policy or policy set")
+    }
+
+    sc.depth -= 1
+    est_expect_eof(src, mut sc)?
+    ps
+}
+
+// ============================================================================
+// Canonical Cedar 4.x JSON EST serializer (`est_*`)
+// ============================================================================
+
+priv fn est_hex_digit(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'a' + (v - 10) }
+}
+
+priv fn est_write_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let n = s.len()
+    let run_start: u64 = 0
+    for i in 0..n {
+        let b = s.byte(i)
+        let needs_escape = b < 0x20 || b == '"' || b == '\\'
+        if needs_escape {
+            if i > run_start {
+                let seg: view str = s[run_start..i]
+                out.push_str(seg)
+            }
+            match b {
+                '"' => out.push_str("\\\"")
+                '\\' => out.push_str("\\\\")
+                8 => out.push_str("\\b")
+                12 => out.push_str("\\f")
+                '\n' => out.push_str("\\n")
+                '\r' => out.push_str("\\r")
+                '\t' => out.push_str("\\t")
+                _ => {
+                    out.push_str("\\u00")
+                    out.push_byte(est_hex_digit(b >> 4))
+                    out.push_byte(est_hex_digit(b & 0x0F))
+                }
+            }
+            run_start = i + 1
+        }
+    }
+    if run_start < n {
+        let tail: view str = s[run_start..n]
+        out.push_str(tail)
+    }
+    out.push_byte('"')
+}
+
+priv fn est_format_path_str(path: Path) -> str {
+    if path.namespaces.is_empty() {
+        return path.basename.clone()
+    }
+    let buf = std.bytes.Bytes.with_capacity(32)
+    for ns in path.namespaces {
+        buf.push_str(ns)
+        buf.push_str("::")
+    }
+    buf.push_str(path.basename)
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move buf)) ?? path.basename.clone()
+}
+
+priv fn est_write_uid(mut out: std.bytes.Bytes, uid: EntityUid) {
+    out.push_str("{\"type\":")
+    est_write_json_str(mut out, est_format_path_str(uid.entity_type))
+    out.push_str(",\"id\":")
+    est_write_json_str(mut out, uid.id)
+    out.push_byte('}')
+}
+
+priv fn est_slot_str(slot: SlotId) -> str {
+    if slot is .Principal { "?principal" } else { "?resource" }
+}
+
+priv fn est_write_entity_or_slot_field(mut out: std.bytes.Bytes, target: EntityOrSlot) {
+    match target {
+        .Entity(uid) => {
+            out.push_str("\"entity\":")
+            est_write_uid(mut out, uid)
+        }
+        .Slot(slot) => {
+            out.push_str("\"slot\":")
+            est_write_json_str(mut out, est_slot_str(slot))
+        }
+    }
+}
+
+priv fn est_write_scope_eq(mut out: std.bytes.Bytes, target: EntityOrSlot) {
+    out.push_str("{\"op\":\"==\",")
+    est_write_entity_or_slot_field(mut out, target)
+    out.push_byte('}')
+}
+
+priv fn est_write_scope_in(mut out: std.bytes.Bytes, target: EntityOrSlot) {
+    out.push_str("{\"op\":\"in\",")
+    est_write_entity_or_slot_field(mut out, target)
+    out.push_byte('}')
+}
+
+priv fn est_write_scope_is(mut out: std.bytes.Bytes, entity_type: Path) {
+    out.push_str("{\"op\":\"is\",\"entity_type\":")
+    est_write_json_str(mut out, est_format_path_str(entity_type))
+    out.push_byte('}')
+}
+
+priv fn est_write_scope_is_in(mut out: std.bytes.Bytes, entity_type: Path, target: EntityOrSlot) {
+    out.push_str("{\"op\":\"is\",\"entity_type\":")
+    est_write_json_str(mut out, est_format_path_str(entity_type))
+    out.push_str(",\"in\":{")
+    est_write_entity_or_slot_field(mut out, target)
+    out.push_str("}}")
+}
+
+priv fn est_binary_op_key(op: BinaryOp) -> str {
+    match op {
+        .Or => "||"
+        .And => "&&"
+        .Eq => "=="
+        .Neq => "!="
+        .Lt => "<"
+        .Lte => "<="
+        .Gt => ">"
+        .Gte => ">="
+        .In => "in"
+        .Add => "+"
+        .Sub => "-"
+        .Mul => "*"
+    }
+}
+
+priv fn est_desugar_has_chain(target: Expr, attrs: Vec<str>) -> Expr {
+    if attrs.is_empty() {
+        return .BoolLit(true)
+    }
+    let cur = Expr.Has {
+        target: Box.new(target.clone()),
+        attrs: [attrs[0].clone()],
+    }
+    let chain = Expr.GetAttr {
+        target: Box.new(target.clone()),
+        attr: attrs[0].clone(),
+    }
+    for i in 1..attrs.len() {
+        let step = Expr.Has {
+            target: Box.new(chain.clone()),
+            attrs: [attrs[i].clone()],
+        }
+        cur = Expr.Binary {
+            op: .And,
+            lhs: Box.new(move cur),
+            rhs: Box.new(move step),
+        }
+        if i + 1 < attrs.len() {
+            chain = Expr.GetAttr {
+                target: Box.new(move chain),
+                attr: attrs[i].clone(),
+            }
+        }
+    }
+    cur
+}
+
+priv fn est_write_expr(mut out: std.bytes.Bytes, expr: Expr) {
+    match expr {
+        .BoolLit(b) => {
+            out.push_str(if b { "{\"Value\":true}" } else { "{\"Value\":false}" })
+        }
+        .IntLit(n) => {
+            out.push_str("{\"Value\":")
+            out.push_i64(n)
+            out.push_byte('}')
+        }
+        .StrLit(s) => {
+            out.push_str("{\"Value\":")
+            est_write_json_str(mut out, s)
+            out.push_byte('}')
+        }
+        .EntityUid(uid) => {
+            out.push_str("{\"Value\":{\"__entity\":")
+            est_write_uid(mut out, uid)
+            out.push_str("}}")
+        }
+        .Var(v) => {
+            out.push_str("{\"Var\":")
+            let name = match v {
+                .Principal => "\"principal\""
+                .Action => "\"action\""
+                .Resource => "\"resource\""
+                .Context => "\"context\""
+            }
+            out.push_str(name)
+            out.push_byte('}')
+        }
+        .Slot(s) => {
+            out.push_str("{\"Slot\":")
+            est_write_json_str(mut out, est_slot_str(s))
+            out.push_byte('}')
+        }
+        .Unary { op, expr: inner } => {
+            out.push_str(if op is .Not { "{\"!\":{\"arg\":" } else { "{\"neg\":{\"arg\":" })
+            est_write_expr(mut out, inner.view())
+            out.push_str("}}")
+        }
+        .Binary { op, lhs, rhs } => {
+            out.push_byte('{')
+            est_write_json_str(mut out, est_binary_op_key(op))
+            out.push_str(":{\"left\":")
+            est_write_expr(mut out, lhs.view())
+            out.push_str(",\"right\":")
+            est_write_expr(mut out, rhs.view())
+            out.push_str("}}")
+        }
+        .Has { target, attrs } => {
+            if attrs.len() == 1 {
+                out.push_str("{\"has\":{\"left\":")
+                est_write_expr(mut out, target.view())
+                out.push_str(",\"attr\":")
+                est_write_json_str(mut out, attrs[0])
+                out.push_str("}}")
+            } else {
+                let desugared = est_desugar_has_chain(target.view(), attrs)
+                est_write_expr(mut out, desugared)
+            }
+        }
+        .Like { target, pattern } => {
+            out.push_str("{\"like\":{\"left\":")
+            est_write_expr(mut out, target.view())
+            out.push_str(",\"pattern\":[")
+            for i in 0..pattern.len() {
+                if i > 0 { out.push_byte(',') }
+                match pattern[i] {
+                    .Wildcard => out.push_str("\"Wildcard\"")
+                    .Literal(s) => {
+                        out.push_str("{\"Literal\":")
+                        est_write_json_str(mut out, s)
+                        out.push_byte('}')
+                    }
+                }
+            }
+            out.push_str("]}}")
+        }
+        .Is { target, entity_type, in_entity } => {
+            out.push_str("{\"is\":{\"left\":")
+            est_write_expr(mut out, target.view())
+            out.push_str(",\"entity_type\":")
+            est_write_json_str(mut out, est_format_path_str(entity_type))
+            if in_entity is .Some(in_box) {
+                out.push_str(",\"in\":")
+                est_write_expr(mut out, in_box.view())
+            }
+            out.push_str("}}")
+        }
+        .GetAttr { target, attr } => {
+            out.push_str("{\".\":{\"left\":")
+            est_write_expr(mut out, target.view())
+            out.push_str(",\"attr\":")
+            est_write_json_str(mut out, attr)
+            out.push_str("}}")
+        }
+        .If { cond, then_expr, else_expr } => {
+            out.push_str("{\"if-then-else\":{\"if\":")
+            est_write_expr(mut out, cond.view())
+            out.push_str(",\"then\":")
+            est_write_expr(mut out, then_expr.view())
+            out.push_str(",\"else\":")
+            est_write_expr(mut out, else_expr.view())
+            out.push_str("}}")
+        }
+        .Set(items) => {
+            out.push_str("{\"Set\":[")
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                est_write_expr(mut out, items[i])
+            }
+            out.push_str("]}")
+        }
+        .Record(entries) => {
+            out.push_str("{\"Record\":{")
+            for i in 0..entries.len() {
+                if i > 0 { out.push_byte(',') }
+                est_write_json_str(mut out, entries[i].key)
+                out.push_byte(':')
+                est_write_expr(mut out, entries[i].value)
+            }
+            out.push_str("}}")
+        }
+        .Call { func, args } => {
+            out.push_byte('{')
+            est_write_json_str(mut out, est_format_path_str(func))
+            out.push_str(":[")
+            for i in 0..args.len() {
+                if i > 0 { out.push_byte(',') }
+                est_write_expr(mut out, args[i])
+            }
+            out.push_str("]}")
+        }
+        .MethodCall { receiver, method, args } => {
+            if method == "isEmpty" && args.is_empty() {
+                out.push_str("{\"isEmpty\":{\"arg\":")
+                est_write_expr(mut out, receiver.view())
+                out.push_str("}}")
+            } else if est_is_binary_method_op(method) && args.len() == 1 {
+                out.push_byte('{')
+                est_write_json_str(mut out, method)
+                out.push_str(":{\"left\":")
+                est_write_expr(mut out, receiver.view())
+                out.push_str(",\"right\":")
+                est_write_expr(mut out, args[0])
+                out.push_str("}}")
+            } else {
+                out.push_byte('{')
+                est_write_json_str(mut out, method)
+                out.push_str(":[")
+                est_write_expr(mut out, receiver.view())
+                for arg in args {
+                    out.push_byte(',')
+                    est_write_expr(mut out, arg)
+                }
+                out.push_str("]}")
+            }
+        }
+    }
+}
+
+priv fn est_write_policy(mut out: std.bytes.Bytes, p: Policy) {
+    out.push_str("{\"effect\":")
+    out.push_str(if p.effect is .Permit { "\"permit\"" } else { "\"forbid\"" })
+
+    if !p.annotations.is_empty() {
+        out.push_str(",\"annotations\":{")
+        for i in 0..p.annotations.len() {
+            if i > 0 { out.push_byte(',') }
+            est_write_json_str(mut out, p.annotations[i].key)
+            out.push_byte(':')
+            match p.annotations[i].value {
+                .Some(v) => est_write_json_str(mut out, v)
+                .None => out.push_str("\"\"")
+            }
+        }
+        out.push_byte('}')
+    }
+
+    out.push_str(",\"principal\":")
+    match p.principal {
+        .Any => out.push_str("{\"op\":\"All\"}")
+        .Eq(t) => est_write_scope_eq(mut out, t)
+        .In(t) => est_write_scope_in(mut out, t)
+        .Is(ty) => est_write_scope_is(mut out, ty)
+        .IsIn { entity_type, target } => est_write_scope_is_in(mut out, entity_type, target)
+    }
+
+    out.push_str(",\"action\":")
+    match p.action {
+        .Any => out.push_str("{\"op\":\"All\"}")
+        .Eq(uid) => {
+            out.push_str("{\"op\":\"==\",\"entity\":")
+            est_write_uid(mut out, uid)
+            out.push_byte('}')
+        }
+        .In(uid) => {
+            out.push_str("{\"op\":\"in\",\"entity\":")
+            est_write_uid(mut out, uid)
+            out.push_byte('}')
+        }
+        .InSet(uids) => {
+            out.push_str("{\"op\":\"in\",\"entities\":[")
+            for i in 0..uids.len() {
+                if i > 0 { out.push_byte(',') }
+                est_write_uid(mut out, uids[i])
+            }
+            out.push_str("]}")
+        }
+    }
+
+    out.push_str(",\"resource\":")
+    match p.resource {
+        .Any => out.push_str("{\"op\":\"All\"}")
+        .Eq(t) => est_write_scope_eq(mut out, t)
+        .In(t) => est_write_scope_in(mut out, t)
+        .Is(ty) => est_write_scope_is(mut out, ty)
+        .IsIn { entity_type, target } => est_write_scope_is_in(mut out, entity_type, target)
+    }
+
+    out.push_str(",\"conditions\":[")
+    for i in 0..p.conditions.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"kind\":")
+        out.push_str(if p.conditions[i].kind is .When { "\"when\"" } else { "\"unless\"" })
+        out.push_str(",\"body\":")
+        est_write_expr(mut out, p.conditions[i].body)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+}
+
+priv fn est_policy_id_opt(p: Policy) -> Option<str> {
+    for ann in p.annotations {
+        if ann.key == "id" {
+            if ann.value is .Some(v) {
+                if !v.is_empty() {
+                    return .Some(v.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn est_vec_contains_str(items: Vec<str>, target: str) -> bool {
+    for s in items {
+        if s == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn est_alloc_policy_id(p: Policy, prefix: str, mut used: Vec<str>, mut counter: u64) -> str {
+    if est_policy_id_opt(p) is .Some(id) {
+        if !est_vec_contains_str(used, id) {
+            used.push(id.clone())
+            return id
+        }
+    }
+    while true {
+        let buf = std.bytes.Bytes.with_capacity(prefix.len() + 8)
+        buf.push_str(prefix)
+        buf.push_u64(counter)
+        counter += 1
+        let cand = std.text.from_utf8(std.bytes.Bytes.into_vec(move buf)) ?? "policy"
+        if !est_vec_contains_str(used, cand) {
+            used.push(cand.clone())
+            return cand
+        }
+    }
+    "policy"
+}
+
+/// Serialize a single Cedar `Policy` AST into Cedar 4.x JSON EST format.
+pub fn format_policy_json(p: Policy) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + p.conditions.len() * 128)
+    est_write_policy(mut out, p)
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) ?? ""
+}
+
+/// Serialize a Cedar `PolicySet` into Cedar 4.x JSON PolicySet format
+/// (`{"staticPolicies": ..., "templates": ..., "templateLinks": []}`).
+pub fn format_policy_set_json(ps: PolicySet) -> str {
+    let out = std.bytes.Bytes.with_capacity(64 + ps.policies.len() * 384)
+    let used_ids: Vec<str> = []
+    let static_counter: u64 = 0
+    let tpl_counter: u64 = 0
+
+    out.push_str("{\"staticPolicies\":{")
+    let static_written: u64 = 0
+    for p in ps.policies {
+        if !policy_has_slots(p) {
+            if static_written > 0 { out.push_byte(',') }
+            let id = est_alloc_policy_id(p, "policy", mut used_ids, mut static_counter)
+            est_write_json_str(mut out, id)
+            out.push_byte(':')
+            est_write_policy(mut out, p)
+            static_written += 1
+        }
+    }
+
+    out.push_str("},\"templates\":{")
+    let tpl_written: u64 = 0
+    for p in ps.policies {
+        if policy_has_slots(p) {
+            if tpl_written > 0 { out.push_byte(',') }
+            let id = est_alloc_policy_id(p, "template", mut used_ids, mut tpl_counter)
+            est_write_json_str(mut out, id)
+            out.push_byte(':')
+            est_write_policy(mut out, p)
+            tpl_written += 1
+        }
+    }
+
+    out.push_str("},\"templateLinks\":[]}")
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) ?? ""
+}

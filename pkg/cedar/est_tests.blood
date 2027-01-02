@@ -1,0 +1,926 @@
+namespace cedar
+
+// ============================================================================
+// Helpers (`estt_*`)
+// ============================================================================
+
+priv fn estt_strip_policy(p: Policy) -> Policy {
+    let zero = Span.new(0, 0)
+    let anns: Vec<Annotation> = []
+    for ann in p.annotations {
+        anns.push(Annotation {
+            key: ann.key.clone(),
+            value: ann.value.clone(),
+            span: zero,
+        })
+    }
+    let conds: Vec<Condition> = []
+    for cond in p.conditions {
+        conds.push(Condition {
+            kind: cond.kind,
+            body: cond.body.clone(),
+            span: zero,
+        })
+    }
+    Policy {
+        annotations: move anns,
+        effect: p.effect,
+        principal: p.principal.clone(),
+        action: p.action.clone(),
+        resource: p.resource.clone(),
+        conditions: move conds,
+        span: zero,
+    }
+}
+
+priv fn estt_strip_policy_set(ps: PolicySet) -> PolicySet {
+    let out: Vec<Policy> = []
+    for p in ps.policies {
+        out.push(estt_strip_policy(p))
+    }
+    PolicySet { policies: move out }
+}
+
+priv fn estt_assert_policy_json_fails(src: str) {
+    let res: Result<Policy, ParseError> = try parse_policy_json(src)
+    assert res.is_err()
+}
+
+priv fn estt_assert_set_json_fails(src: str) {
+    let res: Result<PolicySet, ParseError> = try parse_policy_set_json(src)
+    assert res.is_err()
+}
+
+priv fn estt_uid(ty: str, id: str) -> EntityUid {
+    EntityUid { entity_type: Path.single(ty), id: id.clone() }
+}
+
+priv fn estt_photoflash_cedar() -> str {
+    """
+    @id("owner-full-access")
+    permit (
+        principal is PhotoFlash::User,
+        action in [
+            PhotoFlash::Action::"viewPhoto",
+            PhotoFlash::Action::"editPhoto",
+            PhotoFlash::Action::"deletePhoto",
+        ],
+        resource is PhotoFlash::Photo
+    )
+    when { resource.owner == principal };
+
+    @id("public-showcase-view")
+    @audit
+    permit (
+        principal is PhotoFlash::User in PhotoFlash::UserGroup::"photographers",
+        action == PhotoFlash::Action::"viewPhoto",
+        resource is PhotoFlash::Photo in PhotoFlash::Album::"public_showcase"
+    )
+    when {
+        (resource.filename like "*.jpg" || resource.filename like "*.png") &&
+        context has quality_score &&
+        context.quality_score.greaterThanOrEqual(decimal("0.80"))
+    };
+
+    @id("shared-photo-view")
+    permit (
+        principal is PhotoFlash::User,
+        action == PhotoFlash::Action::"viewPhoto",
+        resource is PhotoFlash::Photo
+    )
+    when {
+        resource has sharedWith &&
+        resource.sharedWith.contains(principal)
+    };
+
+    @id("corporate-upload")
+    permit (
+        principal is PhotoFlash::User,
+        action == PhotoFlash::Action::"uploadPhoto",
+        resource is PhotoFlash::Album
+    )
+    when {
+        context has network &&
+        context.network.source_ip.isInRange(ip("10.0.0.0/8"))
+    }
+    when {
+        (["JPEG", "PNG"].contains(context.filetype) && context.filesize_mb <= 10) ||
+        (context.filetype == "RAW" &&
+         context.filesize_mb <= 100 &&
+         principal in PhotoFlash::UserGroup::"AVTeam")
+    };
+
+    @id("private-photo-forbid")
+    @advice("Only the photo owner or account admins may access private photos.")
+    forbid (
+        principal,
+        action,
+        resource is PhotoFlash::Photo
+    )
+    when { resource.private }
+    unless {
+        resource.owner == principal ||
+        (resource has account.admins && resource.account.admins.contains(principal))
+    };
+
+    @id("require-auth-and-valid-source")
+    forbid (
+        principal is PhotoFlash::User,
+        action,
+        resource
+    )
+    unless {
+        context.network.authenticated &&
+        !principal.suspended &&
+        !(context.network.source_ip.isLoopback()) &&
+        !(context.network.source_ip.isMulticast())
+    };
+    """
+}
+
+priv fn estt_photoflash_entities_json() -> str {
+    r#"[
+  {
+    "uid": { "type": "PhotoFlash::UserGroup", "id": "photographers" },
+    "attrs": {},
+    "parents": []
+  },
+  {
+    "uid": { "type": "PhotoFlash::UserGroup", "id": "AVTeam" },
+    "attrs": {},
+    "parents": []
+  },
+  {
+    "uid": { "type": "PhotoFlash::User", "id": "alice" },
+    "attrs": { "suspended": false },
+    "parents": [
+      { "type": "PhotoFlash::UserGroup", "id": "photographers" },
+      { "type": "PhotoFlash::UserGroup", "id": "AVTeam" }
+    ]
+  },
+  {
+    "uid": { "type": "PhotoFlash::User", "id": "bob" },
+    "attrs": { "suspended": false },
+    "parents": [
+      { "type": "PhotoFlash::UserGroup", "id": "photographers" }
+    ]
+  },
+  {
+    "uid": { "type": "PhotoFlash::User", "id": "admin" },
+    "attrs": { "suspended": false },
+    "parents": []
+  },
+  {
+    "uid": { "type": "PhotoFlash::User", "id": "mallory" },
+    "attrs": { "suspended": true },
+    "parents": [
+      { "type": "PhotoFlash::UserGroup", "id": "photographers" }
+    ]
+  },
+  {
+    "uid": { "type": "PhotoFlash::Account", "id": "alice_acct" },
+    "attrs": {
+      "owner": { "__entity": { "type": "PhotoFlash::User", "id": "alice" } },
+      "admins": [ { "__entity": { "type": "PhotoFlash::User", "id": "admin" } } ]
+    },
+    "parents": []
+  },
+  {
+    "uid": { "type": "PhotoFlash::Album", "id": "public_showcase" },
+    "attrs": {
+      "owner": { "__entity": { "type": "PhotoFlash::User", "id": "alice" } },
+      "private": false
+    },
+    "parents": [ { "type": "PhotoFlash::Account", "id": "alice_acct" } ]
+  },
+  {
+    "uid": { "type": "PhotoFlash::Photo", "id": "sunset.jpg" },
+    "attrs": {
+      "owner": { "__entity": { "type": "PhotoFlash::User", "id": "alice" } },
+      "account": { "__entity": { "type": "PhotoFlash::Account", "id": "alice_acct" } },
+      "filename": "sunset.jpg",
+      "private": false,
+      "sharedWith": [ { "__entity": { "type": "PhotoFlash::User", "id": "admin" } } ]
+    },
+    "parents": [ { "type": "PhotoFlash::Album", "id": "public_showcase" } ]
+  },
+  {
+    "uid": { "type": "PhotoFlash::Photo", "id": "secret.png" },
+    "attrs": {
+      "owner": { "__entity": { "type": "PhotoFlash::User", "id": "alice" } },
+      "account": { "__entity": { "type": "PhotoFlash::Account", "id": "alice_acct" } },
+      "filename": "secret.png",
+      "private": true,
+      "sharedWith": [
+        { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+        { "__entity": { "type": "PhotoFlash::User", "id": "admin" } }
+      ]
+    },
+    "parents": [ { "type": "PhotoFlash::Album", "id": "public_showcase" } ]
+  }
+]"#
+}
+
+// ============================================================================
+// 1. PhotoFlash end-to-end EST round-trip + evaluation parity
+// ============================================================================
+
+test "est: PhotoFlash round-trip via format_policy_set_json and parse_policy_set_json" {
+    let cedar_ps = parse_policy_set(estt_photoflash_cedar())?
+    assert cedar_ps.policies.len() == 6
+
+    let est_json = format_policy_set_json(cedar_ps)
+    let est_ps = parse_policy_set_json(est_json)?
+    assert est_ps.policies.len() == 6
+
+    // Auto-dispatch in parse_policy_set when leading whitespace precedes '{'
+    let auto_ps = parse_policy_set("  \n\t ${est_json}")?
+    assert estt_strip_policy_set(auto_ps) == estt_strip_policy_set(est_ps)
+
+    // Second round-trip is byte-for-byte identical
+    assert format_policy_set_json(est_ps) == est_json
+
+    let store = parse_entities_json(estt_photoflash_entities_json())?
+
+    let reqs: Vec<str> = [
+        // 1. Alice edits her own photo -> Allow (owner-full-access)
+        r#"{"principal":{"type":"PhotoFlash::User","id":"alice"},"action":{"type":"PhotoFlash::Action","id":"editPhoto"},"resource":{"type":"PhotoFlash::Photo","id":"sunset.jpg"},"context":{"network":{"authenticated":true,"source_ip":{"__extn":{"fn":"ip","arg":"10.1.2.3"}}}}}"#,
+        // 2. Bob views public showcase sunset.jpg with high quality_score -> Allow (public-showcase-view)
+        r#"{"principal":{"type":"PhotoFlash::User","id":"bob"},"action":{"type":"PhotoFlash::Action","id":"viewPhoto"},"resource":{"type":"PhotoFlash::Photo","id":"sunset.jpg"},"context":{"quality_score":{"__extn":{"fn":"decimal","arg":"0.95"}},"network":{"authenticated":true,"source_ip":{"__extn":{"fn":"ip","arg":"10.1.2.3"}}}}}"#,
+        // 3. Bob views private secret.png even though sharedWith includes bob -> Deny (private-photo-forbid)
+        r#"{"principal":{"type":"PhotoFlash::User","id":"bob"},"action":{"type":"PhotoFlash::Action","id":"viewPhoto"},"resource":{"type":"PhotoFlash::Photo","id":"secret.png"},"context":{"quality_score":{"__extn":{"fn":"decimal","arg":"0.95"}},"network":{"authenticated":true,"source_ip":{"__extn":{"fn":"ip","arg":"10.1.2.3"}}}}}"#,
+        // 4. Admin views private secret.png -> Allow (shared-photo-view, bypasses private-photo-forbid via account.admins)
+        r#"{"principal":{"type":"PhotoFlash::User","id":"admin"},"action":{"type":"PhotoFlash::Action","id":"viewPhoto"},"resource":{"type":"PhotoFlash::Photo","id":"secret.png"},"context":{"network":{"authenticated":true,"source_ip":{"__extn":{"fn":"ip","arg":"10.1.2.3"}}}}}"#,
+        // 5. Alice uploads 50MB RAW photo from corporate 10.0.0.0/8 as AVTeam -> Allow (corporate-upload)
+        r#"{"principal":{"type":"PhotoFlash::User","id":"alice"},"action":{"type":"PhotoFlash::Action","id":"uploadPhoto"},"resource":{"type":"PhotoFlash::Album","id":"public_showcase"},"context":{"filetype":"RAW","filesize_mb":50,"network":{"authenticated":true,"source_ip":{"__extn":{"fn":"ip","arg":"10.42.0.9"}}}}}"#,
+        // 6. Mallory (suspended) views sunset.jpg -> Deny (require-auth-and-valid-source)
+        r#"{"principal":{"type":"PhotoFlash::User","id":"mallory"},"action":{"type":"PhotoFlash::Action","id":"viewPhoto"},"resource":{"type":"PhotoFlash::Photo","id":"sunset.jpg"},"context":{"quality_score":{"__extn":{"fn":"decimal","arg":"0.99"}},"network":{"authenticated":true,"source_ip":{"__extn":{"fn":"ip","arg":"10.1.2.3"}}}}}"#,
+        // 7. Alice from loopback IP -> Deny (require-auth-and-valid-source)
+        r#"{"principal":{"type":"PhotoFlash::User","id":"alice"},"action":{"type":"PhotoFlash::Action","id":"viewPhoto"},"resource":{"type":"PhotoFlash::Photo","id":"sunset.jpg"},"context":{"network":{"authenticated":true,"source_ip":{"__extn":{"fn":"ip","arg":"127.0.0.1"}}}}}"#,
+    ]
+
+    let expected: Vec<Decision> = [.Allow, .Allow, .Deny, .Allow, .Allow, .Deny, .Deny]
+
+    for i in 0..reqs.len() {
+        let req = parse_request_json(reqs[i])?
+        let r_cedar = authorize(cedar_ps, store, req)
+        let r_est = authorize(est_ps, store, req)
+        assert r_cedar.decision == expected[i]
+        assert r_est.decision == r_cedar.decision
+        assert r_est.determining_policies == r_cedar.determining_policies
+        assert r_est.errors.len() == r_cedar.errors.len()
+    }
+}
+
+// ============================================================================
+// 2. Single policy EST JSON & auto-dispatch
+// ============================================================================
+
+test "est: single policy JSON parsing, formatting, and parse_policy_set auto-dispatch" {
+    let json = r#"{
+        "effect": "forbid",
+        "annotations": {
+            "id": "deny-bob",
+            "advice": "Bob is blocked\nsee \"policy\""
+        },
+        "principal": { "op": "==", "entity": { "type": "User", "id": "bob" } },
+        "action": { "op": "==", "entity": { "type": "Action", "id": "delete" } },
+        "resource": { "op": "in", "entity": { "type": "Folder", "id": "root" } },
+        "conditions": [
+            {
+                "kind": "when",
+                "body": { "Value": true }
+            },
+            {
+                "kind": "unless",
+                "body": { "==": { "left": { "Var": "principal" }, "right": { "Value": { "__entity": { "type": "User", "id": "admin" } } } } }
+            }
+        ]
+    }"#
+
+    let p = parse_policy_json(json)?
+    assert p.effect == .Forbid
+    assert p.annotations.len() == 2
+    assert p.annotations[0].key == "id"
+    assert p.annotations[0].value == .Some("deny-bob")
+    assert p.annotations[1].value == .Some("Bob is blocked\nsee \"policy\"")
+    assert p.conditions.len() == 2
+    assert p.conditions[0].kind == .When
+    assert p.conditions[1].kind == .Unless
+
+    // Single policy accepted by both parse_policy_set_json and parse_policy_set
+    let ps1 = parse_policy_set_json(json)?
+    assert ps1.policies.len() == 1
+    assert estt_strip_policy(ps1.policies[0]) == estt_strip_policy(p)
+
+    let ps2 = parse_policy_set("\n  ${json}")?
+    assert ps2.policies.len() == 1
+    assert estt_strip_policy(ps2.policies[0]) == estt_strip_policy(p)
+
+    // Round-trip format_policy_json
+    let out = format_policy_json(p)
+    let p_rt = parse_policy_json(out)?
+    assert estt_strip_policy(p_rt) == estt_strip_policy(p)
+    assert format_policy_json(p_rt) == out
+}
+
+test "est: single policy with omitted conditions, null annotation, and reversed key order" {
+    let json = r#"{
+        "resource": { "op": "All" },
+        "action": { "op": "All" },
+        "principal": { "entity": { "id": "alice", "type": "Org::User" }, "op": "==" },
+        "annotations": { "flag": null, "id": "p-min" },
+        "effect": "permit"
+    }"#
+
+    let p = parse_policy_json(json)?
+    assert p.effect == .Permit
+    assert p.conditions.is_empty()
+    assert p.annotations.len() == 2
+    assert p.annotations[0].key == "flag"
+    assert p.annotations[0].value == .None
+    assert p.principal == .Eq(.Entity(EntityUid {
+        entity_type: Path { namespaces: ["Org"], basename: "User" },
+        id: "alice",
+    }))
+}
+
+// ============================================================================
+// 3. Every scope kind (principal, action, resource) including slots
+// ============================================================================
+
+test "est: all scope constraint variants round-trip cleanly" {
+    let cedar_src = """
+    permit (principal, action, resource);
+    permit (principal == User::"a", action == Action::"v", resource == Photo::"p");
+    permit (principal in Group::"g", action in Action::"all", resource in Album::"alb");
+    permit (principal is A::B::User, action in [Action::"v", Action::"e"], resource is Photo);
+    permit (principal is User in Group::"g", action in [], resource is Photo in Album::"alb");
+    permit (principal == ?principal, action, resource == ?resource);
+    permit (principal in ?principal, action, resource in ?resource);
+    permit (principal is User in ?principal, action, resource is Photo in ?resource);
+    """
+
+    let ps = parse_policy_set(cedar_src)?
+    assert ps.policies.len() == 8
+
+    for i in 0..ps.policies.len() {
+        let j = format_policy_json(ps.policies[i])
+        let p_rt = parse_policy_json(j)?
+        assert estt_strip_policy(p_rt) == estt_strip_policy(ps.policies[i])
+    }
+
+    // PolicySet JSON splits 5 staticPolicies and 3 templates
+    let ps_json = format_policy_set_json(ps)
+    let ps_rt = parse_policy_set_json(ps_json)?
+    assert ps_rt.policies.len() == 8
+    assert estt_strip_policy_set(ps_rt) == estt_strip_policy_set(ps)
+}
+
+test "est: explicit __entity wrapper and direct entity in is-in scope" {
+    let json = r#"{
+        "effect": "permit",
+        "principal": {
+            "op": "is",
+            "entity_type": "User",
+            "in": { "entity": { "__entity": { "type": "Group", "id": "eng" } } }
+        },
+        "action": {
+            "op": "==",
+            "entity": { "__entity": { "type": "Action", "id": "read" } }
+        },
+        "resource": {
+            "op": "is",
+            "entity_type": "Doc",
+            "in": { "type": "Folder", "id": "shared" }
+        },
+        "conditions": []
+    }"#
+
+    let p = parse_policy_json(json)?
+    assert p.principal == .IsIn {
+        entity_type: Path.single("User"),
+        target: .Entity(estt_uid("Group", "eng")),
+    }
+    assert p.action == .Eq(estt_uid("Action", "read"))
+    assert p.resource == .IsIn {
+        entity_type: Path.single("Doc"),
+        target: .Entity(estt_uid("Folder", "shared")),
+    }
+}
+
+// ============================================================================
+// 4. PolicySet JSON: staticPolicies + templates + templateLinks (mixed EST & str)
+// ============================================================================
+
+test "est: PolicySet JSON with staticPolicies, templates (EST + Cedar str), and templateLinks" {
+    let json = r#"{
+        "staticPolicies": {
+            "static-est": {
+                "effect": "forbid",
+                "annotations": { "id": "static-est" },
+                "principal": { "op": "==", "entity": { "type": "User", "id": "banned" } },
+                "action": { "op": "All" },
+                "resource": { "op": "All" },
+                "conditions": []
+            },
+            "static-str": "@id(\"static-str\") permit (principal == User::\"super\", action, resource);"
+        },
+        "templates": {
+            "tpl-est": {
+                "effect": "permit",
+                "principal": { "op": "==", "slot": "?principal" },
+                "action": { "op": "==", "entity": { "type": "Action", "id": "view" } },
+                "resource": { "op": "in", "slot": "?resource" },
+                "conditions": []
+            },
+            "tpl-str": "permit (principal in ?principal, action == Action::\"edit\", resource == ?resource);"
+        },
+        "templateLinks": [
+            {
+                "templateId": "tpl-est",
+                "newId": "link-alice-album1",
+                "values": {
+                    "?principal": { "type": "User", "id": "alice" },
+                    "?resource": { "__entity": { "type": "Album", "id": "album1" } }
+                }
+            },
+            {
+                "templateId": "tpl-est",
+                "newId": "link-bob-album2",
+                "values": {
+                    "?principal": "User::\"bob\"",
+                    "?resource": { "type": "Album", "id": "album2" }
+                }
+            },
+            {
+                "templateId": "tpl-str",
+                "newId": "link-editors-doc1",
+                "values": {
+                    "?principal": { "type": "Group", "id": "editors" },
+                    "?resource": { "type": "Photo", "id": "p1" }
+                }
+            }
+        ]
+    }"#
+
+    let ps = parse_policy_set(json)?
+    // 2 static policies + 3 linked policies (no unlinked templates left to error)
+    assert ps.policies.len() == 5
+    for p in ps.policies {
+        assert !policy_has_slots(p)
+    }
+
+    let store = parse_entities_json(r#"[
+        { "uid": { "type": "Group", "id": "editors" }, "attrs": {}, "parents": [] },
+        { "uid": { "type": "User", "id": "alice" }, "attrs": {}, "parents": [{ "type": "Group", "id": "editors" }] },
+        { "uid": { "type": "User", "id": "bob" }, "attrs": {}, "parents": [] },
+        { "uid": { "type": "User", "id": "super" }, "attrs": {}, "parents": [] },
+        { "uid": { "type": "User", "id": "banned" }, "attrs": {}, "parents": [] },
+        { "uid": { "type": "Album", "id": "album1" }, "attrs": {}, "parents": [] },
+        { "uid": { "type": "Album", "id": "album2" }, "attrs": {}, "parents": [] },
+        { "uid": { "type": "Photo", "id": "p1" }, "attrs": {}, "parents": [{ "type": "Album", "id": "album1" }] },
+        { "uid": { "type": "Photo", "id": "p2" }, "attrs": {}, "parents": [{ "type": "Album", "id": "album2" }] }
+    ]"#)?
+
+    // Alice can view p1 (in album1) via link-alice-album1
+    let r1 = authorize(ps, store, Request {
+        principal: estt_uid("User", "alice"),
+        action: estt_uid("Action", "view"),
+        resource: estt_uid("Photo", "p1"),
+        context: [],
+    })
+    assert r1.decision == .Allow
+    assert r1.errors.is_empty()
+
+    // Alice can edit p1 via link-editors-doc1 (in Group::editors)
+    let r2 = authorize(ps, store, Request {
+        principal: estt_uid("User", "alice"),
+        action: estt_uid("Action", "edit"),
+        resource: estt_uid("Photo", "p1"),
+        context: [],
+    })
+    assert r2.decision == .Allow
+    assert r2.errors.is_empty()
+
+    // Bob can view p2 (in album2) via link-bob-album2, but not p1
+    let r3 = authorize(ps, store, Request {
+        principal: estt_uid("User", "bob"),
+        action: estt_uid("Action", "view"),
+        resource: estt_uid("Photo", "p2"),
+        context: [],
+    })
+    assert r3.decision == .Allow
+
+    let r4 = authorize(ps, store, Request {
+        principal: estt_uid("User", "bob"),
+        action: estt_uid("Action", "view"),
+        resource: estt_uid("Photo", "p1"),
+        context: [],
+    })
+    assert r4.decision == .Deny
+
+    // Super user allowed by static-str
+    let r5 = authorize(ps, store, Request {
+        principal: estt_uid("User", "super"),
+        action: estt_uid("Action", "delete"),
+        resource: estt_uid("Photo", "p2"),
+        context: [],
+    })
+    assert r5.decision == .Allow
+
+    // Banned user denied by static-est
+    let r6 = authorize(ps, store, Request {
+        principal: estt_uid("User", "banned"),
+        action: estt_uid("Action", "view"),
+        resource: estt_uid("Photo", "p1"),
+        context: [],
+    })
+    assert r6.decision == .Deny
+}
+
+test "est: empty PolicySet JSON and duplicate @id disambiguation in formatter" {
+    let empty_ps = parse_policy_set_json(r#"{"staticPolicies":{},"templates":{},"templateLinks":[]}"#)?
+    assert empty_ps.policies.is_empty()
+    assert format_policy_set_json(empty_ps) == r#"{"staticPolicies":{},"templates":{},"templateLinks":[]}"#
+
+    // Duplicate @id across policies must still produce unique JSON object keys
+    let dup_ps = parse_policy_set("""
+        @id("same") permit (principal, action, resource);
+        @id("same") forbid (principal, action, resource);
+        @id("same") permit (principal == ?principal, action, resource);
+    """)?
+    let json = format_policy_set_json(dup_ps)
+    let rt = parse_policy_set_json(json)?
+    assert rt.policies.len() == 3
+}
+
+// ============================================================================
+// 5. Every EST expression, literal, escape, and extension operator
+// ============================================================================
+
+test "est: all core expression operators, values, escapes, like, has, tags, sets, records" {
+    let cedar_src = """
+    permit (principal, action, resource)
+    when {
+        (true || false) &&
+        !(1 == 2) &&
+        (1 != 2) &&
+        (1 < 2 && 2 <= 2 && 3 > 2 && 3 >= 3) &&
+        ((10 + 5 - 3) * 2 == 24) &&
+        (-(-42) == 42) &&
+        (context.min_val == -9223372036854775808) &&
+        (principal in Group::"g") &&
+        (principal is User && principal is User in Group::"g") &&
+        (context has key && context.key == "hello") &&
+        (context["weird-key"] == 1) &&
+        (context.name like "foo*bar\\*baz") &&
+        (if context.flag then [1, 2].contains(1) else [].isEmpty()) &&
+        ([1, 2, 3].containsAll([1, 2]) && [1, 2].containsAny([2, 9])) &&
+        ({ a: 1, "b-c": "x" }.a == 1) &&
+        (resource.hasTag("env") && resource.getTag("env") == "prod")
+    };
+    """
+
+    let p = parse_policy(cedar_src)?
+    let j = format_policy_json(p)
+    let p_rt = parse_policy_json(j)?
+    assert estt_strip_policy(p_rt) == estt_strip_policy(p)
+    assert format_policy_json(p_rt) == j
+
+    // Evaluate both original and round-tripped EST policy
+    let store = parse_entities_json(r#"[
+        { "uid": { "type": "Group", "id": "g" }, "attrs": {}, "parents": [] },
+        { "uid": { "type": "User", "id": "u" }, "attrs": {}, "parents": [{ "type": "Group", "id": "g" }] },
+        { "uid": { "type": "Doc", "id": "d" }, "attrs": {}, "parents": [], "tags": { "env": "prod" } }
+    ]"#)?
+    let req = parse_request_json(r#"{
+        "principal": { "type": "User", "id": "u" },
+        "action": { "type": "Action", "id": "read" },
+        "resource": { "type": "Doc", "id": "d" },
+        "context": {
+            "min_val": -9223372036854775808,
+            "key": "hello",
+            "weird-key": 1,
+            "name": "fooXXXbar*baz",
+            "flag": true
+        }
+    }"#)?
+
+    let r1 = authorize(PolicySet { policies: [p.clone()] }, store, req)
+    let r2 = authorize(PolicySet { policies: [p_rt.clone()] }, store, req)
+    assert r1.decision == .Allow
+    assert r2.decision == .Allow
+    assert r2.errors.is_empty()
+}
+
+test "est: like patterns (string form, array form, char-by-char array, empty) and JSON unicode escapes" {
+    let json = r#"{
+        "effect": "permit",
+        "principal": { "op": "All" },
+        "action": { "op": "All" },
+        "resource": { "op": "All" },
+        "conditions": [
+            {
+                "kind": "when",
+                "body": {
+                    "&&": {
+                        "left": {
+                            "&&": {
+                                "left": { "like": { "left": { ".": { "left": { "Var": "context" }, "attr": "a" } }, "pattern": "*.jpg" } },
+                                "right": { "like": { "left": { ".": { "left": { "Var": "context" }, "attr": "b" } }, "pattern": ["Wildcard", {"Literal": "."}, {"Literal": "p"}, {"Literal": "n"}, {"Literal": "g"}] } }
+                            }
+                        },
+                        "right": {
+                            "&&": {
+                                "left": { "like": { "left": { ".": { "left": { "Var": "context" }, "attr": "c" } }, "pattern": "a\\*b*" } },
+                                "right": { "==": { "left": { ".": { "left": { "Var": "context" }, "attr": "emoji" } }, "right": { "Value": "\u0041\uD83D\uDE00\t\n" } } }
+                            }
+                        }
+                    }
+                }
+            }
+        ]
+    }"#
+
+    let p = parse_policy_json(json)?
+    let j2 = format_policy_json(p)
+    let p2 = parse_policy_json(j2)?
+    assert estt_strip_policy(p2) == estt_strip_policy(p)
+
+    let store = EntityStore.new()
+    let req = parse_request_json(r#"{
+        "principal": { "type": "User", "id": "u" },
+        "action": { "type": "Action", "id": "a" },
+        "resource": { "type": "Doc", "id": "d" },
+        "context": {
+            "a": "cat.jpg",
+            "b": "dog.png",
+            "c": "a*b_tail",
+            "emoji": "A\uD83D\uDE00\t\n"
+        }
+    }"#)?
+    let resp = authorize(PolicySet { policies: [move p2] }, store, req)
+    assert resp.decision == .Allow
+    assert resp.errors.is_empty()
+}
+
+test "est: all 22 extension constructors and methods (ip, decimal, datetime, duration) + __extn Value" {
+    // 1. Round-trip every extension function/method from Cedar syntax -> EST JSON -> AST -> eval
+    let cedar_src = """
+    permit (principal, action, resource)
+    when {
+        ip("10.0.0.1").isIpv4() &&
+        ip("2001:db8::1").isIpv6() &&
+        ip("127.0.0.1").isLoopback() &&
+        ip("224.0.0.1").isMulticast() &&
+        ip("10.1.2.3").isInRange(ip("10.0.0.0/8")) &&
+        decimal("1.25").lessThan(decimal("2.00")) &&
+        decimal("1.25").lessThanOrEqual(decimal("1.25")) &&
+        decimal("3.50").greaterThan(decimal("2.00")) &&
+        decimal("3.50").greaterThanOrEqual(decimal("3.50")) &&
+        datetime("2025-01-01T12:00:00Z").offset(duration("1h")) == datetime("2025-01-01T13:00:00Z") &&
+        datetime("2025-01-02T00:00:00Z").durationSince(datetime("2025-01-01T00:00:00Z")).toDays() == 1 &&
+        datetime("2025-01-01T12:30:00Z").toDate() == datetime("2025-01-01T00:00:00Z") &&
+        datetime("2025-01-01T01:02:03.004Z").toTime().toMilliseconds() == 3723004 &&
+        duration("2m").toSeconds() == 120 &&
+        duration("3h").toMinutes() == 180 &&
+        duration("2d").toHours() == 48
+    };
+    """
+
+    let p = parse_policy(cedar_src)?
+    let j = format_policy_json(p)
+    let p_rt = parse_policy_json(j)?
+    assert estt_strip_policy(p_rt) == estt_strip_policy(p)
+
+    let store = EntityStore.new()
+    let req = Request {
+        principal: estt_uid("User", "u"),
+        action: estt_uid("Action", "a"),
+        resource: estt_uid("Doc", "d"),
+        context: [],
+    }
+    let r = authorize(PolicySet { policies: [move p_rt] }, store, req)
+    assert r.decision == .Allow
+    assert r.errors.is_empty()
+
+    // 2. Also test Value.__extn encoding in EST JSON directly
+    let extn_json = r#"{
+        "effect": "permit",
+        "principal": { "op": "All" },
+        "action": { "op": "All" },
+        "resource": { "op": "All" },
+        "conditions": [
+            {
+                "kind": "when",
+                "body": {
+                    "&&": {
+                        "left": {
+                            "isInRange": [
+                                { "Value": { "__extn": { "fn": "ip", "arg": "10.0.0.5" } } },
+                                { "Value": { "__extn": { "fn": "ip", "arg": "10.0.0.0/24" } } }
+                            ]
+                        },
+                        "right": {
+                            "lessThan": [
+                                { "Value": { "__extn": { "fn": "decimal", "arg": "0.5" } } },
+                                { "Value": { "__extn": { "fn": "decimal", "arg": "1.5" } } }
+                            ]
+                        }
+                    }
+                }
+            }
+        ]
+    }"#
+
+    let p_ext = parse_policy_json(extn_json)?
+    let r_ext = authorize(PolicySet { policies: [move p_ext] }, store, req)
+    assert r_ext.decision == .Allow
+    assert r_ext.errors.is_empty()
+}
+
+test "est: Slot expression inside condition body" {
+    let json = r#"{
+        "effect": "permit",
+        "principal": { "op": "All" },
+        "action": { "op": "All" },
+        "resource": { "op": "All" },
+        "conditions": [
+            {
+                "kind": "when",
+                "body": {
+                    "&&": {
+                        "left": { "==": { "left": { "Var": "principal" }, "right": { "Slot": "?principal" } } },
+                        "right": { "in": { "left": { "Var": "resource" }, "right": { "Slot": "?resource" } } }
+                    }
+                }
+            }
+        ]
+    }"#
+
+    let p = parse_policy_json(json)?
+    assert policy_has_slots(p)
+    let j = format_policy_json(p)
+    let p_rt = parse_policy_json(j)?
+    assert estt_strip_policy(p_rt) == estt_strip_policy(p)
+}
+
+// ============================================================================
+// 6. Negative & error cases
+// ============================================================================
+
+test "est: rejects malformed JSON and invalid policy structures" {
+    estt_assert_policy_json_fails("")
+    estt_assert_policy_json_fails("{}")
+    estt_assert_policy_json_fails("[]")
+    // Trailing characters
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"},"conditions":[]} extra"#)
+    // Trailing comma
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"},}"#)
+    // Missing required fields
+    estt_assert_policy_json_fails(r#"{"principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"}}"#)
+    estt_assert_policy_json_fails(r#"{"effect":"permit","action":{"op":"All"},"resource":{"op":"All"}}"#)
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All"},"resource":{"op":"All"}}"#)
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"All"}}"#)
+    // Invalid effect
+    estt_assert_policy_json_fails(r#"{"effect":"allow","principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"}}"#)
+    // Duplicate policy field
+    estt_assert_policy_json_fails(r#"{"effect":"permit","effect":"forbid","principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"}}"#)
+    // Unknown policy field
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"},"bogus":1}"#)
+    // Duplicate annotation & invalid annotation key
+    estt_assert_policy_json_fails(r#"{"effect":"permit","annotations":{"id":"a","id":"b"},"principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"}}"#)
+    estt_assert_policy_json_fails(r#"{"effect":"permit","annotations":{"1bad":"a"},"principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"}}"#)
+    // Empty root object for PolicySet
+    estt_assert_set_json_fails("{}")
+    estt_assert_set_json_fails(r#"{"unknownRoot":{}}"#)
+}
+
+test "est: rejects invalid scope constraints" {
+    // Wrong slot position
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"==","slot":"?resource"},"action":{"op":"All"},"resource":{"op":"All"}}"#)
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"in","slot":"?principal"}}"#)
+    // Slot or `is` in action
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"==","slot":"?principal"},"resource":{"op":"All"}}"#)
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"is","entity_type":"Action"},"resource":{"op":"All"}}"#)
+    // Both entity and slot
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"==","entity":{"type":"User","id":"a"},"slot":"?principal"},"action":{"op":"All"},"resource":{"op":"All"}}"#)
+    // Neither entity nor slot
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"=="},"action":{"op":"All"},"resource":{"op":"All"}}"#)
+    // Extra field on All
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All","entity":{"type":"User","id":"a"}},"action":{"op":"All"},"resource":{"op":"All"}}"#)
+    // Invalid entity type path
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"is","entity_type":"if::User"},"action":{"op":"All"},"resource":{"op":"All"}}"#)
+    // Both entity and entities on action in
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"in","entity":{"type":"Action","id":"a"},"entities":[]},"resource":{"op":"All"}}"#)
+}
+
+test "est: rejects invalid expressions, numbers, and PolicySet linking errors" {
+    // Unknown expression operator
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"},"conditions":[{"kind":"when","body":{"unknownOp":{"arg":{"Value":true}}}}]}"#)
+    // Multiple keys in expression object
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"},"conditions":[{"kind":"when","body":{"Value":true,"Var":"principal"}}]}"#)
+    // Float & overflow & leading zero in Value
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"},"conditions":[{"kind":"when","body":{"Value":1.5}}]}"#)
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"},"conditions":[{"kind":"when","body":{"Value":9223372036854775808}}]}"#)
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"},"conditions":[{"kind":"when","body":{"Value":01}}]}"#)
+    // Null in Value
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"},"conditions":[{"kind":"when","body":{"Value":null}}]}"#)
+    // Duplicate key in Record
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"},"conditions":[{"kind":"when","body":{"Record":{"a":{"Value":1},"a":{"Value":2}}}}]}"#)
+    // Extension method with 0 args (missing receiver)
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"},"conditions":[{"kind":"when","body":{"isIpv4":[]}}]}"#)
+    // Invalid condition kind
+    estt_assert_policy_json_fails(r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"},"conditions":[{"kind":"if","body":{"Value":true}}]}"#)
+    // Slotted policy in staticPolicies
+    estt_assert_set_json_fails(r#"{"staticPolicies":{"p0":"permit(principal == ?principal, action, resource);"}}"#)
+    // Slotless policy in templates
+    estt_assert_set_json_fails(r#"{"templates":{"t0":"permit(principal, action, resource);"}}"#)
+    // Missing template referenced by templateLinks
+    estt_assert_set_json_fails(r#"{"templates":{},"templateLinks":[{"templateId":"missing","newId":"l0","values":{}}]}"#)
+    // Missing required slot in templateLinks
+    estt_assert_set_json_fails(r#"{"templates":{"t0":"permit(principal == ?principal, action, resource);"},"templateLinks":[{"templateId":"t0","newId":"l0","values":{}}]}"#)
+    // Duplicate ID across staticPolicies and templates
+    estt_assert_set_json_fails(r#"{"staticPolicies":{"dup":"permit(principal, action, resource);"},"templates":{"dup":"permit(principal == ?principal, action, resource);"}}"#)
+    // Duplicate newId in templateLinks
+    estt_assert_set_json_fails(r#"{"templates":{"t0":"permit(principal == ?principal, action, resource);"},"templateLinks":[{"templateId":"t0","newId":"l0","values":{"?principal":{"type":"User","id":"a"}}},{"templateId":"t0","newId":"l0","values":{"?principal":{"type":"User","id":"b"}}}]}"#)
+}
+
+test "est: chained 3-level has desugaring, unlinked templates + link_policy_set, and control char escapes" {
+    // 3-level chained `has` desugars per Cedar 4.x RFC 65 and evaluates identically
+    let chained = parse_policy(r#"
+        permit (principal, action, resource)
+        when { context has a.b.c && context.a.b.c == 7 };
+    "#)?
+    let chained_json = format_policy_json(chained)
+    let chained_rt = parse_policy_json(chained_json)?
+
+    let store = EntityStore.new()
+    let req_ok = parse_request_json(r#"{
+        "principal": { "type": "User", "id": "u" },
+        "action": { "type": "Action", "id": "go" },
+        "resource": { "type": "Doc", "id": "d" },
+        "context": { "a": { "b": { "c": 7 } } }
+    }"#)?
+    let req_miss = parse_request_json(r#"{
+        "principal": { "type": "User", "id": "u" },
+        "action": { "type": "Action", "id": "go" },
+        "resource": { "type": "Doc", "id": "d" },
+        "context": { "a": {} }
+    }"#)?
+
+    assert authorize(PolicySet { policies: [chained_rt.clone()] }, store, req_ok).decision == .Allow
+    let r_miss = authorize(PolicySet { policies: [move chained_rt] }, store, req_miss)
+    assert r_miss.decision == .Deny
+    assert r_miss.errors.is_empty()
+
+    // Unlinked templates preserved when templateLinks is empty, then linked with link_policy_set
+    let tpl_ps = parse_policy_set_json(r#"{
+        "staticPolicies": {},
+        "templates": {
+            "t1": "@id(\"t1\") permit (principal == ?principal, action, resource);"
+        },
+        "templateLinks": []
+    }"#)?
+    assert tpl_ps.policies.len() == 1
+    assert policy_has_slots(tpl_ps.policies[0])
+    let linked = link_policy_set(tpl_ps, [TemplateLink {
+        template_id: "t1",
+        link_id: "l1",
+        principal: .Some(estt_uid("User", "u")),
+        resource: .None,
+    }])?
+    assert linked.policies.len() == 1
+    assert authorize(linked, store, req_ok).decision == .Allow
+
+    // Control characters \b, \f, \r, \u0001 round-trip cleanly through JSON escapes
+    let ctrl_json = r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"},"conditions":[{"kind":"when","body":{"==":{"left":{"Value":"\b\f\r\u0001"},"right":{"Value":"\b\f\r\u0001"}}}}]}"#
+    let ctrl_p = parse_policy_json(ctrl_json)?
+    let ctrl_out = format_policy_json(ctrl_p)
+    let ctrl_rt = parse_policy_json(ctrl_out)?
+    assert estt_strip_policy(ctrl_rt) == estt_strip_policy(ctrl_p)
+    assert authorize(PolicySet { policies: [move ctrl_rt] }, store, req_ok).decision == .Allow
+}
+
+test "est: rejects excessive nesting depth without trapping and preserves non-JSON parse_policy_set" {
+    // Build deeply nested `{"!":{"arg": ... }}` > 128 levels
+    let deep = std.bytes.Bytes.new()
+    deep.push_str(r#"{"effect":"permit","principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"},"conditions":[{"kind":"when","body":"#)
+    for _ in 0..80 {
+        deep.push_str(r#"{"!":{"arg":"#)
+    }
+    deep.push_str(r#"{"Value":true}"#)
+    for _ in 0..80 {
+        deep.push_str("}}")
+    }
+    deep.push_str("}]}")
+    let deep_str = deep.to_str() ?? ""
+    estt_assert_policy_json_fails(deep_str)
+
+    // Non-JSON inputs still go through human Cedar parser cleanly
+    let empty_cedar = parse_policy_set("   \n\t  ")?
+    assert empty_cedar.policies.is_empty()
+    let commented_cedar = parse_policy_set("// leading comment\npermit(principal, action, resource);")?
+    assert commented_cedar.policies.len() == 1
+}

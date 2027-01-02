@@ -884,8 +884,20 @@ priv fn parse_policy_inner(src: str, mut p: Parser) -> Policy fails { ParseError
     }
 }
 
-/// Parse a complete Cedar `.cedar` source string containing zero or more policies.
+/// Parse a complete Cedar `.cedar` or Cedar 4.x JSON EST policy set source string.
 pub fn parse_policy_set(src: str) -> PolicySet fails { ParseError } {
+    let ws: u64 = 0
+    while ws < src.len() {
+        let b = src.byte(ws)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            ws += 1
+        } else {
+            break
+        }
+    }
+    if ws < src.len() && src.byte(ws) == '{' {
+        return parse_policy_set_json(src)?
+    }
     let p = parser_new(src)?
     let policies: Vec<Policy> = []
     while p.cur_kind != .Eof {

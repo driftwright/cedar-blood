@@ -222,6 +222,21 @@ jobs:
           });
           EOF
 
+      - name: Run official @cedar-policy/cedar-wasm differential test suite
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/cedar-diff-deps
+          mkdir -p /tmp/cedar-diff-deps
+          (
+            cd /tmp/cedar-diff-deps
+            npm init -y >/dev/null
+            npm install --no-audit --no-fund "@cedar-policy/cedar-wasm@^4"
+          )
+          NODE_PATH=/tmp/cedar-diff-deps/node_modules node scripts/diff_test.mjs \
+            --cli ./target/cedar-cli \
+            --wasm ./web/cedar.wasm \
+            --verbose
+
       - name: Build cedar.mcp and cedar.ffi
         run: |
           set -euo pipefail

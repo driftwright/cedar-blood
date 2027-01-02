@@ -6,14 +6,14 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   BLOOD_VERSION: "0.0.30"
 
 jobs:
-  build-linux-and-wasm:
-    name: Build Linux & WASM Release Artifacts
+  build-linux-x86_64:
+    name: Build Linux x86_64 & WASM
     runs-on: ubuntu-latest
 
     steps:
@@ -24,6 +24,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld curl ca-certificates gzip tar
+          clang --version
+          wasm-ld --version
 
       - name: Install Blood v${{ env.BLOOD_VERSION }} (SHA-256 verified)
         run: |
@@ -49,10 +51,19 @@ jobs:
 
           curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
           curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
-          (cd "${tmp}" && grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256 && sha256sum -c archive.sha256)
+          (
+            cd "${tmp}"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            sha256sum -c archive.sha256
+          )
 
           mkdir -p "${tmp}/install"
           tar -xzf "${tmp}/${archive}" -C "${tmp}/install"
+          if [ ! -x "${tmp}/install/blood" ] || [ ! -s "${tmp}/install/std-store/sysroot.k2" ]; then
+            echo "error: expected blood binary and std-store/sysroot.k2 in archive" >&2
+            exit 1
+          fi
+
           mv "${tmp}/install" "${dir}"
           echo "${dir}" >> "${GITHUB_PATH}"
           "${dir}/blood" --version
@@ -63,24 +74,390 @@ jobs:
           blood lint
           blood test
 
-      - name: Build release artifacts
+      - name: Build Linux x86_64 & WASM release artifacts
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          mkdir -p dist/linux dist/wasm
+          mkdir -p dist/linux-x86_64 dist/wasm dist/upload
 
-          blood build cedar.cli.main -o dist/linux/cedar-cli
-          blood build cedar.mcp.main -o dist/linux/cedar-mcp
-          blood build cedar.ffi --emit cdylib --emit-header dist/linux/cedar_ffi.h -o dist/linux/libcedar_ffi.so
-          cp LICENSE README.md dist/linux/
-          tar -czf "dist/cedar-blood-${tag}-linux-x86_64.tar.gz" -C dist/linux .
+          blood build cedar.cli.main -o dist/linux-x86_64/cedar-cli
+          blood build cedar.mcp.main -o dist/linux-x86_64/cedar-mcp
+          blood build cedar.ffi --emit cdylib --emit-header dist/linux-x86_64/cedar_ffi.h -o dist/linux-x86_64/libcedar_ffi.so
+          ./dist/linux-x86_64/cedar-cli check examples/photoflash.cedar --schema examples/photoflash.cedarschema
+          cp LICENSE README.md dist/linux-x86_64/
+          tar -czf "dist/upload/cedar-blood-${tag}-linux-x86_64.tar.gz" -C dist/linux-x86_64 .
 
           blood build cedar.wasm --target wasm32-unknown-unknown --emit cdylib --opt z --lto full -o dist/wasm/cedar.wasm
           cp web/index.html LICENSE dist/wasm/
-          tar -czf "dist/cedar-blood-${tag}-wasm.tar.gz" -C dist/wasm .
-          cp dist/wasm/cedar.wasm "dist/cedar-${tag}.wasm"
+          tar -czf "dist/upload/cedar-blood-${tag}-wasm.tar.gz" -C dist/wasm .
+          cp dist/wasm/cedar.wasm "dist/upload/cedar-${tag}.wasm"
 
-          (cd dist && sha256sum "cedar-blood-${tag}-linux-x86_64.tar.gz" "cedar-blood-${tag}-wasm.tar.gz" "cedar-${tag}.wasm" > SHA256SUMS-linux.txt)
+          ls -lh dist/upload/
+
+      - name: Upload Linux x86_64 & WASM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: dist/upload/*
+          if-no-files-found: error
+
+  build-linux-arm64:
+    name: Build Linux arm64
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang 18+ and lld (AArch64 requirement)
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "aarch64"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld curl ca-certificates gzip tar
+          banner="$(clang --version | head -n 1)"
+          echo "Detected: ${banner}"
+          major="$(printf '%s\n' "${banner}" | sed -nE 's/.*clang version ([0-9]+)\..*/\1/p')"
+          if [ -z "${major}" ] || [ "${major}" -lt 18 ]; then
+            echo "Default clang (${major:-unknown}) is below 18; installing clang-18 and lld-18..."
+            sudo apt-get install -y --no-install-recommends clang-18 lld-18
+            echo "BLOOD_CC=$(command -v clang-18)" >> "${GITHUB_ENV}"
+            clang-18 --version
+          fi
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          host="linux-arm64"
+          archive="blood-${ver}-${host}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          dir="${HOME}/.local/blood"
+
+          rm -rf "${dir}"
+          mkdir -p "${HOME}/.local"
+          tmp="$(mktemp -d "${HOME}/.local/blood.XXXXXX")"
+          cleanup() {
+            rc=$?
+            if [ -d "${tmp}/install/std-store" ]; then
+              find -P "${tmp}/install/std-store" -type d -exec chmod u+w {} + || true
+            fi
+            rm -rf "${tmp}" || true
+            return "${rc}"
+          }
+          trap cleanup EXIT
+
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (
+            cd "${tmp}"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            sha256sum -c archive.sha256
+          )
+
+          mkdir -p "${tmp}/install"
+          tar -xzf "${tmp}/${archive}" -C "${tmp}/install"
+          if [ ! -x "${tmp}/install/blood" ] || [ ! -s "${tmp}/install/std-store/sysroot.k2" ]; then
+            echo "error: expected blood binary and std-store/sysroot.k2 in archive" >&2
+            exit 1
+          fi
+
+          mv "${tmp}/install" "${dir}"
+          echo "${dir}" >> "${GITHUB_PATH}"
+          "${dir}/blood" --version
+
+      - name: Verify check, lint, and tests
+        run: |
+          blood check
+          blood lint
+          blood test
+
+      - name: Build Linux arm64 release artifacts
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          mkdir -p dist/linux-arm64 dist/upload
+
+          blood build cedar.cli.main -o dist/linux-arm64/cedar-cli
+          blood build cedar.mcp.main -o dist/linux-arm64/cedar-mcp
+          blood build cedar.ffi --emit cdylib --emit-header dist/linux-arm64/cedar_ffi.h -o dist/linux-arm64/libcedar_ffi.so
+          ./dist/linux-arm64/cedar-cli check examples/photoflash.cedar --schema examples/photoflash.cedarschema
+          cp LICENSE README.md dist/linux-arm64/
+          tar -czf "dist/upload/cedar-blood-${tag}-linux-arm64.tar.gz" -C dist/linux-arm64 .
+
+          ls -lh dist/upload/
+
+      - name: Upload Linux arm64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-arm64
+          path: dist/upload/*
+          if-no-files-found: error
+
+  build-macos-arm64:
+    name: Build macOS arm64
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Clang 18+ or Apple Clang 17+ (AArch64 requirement)
+        run: |
+          set -euo pipefail
+          test "$(uname -sm)" = "Darwin arm64"
+          banner="$(clang --version | head -n 1)"
+          echo "Default clang: ${banner}"
+
+          need_brew_llvm=1
+          if printf '%s\n' "${banner}" | grep -q "Apple clang version"; then
+            major="$(printf '%s\n' "${banner}" | sed -nE 's/.*Apple clang version ([0-9]+)\..*/\1/p')"
+            if [ -n "${major}" ] && [ "${major}" -ge 17 ]; then
+              echo "Apple Clang ${major} satisfies Blood 0.0.30 macOS arm64 requirement (>= 17)."
+              need_brew_llvm=0
+            fi
+          else
+            major="$(printf '%s\n' "${banner}" | sed -nE 's/.*clang version ([0-9]+)\..*/\1/p')"
+            if [ -n "${major}" ] && [ "${major}" -ge 18 ]; then
+              echo "Upstream Clang ${major} satisfies Blood 0.0.30 macOS arm64 requirement (>= 18)."
+              need_brew_llvm=0
+            fi
+          fi
+
+          if [ "${need_brew_llvm}" -eq 1 ]; then
+            echo "Installing Homebrew LLVM (Clang 18+) for Blood 0.0.30 non-Windows AArch64..."
+            brew install llvm
+            llvm_bin="$(brew --prefix llvm)/bin"
+            echo "${llvm_bin}" >> "${GITHUB_PATH}"
+            echo "BLOOD_CC=${llvm_bin}/clang" >> "${GITHUB_ENV}"
+            if [ -z "${SDKROOT:-}" ]; then
+              echo "SDKROOT=$(xcrun --show-sdk-path)" >> "${GITHUB_ENV}"
+            fi
+            "${llvm_bin}/clang" --version
+          fi
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          host="macos-arm64"
+          archive="blood-${ver}-${host}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          dir="${HOME}/.local/blood"
+
+          rm -rf "${dir}"
+          mkdir -p "${HOME}/.local"
+          tmp="$(mktemp -d "${HOME}/.local/blood.XXXXXX")"
+          cleanup() {
+            rc=$?
+            if [ -d "${tmp}/install/std-store" ]; then
+              find -P "${tmp}/install/std-store" -type d -exec chmod u+w {} + || true
+            fi
+            rm -rf "${tmp}" || true
+            return "${rc}"
+          }
+          trap cleanup EXIT
+
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (
+            cd "${tmp}"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            shasum -a 256 -c archive.sha256
+          )
+
+          mkdir -p "${tmp}/install"
+          tar -xzf "${tmp}/${archive}" -C "${tmp}/install"
+          if [ ! -x "${tmp}/install/blood" ] || [ ! -s "${tmp}/install/std-store/sysroot.k2" ]; then
+            echo "error: expected blood binary and std-store/sysroot.k2 in archive" >&2
+            exit 1
+          fi
+
+          mv "${tmp}/install" "${dir}"
+          echo "${dir}" >> "${GITHUB_PATH}"
+          "${dir}/blood" --version
+
+      - name: Verify check, lint, and tests
+        run: |
+          blood check
+          blood lint
+          blood test
+
+      - name: Build macOS arm64 release artifacts
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          mkdir -p dist/macos-arm64 dist/upload
+
+          blood build cedar.cli.main -o dist/macos-arm64/cedar-cli
+          blood build cedar.mcp.main -o dist/macos-arm64/cedar-mcp
+          blood build cedar.ffi --emit cdylib --emit-header dist/macos-arm64/cedar_ffi.h -o dist/macos-arm64/libcedar_ffi.dylib
+          ./dist/macos-arm64/cedar-cli check examples/photoflash.cedar --schema examples/photoflash.cedarschema
+          cp LICENSE README.md dist/macos-arm64/
+          tar -czf "dist/upload/cedar-blood-${tag}-macos-arm64.tar.gz" -C dist/macos-arm64 .
+
+          ls -lh dist/upload/
+
+      - name: Upload macOS arm64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: dist/upload/*
+          if-no-files-found: error
+
+  build-windows-x86_64:
+    name: Build Windows x86_64
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Clang and lld-link are available
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            $llvmBin = "C:\Program Files\LLVM\bin"
+            if (Test-Path "$llvmBin\clang.exe") {
+              $env:PATH = "$llvmBin;$env:PATH"
+              Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+            } else {
+              choco install -y llvm
+              $env:PATH = "$llvmBin;$env:PATH"
+              Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+            }
+          }
+          clang --version
+          lld-link --version
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:BLOOD_VERSION
+          $archive = "blood-$ver-windows-x86_64.zip"
+          $base = "https://github.com/anomalyco/blood/releases/download/v$ver"
+          $tmp = Join-Path $env:RUNNER_TEMP "blood-download"
+          $dir = Join-Path $env:RUNNER_TEMP "blood"
+
+          if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+          if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+          New-Item -ItemType Directory -Force -Path $tmp, $dir | Out-Null
+
+          $archivePath = Join-Path $tmp $archive
+          $sumsPath = Join-Path $tmp "SHA256SUMS.txt"
+          Invoke-WebRequest -Uri "$base/$archive" -OutFile $archivePath
+          Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile $sumsPath
+
+          $expectedLine = Get-Content $sumsPath | Where-Object { $_ -match ("  " + [regex]::Escape($archive) + "$") } | Select-Object -First 1
+          if (-not $expectedLine) {
+            throw "Could not find $archive in SHA256SUMS.txt"
+          }
+          $expectedHash = ($expectedLine -split "\s+")[0].ToLowerInvariant()
+          $actualHash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "SHA-256 mismatch for ${archive}: expected $expectedHash, got $actualHash"
+          }
+          Write-Host "SHA-256 verified for ${archive}: $actualHash"
+
+          Expand-Archive -Path $archivePath -DestinationPath $dir -Force
+          $bloodExe = Join-Path $dir "bin\blood.exe"
+          $sysroot = Join-Path $dir "share\blood\std-store\sysroot.k2"
+          if (-not (Test-Path $bloodExe) -or -not (Test-Path $sysroot)) {
+            throw "Expected bin\blood.exe and share\blood\std-store\sysroot.k2 in $archive"
+          }
+
+          $binDir = Join-Path $dir "bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $binDir
+          & $bloodExe --version
+
+      - name: Verify check, lint, and tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          blood check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood lint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows x86_64 release artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+          New-Item -ItemType Directory -Force -Path "dist\windows-x86_64", "dist\upload" | Out-Null
+
+          blood build cedar.cli.main -o dist\windows-x86_64\cedar-cli.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood build cedar.mcp.main -o dist\windows-x86_64\cedar-mcp.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood build cedar.ffi --emit cdylib --emit-header dist\windows-x86_64\cedar_ffi.h -o dist\windows-x86_64\cedar_ffi.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          .\dist\windows-x86_64\cedar-cli.exe check examples\photoflash.cedar --schema examples\photoflash.cedarschema
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Copy-Item LICENSE, README.md dist\windows-x86_64\
+          Compress-Archive -Path dist\windows-x86_64\* -DestinationPath "dist\upload\cedar-blood-$tag-windows-x86_64.zip" -Force
+          Get-ChildItem dist\upload | Select-Object Name, Length
+
+      - name: Upload Windows x86_64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: dist/upload/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish Multi-OS GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - build-linux-x86_64
+      - build-linux-arm64
+      - build-macos-arm64
+      - build-windows-x86_64
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          expected=(
+            "cedar-blood-${tag}-linux-x86_64.tar.gz"
+            "cedar-blood-${tag}-linux-arm64.tar.gz"
+            "cedar-blood-${tag}-macos-arm64.tar.gz"
+            "cedar-blood-${tag}-windows-x86_64.zip"
+            "cedar-blood-${tag}-wasm.tar.gz"
+            "cedar-${tag}.wasm"
+          )
+          for f in "${expected[@]}"; do
+            if [ ! -s "dist/${f}" ]; then
+              echo "error: missing expected release artifact dist/${f}" >&2
+              exit 1
+            fi
+          done
+          (
+            cd dist
+            sha256sum "${expected[@]}" | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
           ls -lh dist/
 
       - name: Upload assets to GitHub Release
@@ -94,7 +471,10 @@ jobs:
           fi
           gh release upload "${tag}" \
             "dist/cedar-blood-${tag}-linux-x86_64.tar.gz" \
+            "dist/cedar-blood-${tag}-linux-arm64.tar.gz" \
+            "dist/cedar-blood-${tag}-macos-arm64.tar.gz" \
+            "dist/cedar-blood-${tag}-windows-x86_64.zip" \
             "dist/cedar-blood-${tag}-wasm.tar.gz" \
             "dist/cedar-${tag}.wasm" \
-            "dist/SHA256SUMS-linux.txt" \
+            "dist/SHA256SUMS.txt" \
             --clobber

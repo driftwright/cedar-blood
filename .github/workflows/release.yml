@@ -463,13 +463,15 @@ jobs:
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          if ! gh release view "${tag}" >/dev/null 2>&1; then
-            gh release create "${tag}" --title "cedar-blood ${tag}" --generate-notes
+          repo="${GITHUB_REPOSITORY}"
+          if ! gh release view "${tag}" -R "${repo}" >/dev/null 2>&1; then
+            gh release create "${tag}" -R "${repo}" --title "cedar-blood ${tag}" --generate-notes
           fi
-          gh release upload "${tag}" \
+          gh release upload "${tag}" -R "${repo}" \
             "dist/cedar-blood-${tag}-linux-x86_64.tar.gz" \
             "dist/cedar-blood-${tag}-linux-arm64.tar.gz" \
             "dist/cedar-blood-${tag}-macos-arm64.tar.gz" \

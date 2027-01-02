@@ -988,3 +988,680 @@ test "cli dispatch: eval --strict flag parsing (requires --schema -> exit 2, wor
     assert_envelope(j_ok, true, "eval", 0)
     assert json_field(j_ok, "decision") == .Some(.Str { value: "Allow" })
 }
+
+// ============================================================================
+// Pure tests: partial / diff / verify with --schema and --strict
+// ============================================================================
+
+priv fn schema_with_ext_and_actions() -> str {
+    """
+    entity User = {
+        role: String,
+        source_ip?: ipaddr,
+    };
+    entity Doc = {
+        owner: User,
+        public: Bool,
+    };
+    action "All";
+    action "view" in ["All"] appliesTo {
+        principal: [User],
+        resource: [Doc],
+    };
+    action "delete" in ["All"] appliesTo {
+        principal: [User],
+        resource: [Doc],
+    };
+    """
+}
+
+priv fn schema_guided_entities() -> str {
+    """
+    [
+        {
+            "uid": {"type": "User", "id": "alice"},
+            "attrs": {"role": "admin", "source_ip": "10.0.0.5"},
+            "parents": []
+        },
+        {
+            "uid": {"type": "User", "id": "bob"},
+            "attrs": {"role": "guest", "source_ip": "192.168.1.9"},
+            "parents": []
+        },
+        {
+            "uid": {"type": "Doc", "id": "pub"},
+            "attrs": {"owner": {"type": "User", "id": "alice"}, "public": true},
+            "parents": []
+        },
+        {
+            "uid": {"type": "Doc", "id": "secret"},
+            "attrs": {"owner": {"type": "User", "id": "alice"}, "public": false},
+            "parents": []
+        }
+    ]
+    """
+}
+
+test "cli partial --schema --strict: valid JSON and text pass; malformed entity and invalid request fail with ValidationError" {
+    let pol = """
+        permit (
+            principal is User,
+            action in Action::"All",
+            resource is Doc
+        )
+        when { resource.owner == principal };
+    """
+    let partial_req = cedar.PartialRequest {
+        principal: .Some(test_uid("User", "alice")),
+        action: .Some(test_uid("Action", "view")),
+        resource: .None,
+        context: .None,
+    }
+
+    // 1. Valid `--schema --strict` (JSON & text) passes and runs normally
+    let ok_json = run_partial_str_with(
+        PartialInput {
+            policy: pol.clone(),
+            entities: schema_guided_entities(),
+            request: partial_req.clone(),
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .Strict,
+        },
+        true,
+    )
+    assert ok_json.exit_code == 0
+    assert ok_json.stderr.is_empty()
+    let j_ok = parse_json_line(ok_json.stdout)?
+    assert_envelope(j_ok, true, "partial", 0)
+    assert json_field(j_ok, "decision") == .Some(.Str { value: "Residual" })
+    let .Some(rc) = json_field(j_ok, "residual_count") else { assert false }
+    assert rc.as_u64() == .Some(1)
+
+    let ok_text = run_partial_str_with(
+        PartialInput {
+            policy: pol.clone(),
+            entities: schema_guided_entities(),
+            request: partial_req.clone(),
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .Strict,
+        },
+        false,
+    )
+    assert ok_text.exit_code == 0
+    assert ok_text.stderr.is_empty()
+    assert ok_text.stdout.contains("Decision: RESIDUAL")
+
+    // 2. Malformed entity (missing required `role` + unexpected `extra` attr) fails before partial_authorize
+    let bad_entities = """
+        [
+            {"uid": {"type": "User", "id": "alice"}, "attrs": {"extra": 42}, "parents": []},
+            {"uid": {"type": "Doc", "id": "pub"}, "attrs": {"owner": {"type": "User", "id": "alice"}, "public": true}, "parents": []}
+        ]
+    """
+    let bad_ent_json = run_partial_str_with(
+        PartialInput {
+            policy: pol.clone(),
+            entities: bad_entities.clone(),
+            request: partial_req.clone(),
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .Strict,
+        },
+        true,
+    )
+    assert bad_ent_json.exit_code == 1
+    assert bad_ent_json.stderr.is_empty()
+    let j_be = parse_json_line(bad_ent_json.stdout)?
+    assert_envelope(j_be, false, "partial", 1)
+    assert json_field(j_be, "decision").is_none()
+    let .Some(err_be) = json_field(j_be, "error") else { assert false }
+    assert json_field(err_be, "kind") == .Some(.Str { value: "ValidationError" })
+    let .Some(.List { items: f_be }) = json_field(err_be, "findings") else { assert false }
+    assert f_be.len() == 2
+    assert json_field(f_be.get(0), "code") == .Some(.Str { value: "MissingRequiredEntityAttr" })
+    assert json_field(f_be.get(1), "code") == .Some(.Str { value: "UnexpectedEntityAttr" })
+
+    let bad_ent_text = run_partial_str_with(
+        PartialInput {
+            policy: pol.clone(),
+            entities: bad_entities,
+            request: partial_req,
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .Strict,
+        },
+        false,
+    )
+    assert bad_ent_text.exit_code == 1
+    assert bad_ent_text.stdout.is_empty()
+    assert bad_ent_text.stderr.contains("MissingRequiredEntityAttr")
+    assert !bad_ent_text.stderr.contains("Decision:")
+
+    // 3. Unknown --action fails with UnknownAction
+    let unk_act_req = cedar.PartialRequest {
+        principal: .Some(test_uid("User", "alice")),
+        action: .Some(test_uid("Action", "bogus")),
+        resource: .None,
+        context: .None,
+    }
+    let bad_act = run_partial_str_with(
+        PartialInput {
+            policy: pol.clone(),
+            entities: schema_guided_entities(),
+            request: unk_act_req,
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .Strict,
+        },
+        true,
+    )
+    assert bad_act.exit_code == 1
+    let j_ba = parse_json_line(bad_act.stdout)?
+    assert_envelope(j_ba, false, "partial", 1)
+    assert json_field(j_ba, "decision").is_none()
+    let .Some(err_ba) = json_field(j_ba, "error") else { assert false }
+    assert json_field(err_ba, "kind") == .Some(.Str { value: "ValidationError" })
+    let .Some(.List { items: f_ba }) = json_field(err_ba, "findings") else { assert false }
+    assert f_ba.len() == 1
+    assert json_field(f_ba.get(0), "code") == .Some(.Str { value: "UnknownAction" })
+    assert json_field(f_ba.get(0), "target") == .Some(.Str { value: "request" })
+
+    // 4. Incompatible principal & resource types against action `appliesTo`
+    let bad_app_req = cedar.PartialRequest {
+        principal: .Some(test_uid("Doc", "pub")),
+        action: .Some(test_uid("Action", "view")),
+        resource: .Some(test_uid("User", "alice")),
+        context: .None,
+    }
+    let bad_app = run_partial_str_with(
+        PartialInput {
+            policy: pol.clone(),
+            entities: schema_guided_entities(),
+            request: bad_app_req,
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .Strict,
+        },
+        true,
+    )
+    assert bad_app.exit_code == 1
+    let j_app = parse_json_line(bad_app.stdout)?
+    assert json_field(j_app, "decision").is_none()
+    let .Some(err_app) = json_field(j_app, "error") else { assert false }
+    let .Some(.List { items: f_app }) = json_field(err_app, "findings") else { assert false }
+    assert f_app.len() == 2
+    assert json_field(f_app.get(0), "code") == .Some(.Str { value: "IncompatiblePrincipalType" })
+    assert json_field(f_app.get(1), "code") == .Some(.Str { value: "IncompatibleResourceType" })
+
+    // 5. Unknown principal type without `--action` fails with UnknownEntityType
+    let ghost_req = cedar.PartialRequest {
+        principal: .Some(test_uid("Ghost", "x")),
+        action: .None,
+        resource: .None,
+        context: .None,
+    }
+    let bad_ghost = run_partial_str_with(
+        PartialInput {
+            policy: pol,
+            entities: schema_guided_entities(),
+            request: ghost_req,
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .Strict,
+        },
+        true,
+    )
+    assert bad_ghost.exit_code == 1
+    let j_gh = parse_json_line(bad_ghost.stdout)?
+    let .Some(err_gh) = json_field(j_gh, "error") else { assert false }
+    let .Some(.List { items: f_gh }) = json_field(err_gh, "findings") else { assert false }
+    assert json_field(f_gh.get(0), "code") == .Some(.Str { value: "UnknownEntityType" })
+}
+
+test "cli diff --schema --strict: valid JSON and text pass; malformed entity and unknown action fail with ValidationError" {
+    let pol_v1 = """
+        permit (
+            principal is User,
+            action in Action::"All",
+            resource is Doc
+        )
+        when { resource.owner == principal && principal.source_ip.isInRange(ip("10.0.0.0/8")) };
+    """
+    let pol_v2 = """
+        permit (
+            principal is User,
+            action in Action::"All",
+            resource is Doc
+        )
+        when { principal.source_ip.isInRange(ip("10.0.0.0/8")) };
+    """
+    let actions: Vec<cedar.EntityUid> = [test_uid("Action", "view")]
+
+    // 1. Valid `--schema --strict` (JSON & text) runs normally and detects equivalent / regression
+    let eq_json = run_diff_str_with(
+        DiffInput {
+            old_policy: pol_v1.clone(),
+            new_policy: pol_v1.clone(),
+            entities: schema_guided_entities(),
+            actions: actions.clone(),
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .Strict,
+        },
+        true,
+    )
+    assert eq_json.exit_code == 0
+    let j_eq = parse_json_line(eq_json.stdout)?
+    assert_envelope(j_eq, true, "diff", 0)
+    assert json_field(j_eq, "status") == .Some(.Str { value: "equivalent" })
+
+    let eq_text = run_diff_str_with(
+        DiffInput {
+            old_policy: pol_v1.clone(),
+            new_policy: pol_v1.clone(),
+            entities: schema_guided_entities(),
+            actions: actions.clone(),
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .Strict,
+        },
+        false,
+    )
+    assert eq_text.exit_code == 0
+    assert eq_text.stderr.is_empty()
+    assert eq_text.stdout.contains("Policy Diff Report (EQUIVALENT)")
+    assert eq_text.stdout.contains("Newly allowed (regressions): 0")
+
+    // 2. Malformed entity (type mismatch `role: 123`) fails with ValidationError and no `status`
+    let bad_type_ent = """
+        [
+            {"uid": {"type": "User", "id": "alice"}, "attrs": {"role": 123}, "parents": []},
+            {"uid": {"type": "Doc", "id": "pub"}, "attrs": {"owner": {"__entity": {"type": "User", "id": "alice"}}, "public": true}, "parents": []}
+        ]
+    """
+    let bad_ent_json = run_diff_str_with(
+        DiffInput {
+            old_policy: pol_v1.clone(),
+            new_policy: pol_v2.clone(),
+            entities: bad_type_ent.clone(),
+            actions: actions.clone(),
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .Strict,
+        },
+        true,
+    )
+    assert bad_ent_json.exit_code == 1
+    assert bad_ent_json.stderr.is_empty()
+    let j_be = parse_json_line(bad_ent_json.stdout)?
+    assert_envelope(j_be, false, "diff", 1)
+    assert json_field(j_be, "status").is_none()
+    let .Some(err_be) = json_field(j_be, "error") else { assert false }
+    assert json_field(err_be, "kind") == .Some(.Str { value: "ValidationError" })
+    let .Some(.List { items: f_be }) = json_field(err_be, "findings") else { assert false }
+    assert f_be.len() == 1
+    assert json_field(f_be.get(0), "code") == .Some(.Str { value: "TypeMismatch" })
+
+    let bad_ent_text = run_diff_str_with(
+        DiffInput {
+            old_policy: pol_v1.clone(),
+            new_policy: pol_v2.clone(),
+            entities: bad_type_ent,
+            actions,
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .Strict,
+        },
+        false,
+    )
+    assert bad_ent_text.exit_code == 1
+    assert bad_ent_text.stdout.is_empty()
+    assert bad_ent_text.stderr.contains("TypeMismatch")
+
+    // 3. Unknown --action fails with UnknownAction and no `status`
+    let bad_act = run_diff_str_with(
+        DiffInput {
+            old_policy: pol_v1,
+            new_policy: pol_v2,
+            entities: schema_guided_entities(),
+            actions: [test_uid("Action", "nope")],
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .Strict,
+        },
+        true,
+    )
+    assert bad_act.exit_code == 1
+    let j_ba = parse_json_line(bad_act.stdout)?
+    assert_envelope(j_ba, false, "diff", 1)
+    assert json_field(j_ba, "status").is_none()
+    let .Some(err_ba) = json_field(j_ba, "error") else { assert false }
+    assert json_field(err_ba, "kind") == .Some(.Str { value: "ValidationError" })
+    let .Some(.List { items: f_ba }) = json_field(err_ba, "findings") else { assert false }
+    assert f_ba.len() == 1
+    assert json_field(f_ba.get(0), "code") == .Some(.Str { value: "UnknownAction" })
+}
+
+test "cli verify --schema --strict: valid JSON and text pass; malformed entity, unknown action, and unknown filter types fail with ValidationError" {
+    let pol = """
+        permit (
+            principal is User,
+            action in Action::"All",
+            resource is Doc
+        )
+        when { resource.owner == principal && principal.source_ip.isInRange(ip("10.0.0.0/8")) };
+    """
+    let actions: Vec<cedar.EntityUid> = [test_uid("Action", "delete")]
+    let bob_filter = cedar.RequestFilter {
+        principal_type: .None,
+        principal_uid: .Some(test_uid("User", "bob")),
+        action_uid: .None,
+        resource_type: .Some(cedar.Path.single("Doc")),
+        resource_uid: .None,
+    }
+
+    // 1. Valid `--schema --strict` (JSON & text) passes and proves invariant
+    let ok_json = run_verify_str_with(
+        VerifyInput {
+            policy: pol.clone(),
+            entities: schema_guided_entities(),
+            actions: actions.clone(),
+            filter: bob_filter.clone(),
+            property: .NeverAllow,
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .Strict,
+        },
+        true,
+    )
+    assert ok_json.exit_code == 0
+    let j_ok = parse_json_line(ok_json.stdout)?
+    assert_envelope(j_ok, true, "verify", 0)
+    assert json_field(j_ok, "verdict") == .Some(.Str { value: "Proved" })
+
+    let ok_text = run_verify_str_with(
+        VerifyInput {
+            policy: pol.clone(),
+            entities: schema_guided_entities(),
+            actions: actions.clone(),
+            filter: bob_filter.clone(),
+            property: .NeverAllow,
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .Strict,
+        },
+        false,
+    )
+    assert ok_text.exit_code == 0
+    assert ok_text.stderr.is_empty()
+    assert ok_text.stdout.contains("PROVED (never-allow)")
+
+    // 2. Malformed entity (extra undeclared attr) fails with ValidationError and no `verdict`
+    let bad_entities = """
+        [
+            {"uid": {"type": "User", "id": "bob"}, "attrs": {"role": "guest", "rogue": true}, "parents": []},
+            {"uid": {"type": "Doc", "id": "pub"}, "attrs": {"owner": {"type": "User", "id": "bob"}, "public": true}, "parents": []}
+        ]
+    """
+    let bad_ent_json = run_verify_str_with(
+        VerifyInput {
+            policy: pol.clone(),
+            entities: bad_entities.clone(),
+            actions: actions.clone(),
+            filter: bob_filter.clone(),
+            property: .NeverAllow,
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .Strict,
+        },
+        true,
+    )
+    assert bad_ent_json.exit_code == 1
+    assert bad_ent_json.stderr.is_empty()
+    let j_be = parse_json_line(bad_ent_json.stdout)?
+    assert_envelope(j_be, false, "verify", 1)
+    assert json_field(j_be, "verdict").is_none()
+    let .Some(err_be) = json_field(j_be, "error") else { assert false }
+    assert json_field(err_be, "kind") == .Some(.Str { value: "ValidationError" })
+    let .Some(.List { items: f_be }) = json_field(err_be, "findings") else { assert false }
+    assert f_be.len() == 1
+    assert json_field(f_be.get(0), "code") == .Some(.Str { value: "UnexpectedEntityAttr" })
+
+    let bad_ent_text = run_verify_str_with(
+        VerifyInput {
+            policy: pol.clone(),
+            entities: bad_entities,
+            actions: actions.clone(),
+            filter: bob_filter.clone(),
+            property: .NeverAllow,
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .Strict,
+        },
+        false,
+    )
+    assert bad_ent_text.exit_code == 1
+    assert bad_ent_text.stdout.is_empty()
+    assert bad_ent_text.stderr.contains("UnexpectedEntityAttr")
+    assert !bad_ent_text.stderr.contains("PROVED")
+
+    // 3. Unknown --action fails with UnknownAction and no `verdict`
+    let bad_act = run_verify_str_with(
+        VerifyInput {
+            policy: pol.clone(),
+            entities: schema_guided_entities(),
+            actions: [test_uid("Action", "missing")],
+            filter: bob_filter,
+            property: .NeverAllow,
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .Strict,
+        },
+        true,
+    )
+    assert bad_act.exit_code == 1
+    let j_ba = parse_json_line(bad_act.stdout)?
+    assert_envelope(j_ba, false, "verify", 1)
+    assert json_field(j_ba, "verdict").is_none()
+    let .Some(err_ba) = json_field(j_ba, "error") else { assert false }
+    let .Some(.List { items: f_ba }) = json_field(err_ba, "findings") else { assert false }
+    assert f_ba.len() == 1
+    assert json_field(f_ba.get(0), "code") == .Some(.Str { value: "UnknownAction" })
+
+    // 4. Unknown --principal-type and --resource-type fail with UnknownEntityType
+    let bad_filter = cedar.RequestFilter {
+        principal_type: .Some(cedar.Path.single("GhostUser")),
+        principal_uid: .None,
+        action_uid: .None,
+        resource_type: .Some(cedar.Path.single("GhostDoc")),
+        resource_uid: .None,
+    }
+    let bad_flt_out = run_verify_str_with(
+        VerifyInput {
+            policy: pol,
+            entities: schema_guided_entities(),
+            actions,
+            filter: bad_filter,
+            property: .NeverAllow,
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .Strict,
+        },
+        true,
+    )
+    assert bad_flt_out.exit_code == 1
+    let j_flt = parse_json_line(bad_flt_out.stdout)?
+    assert json_field(j_flt, "verdict").is_none()
+    let .Some(err_flt) = json_field(j_flt, "error") else { assert false }
+    let .Some(.List { items: f_flt }) = json_field(err_flt, "findings") else { assert false }
+    assert f_flt.len() == 2
+    assert json_field(f_flt.get(0), "code") == .Some(.Str { value: "UnknownEntityType" })
+    assert json_field(f_flt.get(1), "code") == .Some(.Str { value: "UnknownEntityType" })
+}
+
+test "cli non-strict --schema: decodes schema-guided extensions, implicit refs, and action hierarchies for partial, diff, and verify" {
+    // Policy relies on BOTH:
+    //  - schema action hierarchy (`Action::"view"` in `Action::"All"` via `add_schema_actions`)
+    //  - schema-guided extension string (`"10.0.0.5"` -> `ipaddr`) & implicit entity ref (`{"type":"User","id":"alice"}`)
+    let pol = """
+        permit (
+            principal is User,
+            action in Action::"All",
+            resource is Doc
+        )
+        when { resource.owner == principal && principal.source_ip.isInRange(ip("10.0.0.0/8")) };
+    """
+    // Include an undeclared extra attribute (`note`) to verify non-strict `--schema` does NOT reject it
+    let lenient_entities = """
+        [
+            {
+                "uid": {"type": "User", "id": "alice"},
+                "attrs": {"role": "admin", "source_ip": "10.0.0.5", "note": "extra-allowed-in-decode-only"},
+                "parents": []
+            },
+            {
+                "uid": {"type": "Doc", "id": "pub"},
+                "attrs": {"owner": {"type": "User", "id": "alice"}, "public": true},
+                "parents": []
+            }
+        ]
+    """
+
+    // 1. partial --schema (non-strict): concrete Allow proves both `action in Action::"All"` and `source_ip` ipaddr decoded!
+    let p_out = run_partial_str_with(
+        PartialInput {
+            policy: pol.clone(),
+            entities: lenient_entities.clone(),
+            request: cedar.PartialRequest {
+                principal: .Some(test_uid("User", "alice")),
+                action: .Some(test_uid("Action", "view")),
+                resource: .Some(test_uid("Doc", "pub")),
+                context: .None,
+            },
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .DecodeOnly,
+        },
+        true,
+    )
+    assert p_out.exit_code == 0
+    let jp = parse_json_line(p_out.stdout)?
+    assert json_field(jp, "decision") == .Some(.Str { value: "Allow" })
+
+    // 2. diff --schema (non-strict): empty old policy -> `pol` detects alice+view+pub newly allowed!
+    let d_out = run_diff_str_with(
+        DiffInput {
+            old_policy: "",
+            new_policy: pol.clone(),
+            entities: lenient_entities.clone(),
+            actions: [test_uid("Action", "view")],
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .DecodeOnly,
+        },
+        true,
+    )
+    assert d_out.exit_code == 4
+    let jd = parse_json_line(d_out.stdout)?
+    assert json_field(jd, "status") == .Some(.Str { value: "regression" })
+    let .Some(na_cnt) = json_field(jd, "newly_allowed_count") else { assert false }
+    assert na_cnt.as_u64() == .Some(1)
+
+    // 3. verify --schema (non-strict): must-allow for alice on Doc::"pub" is Proved!
+    let v_out = run_verify_str_with(
+        VerifyInput {
+            policy: pol,
+            entities: lenient_entities,
+            actions: [test_uid("Action", "view")],
+            filter: cedar.RequestFilter {
+                principal_type: .None,
+                principal_uid: .Some(test_uid("User", "alice")),
+                action_uid: .None,
+                resource_type: .None,
+                resource_uid: .Some(test_uid("Doc", "pub")),
+            },
+            property: .MustAllow,
+            schema: .Some(schema_with_ext_and_actions()),
+            mode: .DecodeOnly,
+        },
+        true,
+    )
+    assert v_out.exit_code == 0
+    let jv = parse_json_line(v_out.stdout)?
+    assert json_field(jv, "verdict") == .Some(.Str { value: "Proved" })
+}
+
+test "cli dispatch: --strict without --schema returns UsageError (exit 2) and --schema --strict dispatches for partial, diff, and verify" {
+    let files: Map<str, str> = Map.new()
+    let pol = """
+        permit (
+            principal is User,
+            action in Action::"All",
+            resource is Doc
+        )
+        when { resource.owner == principal };
+    """
+    files.insert("p.cedar", pol)
+    files.insert("e.json", schema_guided_entities())
+    files.insert("s.cedarschema", schema_with_ext_and_actions())
+
+    // 1. --strict without --schema -> UsageError (exit 2) on partial, diff, verify
+    let p_no_sch = dispatch_in_memory(
+        ["partial", "p.cedar", "--entities", "e.json", "--principal", "User::\"alice\"", "--strict", "--json"],
+        files,
+        "",
+    )
+    assert p_no_sch.exit_code == 2
+    let jp_ns = parse_json_line(p_no_sch.stdout)?
+    assert_envelope(jp_ns, false, "partial", 2)
+    let .Some(ep_ns) = json_field(jp_ns, "error") else { assert false }
+    assert json_field(ep_ns, "kind") == .Some(.Str { value: "UsageError" })
+
+    let d_no_sch = dispatch_in_memory(
+        ["diff", "p.cedar", "p.cedar", "--entities", "e.json", "--action", "Action::\"view\"", "--strict", "--json"],
+        files,
+        "",
+    )
+    assert d_no_sch.exit_code == 2
+    let jd_ns = parse_json_line(d_no_sch.stdout)?
+    assert_envelope(jd_ns, false, "diff", 2)
+    let .Some(ed_ns) = json_field(jd_ns, "error") else { assert false }
+    assert json_field(ed_ns, "kind") == .Some(.Str { value: "UsageError" })
+
+    let v_no_sch = dispatch_in_memory(
+        ["verify", "p.cedar", "--entities", "e.json", "--action", "Action::\"view\"", "--never-allow", "--strict", "--json"],
+        files,
+        "",
+    )
+    assert v_no_sch.exit_code == 2
+    let jv_ns = parse_json_line(v_no_sch.stdout)?
+    assert_envelope(jv_ns, false, "verify", 2)
+    let .Some(ev_ns) = json_field(jv_ns, "error") else { assert false }
+    assert json_field(ev_ns, "kind") == .Some(.Str { value: "UsageError" })
+
+    // 2. End-to-end dispatch with --schema --strict passes on partial, diff, verify
+    let p_ok = dispatch_in_memory(
+        ["partial", "p.cedar", "--entities", "e.json", "--principal", "User::\"alice\"", "--action", "Action::\"view\"", "--schema", "s.cedarschema", "--strict", "--json"],
+        files,
+        "",
+    )
+    assert p_ok.exit_code == 0
+    let jp_ok = parse_json_line(p_ok.stdout)?
+    assert_envelope(jp_ok, true, "partial", 0)
+    assert json_field(jp_ok, "decision") == .Some(.Str { value: "Residual" })
+
+    let d_ok = dispatch_in_memory(
+        ["diff", "p.cedar", "p.cedar", "--entities", "e.json", "--action", "Action::\"view\"", "--schema", "s.cedarschema", "--strict", "--json"],
+        files,
+        "",
+    )
+    assert d_ok.exit_code == 0
+    let jd_ok = parse_json_line(d_ok.stdout)?
+    assert_envelope(jd_ok, true, "diff", 0)
+    assert json_field(jd_ok, "status") == .Some(.Str { value: "equivalent" })
+
+    let v_ok = dispatch_in_memory(
+        ["verify", "p.cedar", "--entities", "e.json", "--action", "Action::\"view\"", "--never-allow", "--principal", "User::\"bob\"", "--resource-type", "Doc", "--schema", "s.cedarschema", "--strict", "--json"],
+        files,
+        "",
+    )
+    assert v_ok.exit_code == 0
+    let jv_ok = parse_json_line(v_ok.stdout)?
+    assert_envelope(jv_ok, true, "verify", 0)
+    assert json_field(jv_ok, "verdict") == .Some(.Str { value: "Proved" })
+
+    // 3. Dispatch with unknown action in --schema --strict fails with ValidationError (exit 1)
+    let v_bad = dispatch_in_memory(
+        ["verify", "p.cedar", "--entities", "e.json", "--action", "Action::\"nope\"", "--never-allow", "--schema", "s.cedarschema", "--strict", "--json"],
+        files,
+        "",
+    )
+    assert v_bad.exit_code == 1
+    let jv_bad = parse_json_line(v_bad.stdout)?
+    assert_envelope(jv_bad, false, "verify", 1)
+    assert json_field(jv_bad, "verdict").is_none()
+    let .Some(ev_bad) = json_field(jv_bad, "error") else { assert false }
+    assert json_field(ev_bad, "kind") == .Some(.Str { value: "ValidationError" })
+}

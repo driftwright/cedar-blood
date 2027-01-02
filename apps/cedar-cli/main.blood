@@ -22,9 +22,9 @@ pub enum FmtMode {
     Check
 }
 
-/// Schema handling mode for `eval`.
+/// Schema handling mode for commands accepting `--schema` and `--strict`.
 @derive(Copy, Eq, Ord, Hash, Show)
-priv enum EvalSchemaMode {
+pub enum SchemaMode {
     DecodeOnly
     Strict
 }
@@ -37,6 +37,39 @@ pub struct StrictEvalInput {
     pub request: str
     pub schema: str
     pub links: Option<str> = .None
+}
+
+/// In-memory inputs for `diff` with optional schema decoding and strict validation.
+@derive(Eq, Show)
+pub struct DiffInput {
+    pub old_policy: str
+    pub new_policy: str
+    pub entities: str
+    pub actions: Vec<cedar.EntityUid>
+    pub schema: Option<str> = .None
+    pub mode: SchemaMode = .DecodeOnly
+}
+
+/// In-memory inputs for `partial` with optional schema decoding and strict validation.
+@derive(Eq, Show)
+pub struct PartialInput {
+    pub policy: str
+    pub entities: str
+    pub request: cedar.PartialRequest
+    pub schema: Option<str> = .None
+    pub mode: SchemaMode = .DecodeOnly
+}
+
+/// In-memory inputs for `verify` with optional schema decoding and strict validation.
+@derive(Eq, Show)
+pub struct VerifyInput {
+    pub policy: str
+    pub entities: str
+    pub actions: Vec<cedar.EntityUid>
+    pub filter: cedar.RequestFilter
+    pub property: VerifyProperty
+    pub schema: Option<str> = .None
+    pub mode: SchemaMode = .DecodeOnly
 }
 
 priv enum InputError {
@@ -53,17 +86,34 @@ priv enum ParsedCommand {
         req_path: str
         schema_path: Option<str>
         links_path: Option<str>
-        strict: bool
+        mode: SchemaMode
         as_json: bool
     }
-    Diff { old_path: str, new_path: str, ent_path: str, actions: Vec<cedar.EntityUid>, as_json: bool }
-    Partial { pol_path: str, ent_path: str, req: cedar.PartialRequest, as_json: bool }
+    Diff {
+        old_path: str
+        new_path: str
+        ent_path: str
+        actions: Vec<cedar.EntityUid>
+        schema_path: Option<str>
+        mode: SchemaMode
+        as_json: bool
+    }
+    Partial {
+        pol_path: str
+        ent_path: str
+        req: cedar.PartialRequest
+        schema_path: Option<str>
+        mode: SchemaMode
+        as_json: bool
+    }
     Verify {
         pol_path: str
         ent_path: str
         actions: Vec<cedar.EntityUid>
         filter: cedar.RequestFilter
         property: VerifyProperty
+        schema_path: Option<str>
+        mode: SchemaMode
         as_json: bool
     }
     Fmt { path: str, mode: FmtMode, as_json: bool }
@@ -72,7 +122,7 @@ priv enum ParsedCommand {
 }
 
 priv fn usage() -> str {
-    "cedar-blood CLI (v0.1.0)\n\nUsage:\n  cedar-cli [--json] check <file.cedar | -> [--schema <file.cedarschema>] [--json]\n  cedar-cli [--json] eval <file.cedar | -> --entities <entities.json> --request <request.json> [--schema <file.cedarschema>] [--strict] [--links <links.json>] [--explain | --json]\n  cedar-cli [--json] diff <old.cedar> <new.cedar> --entities <entities.json> --action <EntityUid> [--action ...] [--json]\n  cedar-cli [--json] partial <file.cedar | -> --entities <entities.json> [--principal <EntityUid>] [--action <EntityUid>] [--resource <EntityUid>] [--json]\n  cedar-cli [--json] verify <file.cedar | -> --entities <entities.json> --action <EntityUid> [--action ...] (--never-allow | --must-allow) [--principal-type <Path>] [--principal <EntityUid>] [--resource-type <Path>] [--resource <EntityUid>] [--json]\n  cedar-cli [--json] fmt <file.cedar | -> [--check] [--json]\n  cedar-cli [--json] schema <file.cedarschema | -> [--json]\n  cedar-cli [--json] ast <file.cedar | -> [--json]\n\nSchema validation in `eval`:\n  --schema <file>          Guides Cedar JSON decoding (implicit entity refs, extension strings) and loads schema action hierarchies.\n  --schema <file> --strict Additionally validates required/closed context and entity shapes, attribute/tag types, parent types, enum IDs, and action applicability before evaluation; fails with exit code 1 and a structured ValidationError instead of a policy decision.\n\nExit codes:\n  0  success / Allow / Proved / no_more_permissive / formatted cleanly\n  1  parse, schema, strict validation, lint-error, JSON, or file I/O error\n  2  invalid CLI usage / unknown command or flag\n  3  authorization Deny (eval)\n  4  security regression (diff), invariant Violated (verify), or unformatted (fmt --check)\n"
+    "cedar-blood CLI (v0.1.0)\n\nUsage:\n  cedar-cli [--json] check <file.cedar | -> [--schema <file.cedarschema>] [--json]\n  cedar-cli [--json] eval <file.cedar | -> --entities <entities.json> --request <request.json> [--schema <file.cedarschema>] [--strict] [--links <links.json>] [--explain | --json]\n  cedar-cli [--json] diff <old.cedar> <new.cedar> --entities <entities.json> --action <EntityUid> [--action ...] [--schema <file.cedarschema>] [--strict] [--json]\n  cedar-cli [--json] partial <file.cedar | -> --entities <entities.json> [--principal <EntityUid>] [--action <EntityUid>] [--resource <EntityUid>] [--schema <file.cedarschema>] [--strict] [--json]\n  cedar-cli [--json] verify <file.cedar | -> --entities <entities.json> --action <EntityUid> [--action ...] (--never-allow | --must-allow) [--principal-type <Path>] [--principal <EntityUid>] [--resource-type <Path>] [--resource <EntityUid>] [--schema <file.cedarschema>] [--strict] [--json]\n  cedar-cli [--json] fmt <file.cedar | -> [--check] [--json]\n  cedar-cli [--json] schema <file.cedarschema | -> [--json]\n  cedar-cli [--json] ast <file.cedar | -> [--json]\n\nSchema validation in `eval`, `partial`, `diff`, and `verify`:\n  --schema <file>          Guides Cedar JSON decoding (implicit entity refs, extension strings) and loads schema action hierarchies.\n  --schema <file> --strict Additionally validates required/closed entity (and request/context/action/filter) shapes, attribute/tag types, parent types, enum IDs, and action applicability before running; fails with exit code 1 and a structured ValidationError instead of a policy result.\n\nExit codes:\n  0  success / Allow / Proved / no_more_permissive / formatted cleanly\n  1  parse, schema, strict validation, lint-error, JSON, or file I/O error\n  2  invalid CLI usage / unknown command or flag\n  3  authorization Deny (eval)\n  4  security regression (diff), invariant Violated (verify), or unformatted (fmt --check)\n"
 }
 
 // ============================================================================
@@ -212,6 +262,19 @@ priv fn outcome_str(outcome: cedar.PolicyOutcome) -> str {
         .NotApplicable => "NotApplicable"
         .Errored => "Errored"
     }
+}
+
+priv fn format_path(p: cedar.Path) -> str {
+    if p.namespaces.is_empty() {
+        return p.basename.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    for ns in p.namespaces {
+        out.push_str(ns)
+        out.push_str("::")
+    }
+    out.push_str(p.basename)
+    out.to_str() ?? p.basename.clone()
 }
 
 priv fn format_uid(uid: cedar.EntityUid) -> str {
@@ -565,7 +628,7 @@ priv fn eval_str_impl(
     req_src: str,
     schema_opt: Option<str>,
     links_opt: Option<str>,
-    mode: EvalSchemaMode,
+    mode: SchemaMode,
     as_json: bool,
 ) -> Output {
     if mode is .Strict && schema_opt.is_none() {
@@ -773,6 +836,339 @@ priv fn write_diff_examples_json(mut w: std.json.Writer, examples: Vec<cedar.Dif
     w.end_array()
 }
 
+// ============================================================================
+// Shared schema loading & strict validation helpers for diff / partial / verify
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct SchemaLoc {
+    ns_idx: u64
+    idx: u64
+}
+
+priv enum EntityLoadResult {
+    Loaded { store: cedar.EntityStore, schema: Option<cedar.Schema> }
+    Failed(Output)
+}
+
+priv fn schema_find_entity_exact(schema: cedar.Schema, ns_name: Vec<str>, name: str) -> Option<SchemaLoc> {
+    for i in 0..schema.namespaces.len() {
+        let ns = schema.namespaces[i]
+        if ns.name == ns_name {
+            for j in 0..ns.entity_types.len() {
+                if ns.entity_types[j].name == name {
+                    return .Some(SchemaLoc { ns_idx: i, idx: j })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn schema_find_entity(schema: cedar.Schema, path: cedar.Path) -> Option<SchemaLoc> {
+    schema_find_entity_exact(schema, path.namespaces, path.basename)
+}
+
+priv fn schema_resolve_entity(schema: cedar.Schema, cur_ns_idx: u64, path: cedar.Path) -> Option<SchemaLoc> {
+    if path.namespaces.is_empty() && cur_ns_idx < schema.namespaces.len() {
+        let cur_ns = schema.namespaces[cur_ns_idx]
+        if !cur_ns.name.is_empty() {
+            if schema_find_entity_exact(schema, cur_ns.name, path.basename) is .Some(loc) {
+                return .Some(loc)
+            }
+        }
+    }
+    schema_find_entity(schema, path)
+}
+
+priv fn schema_find_action(schema: cedar.Schema, uid: cedar.EntityUid) -> Option<SchemaLoc> {
+    if uid.entity_type.basename != "Action" {
+        return .None
+    }
+    for i in 0..schema.namespaces.len() {
+        let ns = schema.namespaces[i]
+        if ns.name == uid.entity_type.namespaces {
+            for j in 0..ns.actions.len() {
+                if ns.actions[j].name == uid.id {
+                    return .Some(SchemaLoc { ns_idx: i, idx: j })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn schema_check_enum_uid(
+    schema: cedar.Schema,
+    loc: SchemaLoc,
+    uid: cedar.EntityUid,
+    path_label: str,
+    mut findings: Vec<cedar.ValidationFinding>,
+) {
+    let decl = schema.namespaces[loc.ns_idx].entity_types[loc.idx]
+    if decl.enum_choices is .Some(choices) {
+        let found = for c in choices {
+            if c == uid.id {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            findings.push(cedar.ValidationFinding {
+                code: .InvalidEnumEntityId,
+                target: .Request,
+                path: path_label.clone(),
+                message: "entity `${format_uid(uid)}` has ID `\"${uid.id}\"` not listed in enum entity type `${format_path(uid.entity_type)}`",
+            })
+        }
+    }
+}
+
+priv fn load_entities_with_optional_schema(
+    cmd: str,
+    ent_src: str,
+    schema_opt: Option<str>,
+    mode: SchemaMode,
+    as_json: bool,
+) -> EntityLoadResult {
+    if mode is .Strict && schema_opt.is_none() {
+        return .Failed(usage_error(cmd, "`--strict` requires `--schema <file.cedarschema>`", as_json))
+    }
+
+    match schema_opt {
+        .None => {
+            let store = cedar.parse_entities_json(ent_src) catch {
+                err => return .Failed(make_simple_error_output(
+                    cmd,
+                    1,
+                    "JsonError",
+                    "entities error: ${err.message}",
+                    "Check that entities JSON is a valid array of `{uid, attrs, parents}` objects.",
+                    as_json,
+                ))
+            }
+            .Loaded { store: move store, schema: .None }
+        }
+        .Some(schema_src) => {
+            let sch = cedar.parse_schema(schema_src) catch {
+                err => return .Failed(make_parse_error_output(cmd, "schema", schema_src, err, as_json))
+            }
+            let store = cedar.parse_entities_json_with_schema(ent_src, sch) catch {
+                sjs_err => {
+                    if mode is .Strict {
+                        let fallback = cedar.parse_entities_json(ent_src) catch {
+                            cedar.JsonError { .. } => return .Failed(make_simple_error_output(
+                                cmd,
+                                1,
+                                "JsonError",
+                                "entities error: ${sjs_err.message}",
+                                "Check that entities JSON matches the Cedar schema and entity array format.",
+                                as_json,
+                            ))
+                        }
+                        fallback.add_schema_actions(sch)
+                        move fallback
+                    } else {
+                        return .Failed(make_simple_error_output(
+                            cmd,
+                            1,
+                            "JsonError",
+                            "entities error: ${sjs_err.message}",
+                            "Check that entities JSON matches the Cedar schema and entity array format.",
+                            as_json,
+                        ))
+                    }
+                }
+            }
+            .Loaded { store: move store, schema: .Some(move sch) }
+        }
+    }
+}
+
+priv fn validate_actions_strict(
+    actions: Vec<cedar.EntityUid>,
+    schema: cedar.Schema,
+    mut findings: Vec<cedar.ValidationFinding>,
+) {
+    for a_uid in actions {
+        if schema_find_action(schema, a_uid).is_none() {
+            findings.push(cedar.ValidationFinding {
+                code: .UnknownAction,
+                target: .Request,
+                path: "action",
+                message: "unknown action `${format_uid(a_uid)}` not declared in schema",
+            })
+        }
+    }
+}
+
+priv fn validate_partial_request_strict(
+    req: cedar.PartialRequest,
+    schema: cedar.Schema,
+    mut findings: Vec<cedar.ValidationFinding>,
+) {
+    let p_loc_opt: Option<SchemaLoc> = match req.principal {
+        .Some(p_uid) => {
+            let loc_opt = schema_find_entity(schema, p_uid.entity_type)
+            match loc_opt {
+                .Some(loc) => schema_check_enum_uid(schema, loc, p_uid, "principal", mut findings)
+                .None => {
+                    findings.push(cedar.ValidationFinding {
+                        code: .UnknownEntityType,
+                        target: .Request,
+                        path: "principal",
+                        message: "unknown principal entity type `${format_path(p_uid.entity_type)}` not declared in schema",
+                    })
+                }
+            }
+            loc_opt
+        }
+        .None => .None
+    }
+
+    let r_loc_opt: Option<SchemaLoc> = match req.resource {
+        .Some(r_uid) => {
+            let loc_opt = schema_find_entity(schema, r_uid.entity_type)
+            match loc_opt {
+                .Some(loc) => schema_check_enum_uid(schema, loc, r_uid, "resource", mut findings)
+                .None => {
+                    findings.push(cedar.ValidationFinding {
+                        code: .UnknownEntityType,
+                        target: .Request,
+                        path: "resource",
+                        message: "unknown resource entity type `${format_path(r_uid.entity_type)}` not declared in schema",
+                    })
+                }
+            }
+            loc_opt
+        }
+        .None => .None
+    }
+
+    if req.action is .Some(a_uid) {
+        let act_uid_str = format_uid(a_uid)
+        let .Some(a_loc) = schema_find_action(schema, a_uid) else {
+            findings.push(cedar.ValidationFinding {
+                code: .UnknownAction,
+                target: .Request,
+                path: "action",
+                message: "unknown action `$act_uid_str` not declared in schema",
+            })
+            return
+        }
+        let act = schema.namespaces[a_loc.ns_idx].actions[a_loc.idx]
+        let .Some(at) = act.applies_to else {
+            findings.push(cedar.ValidationFinding {
+                code: .ActionNotApplicable,
+                target: .Request,
+                path: "action",
+                message: "action `$act_uid_str` has no `appliesTo` declaration and cannot be applied to a request",
+            })
+            return
+        }
+
+        if req.principal is .Some(p_uid) && p_loc_opt is .Some(p_loc) {
+            let p_ok = for i in 0..at.principal_types.len() {
+                if schema_resolve_entity(schema, a_loc.ns_idx, at.principal_types[i]) == .Some(p_loc) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !p_ok {
+                findings.push(cedar.ValidationFinding {
+                    code: .IncompatiblePrincipalType,
+                    target: .Request,
+                    path: "principal",
+                    message: "principal type `${format_path(p_uid.entity_type)}` is not allowed by `appliesTo.principal` for action `$act_uid_str`",
+                })
+            }
+        }
+
+        if req.resource is .Some(r_uid) && r_loc_opt is .Some(r_loc) {
+            let r_ok = for i in 0..at.resource_types.len() {
+                if schema_resolve_entity(schema, a_loc.ns_idx, at.resource_types[i]) == .Some(r_loc) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !r_ok {
+                findings.push(cedar.ValidationFinding {
+                    code: .IncompatibleResourceType,
+                    target: .Request,
+                    path: "resource",
+                    message: "resource type `${format_path(r_uid.entity_type)}` is not allowed by `appliesTo.resource` for action `$act_uid_str`",
+                })
+            }
+        }
+    }
+}
+
+priv fn validate_filter_strict(
+    filter: cedar.RequestFilter,
+    schema: cedar.Schema,
+    mut findings: Vec<cedar.ValidationFinding>,
+) {
+    if filter.principal_type is .Some(pt) {
+        if schema_find_entity(schema, pt).is_none() {
+            findings.push(cedar.ValidationFinding {
+                code: .UnknownEntityType,
+                target: .Request,
+                path: "principal_type",
+                message: "unknown principal entity type `${format_path(pt)}` not declared in schema",
+            })
+        }
+    }
+    if filter.principal_uid is .Some(p_uid) {
+        match schema_find_entity(schema, p_uid.entity_type) {
+            .Some(loc) => schema_check_enum_uid(schema, loc, p_uid, "principal", mut findings)
+            .None => {
+                findings.push(cedar.ValidationFinding {
+                    code: .UnknownEntityType,
+                    target: .Request,
+                    path: "principal",
+                    message: "unknown principal entity type `${format_path(p_uid.entity_type)}` not declared in schema",
+                })
+            }
+        }
+    }
+    if filter.action_uid is .Some(a_uid) {
+        if schema_find_action(schema, a_uid).is_none() {
+            findings.push(cedar.ValidationFinding {
+                code: .UnknownAction,
+                target: .Request,
+                path: "action",
+                message: "unknown action `${format_uid(a_uid)}` not declared in schema",
+            })
+        }
+    }
+    if filter.resource_type is .Some(rt) {
+        if schema_find_entity(schema, rt).is_none() {
+            findings.push(cedar.ValidationFinding {
+                code: .UnknownEntityType,
+                target: .Request,
+                path: "resource_type",
+                message: "unknown resource entity type `${format_path(rt)}` not declared in schema",
+            })
+        }
+    }
+    if filter.resource_uid is .Some(r_uid) {
+        match schema_find_entity(schema, r_uid.entity_type) {
+            .Some(loc) => schema_check_enum_uid(schema, loc, r_uid, "resource", mut findings)
+            .None => {
+                findings.push(cedar.ValidationFinding {
+                    code: .UnknownEntityType,
+                    target: .Request,
+                    path: "resource",
+                    message: "unknown resource entity type `${format_path(r_uid.entity_type)}` not declared in schema",
+                })
+            }
+        }
+    }
+}
+
 /// Run `diff` purely on in-memory old/new policies, entities JSON, and actions.
 pub fn run_diff_str(
     old_src: str,
@@ -781,24 +1177,48 @@ pub fn run_diff_str(
     actions: Vec<cedar.EntityUid>,
     as_json: bool,
 ) -> Output {
-    let old_set = cedar.parse_policy_set(old_src) catch {
-        err => return make_parse_error_output("diff", "old policy", old_src, err, as_json)
-    }
-    let new_set = cedar.parse_policy_set(new_src) catch {
-        err => return make_parse_error_output("diff", "new policy", new_src, err, as_json)
-    }
-    let store = cedar.parse_entities_json(ent_src) catch {
-        err => return make_simple_error_output(
-            "diff",
-            1,
-            "JsonError",
-            "entities error: ${err.message}",
-            "Check that entities JSON is a valid array of `{uid, attrs, parents}` objects.",
-            as_json,
-        )
+    run_diff_str_with(
+        DiffInput {
+            old_policy: old_src.clone(),
+            new_policy: new_src.clone(),
+            entities: ent_src.clone(),
+            actions: actions.clone(),
+        },
+        as_json,
+    )
+}
+
+/// Run `diff` purely on in-memory inputs with optional Cedar schema decoding and strict validation.
+pub fn run_diff_str_with(input: DiffInput, as_json: bool) -> Output {
+    if input.mode is .Strict && input.schema.is_none() {
+        return usage_error("diff", "`--strict` requires `--schema <file.cedarschema>`", as_json)
     }
 
-    let domain = cedar.AnalysisDomain.from_store(store, actions, [])
+    let old_set = cedar.parse_policy_set(input.old_policy) catch {
+        err => return make_parse_error_output("diff", "old policy", input.old_policy, err, as_json)
+    }
+    let new_set = cedar.parse_policy_set(input.new_policy) catch {
+        err => return make_parse_error_output("diff", "new policy", input.new_policy, err, as_json)
+    }
+
+    let loaded = load_entities_with_optional_schema("diff", input.entities, input.schema, input.mode, as_json)
+    let (store, schema_parsed) = match move loaded {
+        .Loaded { store, schema } => (move store, move schema)
+        .Failed(out) => return out
+    }
+
+    if input.mode is .Strict {
+        let .Some(sch) = schema_parsed else {
+            return usage_error("diff", "`--strict` requires `--schema <file.cedarschema>`", as_json)
+        }
+        let findings = cedar.validate_entities(store, sch)
+        validate_actions_strict(input.actions, sch, mut findings)
+        if !findings.is_empty() {
+            return make_validation_error_output("diff", findings, as_json)
+        }
+    }
+
+    let domain = cedar.AnalysisDomain.from_store(store, input.actions, [])
     let report = cedar.diff_policy_sets(old_set, new_set, domain)
     let exit_code: u8 = if report.is_no_more_permissive() { 0 } else { 4 }
 
@@ -858,21 +1278,44 @@ pub fn run_partial_str(
     req: cedar.PartialRequest,
     as_json: bool,
 ) -> Output {
-    let set = cedar.parse_policy_set(pol_src) catch {
-        err => return make_parse_error_output("partial", "", pol_src, err, as_json)
-    }
-    let store = cedar.parse_entities_json(ent_src) catch {
-        err => return make_simple_error_output(
-            "partial",
-            1,
-            "JsonError",
-            "entities error: ${err.message}",
-            "Check that entities JSON is a valid array of `{uid, attrs, parents}` objects.",
-            as_json,
-        )
+    run_partial_str_with(
+        PartialInput {
+            policy: pol_src.clone(),
+            entities: ent_src.clone(),
+            request: req.clone(),
+        },
+        as_json,
+    )
+}
+
+/// Run `partial` purely on in-memory inputs with optional Cedar schema decoding and strict validation.
+pub fn run_partial_str_with(input: PartialInput, as_json: bool) -> Output {
+    if input.mode is .Strict && input.schema.is_none() {
+        return usage_error("partial", "`--strict` requires `--schema <file.cedarschema>`", as_json)
     }
 
-    let resp = cedar.partial_authorize(set, store, req)
+    let set = cedar.parse_policy_set(input.policy) catch {
+        err => return make_parse_error_output("partial", "", input.policy, err, as_json)
+    }
+
+    let loaded = load_entities_with_optional_schema("partial", input.entities, input.schema, input.mode, as_json)
+    let (store, schema_parsed) = match move loaded {
+        .Loaded { store, schema } => (move store, move schema)
+        .Failed(out) => return out
+    }
+
+    if input.mode is .Strict {
+        let .Some(sch) = schema_parsed else {
+            return usage_error("partial", "`--strict` requires `--schema <file.cedarschema>`", as_json)
+        }
+        let findings = cedar.validate_entities(store, sch)
+        validate_partial_request_strict(input.request, sch, mut findings)
+        if !findings.is_empty() {
+            return make_validation_error_output("partial", findings, as_json)
+        }
+    }
+
+    let resp = cedar.partial_authorize(set, store, input.request)
     let residual_cedar = cedar.format_policy_set(cedar.PolicySet {
         policies: resp.residual_policies.clone(),
     })
@@ -957,30 +1400,56 @@ pub fn run_verify_str(
     property: VerifyProperty,
     as_json: bool,
 ) -> Output {
-    let set = cedar.parse_policy_set(pol_src) catch {
-        err => return make_parse_error_output("verify", "", pol_src, err, as_json)
-    }
-    let store = cedar.parse_entities_json(ent_src) catch {
-        err => return make_simple_error_output(
-            "verify",
-            1,
-            "JsonError",
-            "entities error: ${err.message}",
-            "Check that entities JSON is a valid array of `{uid, attrs, parents}` objects.",
-            as_json,
-        )
+    run_verify_str_with(
+        VerifyInput {
+            policy: pol_src.clone(),
+            entities: ent_src.clone(),
+            actions: actions.clone(),
+            filter: filter.clone(),
+            property,
+        },
+        as_json,
+    )
+}
+
+/// Run `verify` purely on in-memory inputs with optional Cedar schema decoding and strict validation.
+pub fn run_verify_str_with(input: VerifyInput, as_json: bool) -> Output {
+    if input.mode is .Strict && input.schema.is_none() {
+        return usage_error("verify", "`--strict` requires `--schema <file.cedarschema>`", as_json)
     }
 
-    let domain = cedar.AnalysisDomain.from_store(store, actions, [])
-    let verdict = match property {
-        .MustAllow => cedar.verify_must_allow(set, domain, filter)
-        .NeverAllow => cedar.verify_never_allow(set, domain, filter)
+    let set = cedar.parse_policy_set(input.policy) catch {
+        err => return make_parse_error_output("verify", "", input.policy, err, as_json)
     }
-    let prop_json = match property {
+
+    let loaded = load_entities_with_optional_schema("verify", input.entities, input.schema, input.mode, as_json)
+    let (store, schema_parsed) = match move loaded {
+        .Loaded { store, schema } => (move store, move schema)
+        .Failed(out) => return out
+    }
+
+    if input.mode is .Strict {
+        let .Some(sch) = schema_parsed else {
+            return usage_error("verify", "`--strict` requires `--schema <file.cedarschema>`", as_json)
+        }
+        let findings = cedar.validate_entities(store, sch)
+        validate_actions_strict(input.actions, sch, mut findings)
+        validate_filter_strict(input.filter, sch, mut findings)
+        if !findings.is_empty() {
+            return make_validation_error_output("verify", findings, as_json)
+        }
+    }
+
+    let domain = cedar.AnalysisDomain.from_store(store, input.actions, [])
+    let verdict = match input.property {
+        .MustAllow => cedar.verify_must_allow(set, domain, input.filter)
+        .NeverAllow => cedar.verify_never_allow(set, domain, input.filter)
+    }
+    let prop_json = match input.property {
         .MustAllow => "must_allow"
         .NeverAllow => "never_allow"
     }
-    let prop_text = match property {
+    let prop_text = match input.property {
         .MustAllow => "must-allow"
         .NeverAllow => "never-allow"
     }
@@ -1275,7 +1744,7 @@ priv fn parse_eval_args(sub_args: Vec<str>, initial_json: bool) -> ParsedCommand
         req_path: move req_path,
         schema_path: move schema_opt,
         links_path: move links_opt,
-        strict,
+        mode: if strict { .Strict } else { .DecodeOnly },
         as_json,
     }
 }
@@ -1285,6 +1754,8 @@ priv fn parse_diff_args(sub_args: Vec<str>, initial_json: bool) -> ParsedCommand
     let old_opt: Option<str> = .None
     let new_opt: Option<str> = .None
     let ent_opt: Option<str> = .None
+    let schema_opt: Option<str> = .None
+    let strict = false
     let actions: Vec<cedar.EntityUid> = []
 
     let i: u64 = 0
@@ -1293,6 +1764,15 @@ priv fn parse_diff_args(sub_args: Vec<str>, initial_json: bool) -> ParsedCommand
         if a == "--json" {
             as_json = true
             i += 1
+        } else if a == "--strict" {
+            strict = true
+            i += 1
+        } else if a == "--schema" {
+            if i + 1 >= sub_args.len() {
+                return .Immediate(usage_error("diff", "`--schema` requires <file.cedarschema>", as_json))
+            }
+            schema_opt = .Some(sub_args[i + 1].clone())
+            i += 2
         } else if a == "--entities" {
             if i + 1 >= sub_args.len() {
                 return .Immediate(usage_error("diff", "`--entities` requires <entities.json>", as_json))
@@ -1333,11 +1813,16 @@ priv fn parse_diff_args(sub_args: Vec<str>, initial_json: bool) -> ParsedCommand
     if actions.is_empty() {
         return .Immediate(usage_error("diff", "`diff` requires at least one --action <EntityUid>", as_json))
     }
+    if strict && schema_opt.is_none() {
+        return .Immediate(usage_error("diff", "`--strict` requires `--schema <file.cedarschema>`", as_json))
+    }
     .Diff {
         old_path: move old_path,
         new_path: move new_path,
         ent_path: move ent_path,
         actions: move actions,
+        schema_path: move schema_opt,
+        mode: if strict { .Strict } else { .DecodeOnly },
         as_json,
     }
 }
@@ -1346,6 +1831,8 @@ priv fn parse_partial_args(sub_args: Vec<str>, initial_json: bool) -> ParsedComm
     let as_json = initial_json || has_flag(sub_args, "--json")
     let pol_opt: Option<str> = .None
     let ent_opt: Option<str> = .None
+    let schema_opt: Option<str> = .None
+    let strict = false
     let principal_opt: Option<cedar.EntityUid> = .None
     let action_opt: Option<cedar.EntityUid> = .None
     let resource_opt: Option<cedar.EntityUid> = .None
@@ -1356,6 +1843,15 @@ priv fn parse_partial_args(sub_args: Vec<str>, initial_json: bool) -> ParsedComm
         if a == "--json" {
             as_json = true
             i += 1
+        } else if a == "--strict" {
+            strict = true
+            i += 1
+        } else if a == "--schema" {
+            if i + 1 >= sub_args.len() {
+                return .Immediate(usage_error("partial", "`--schema` requires <file.cedarschema>", as_json))
+            }
+            schema_opt = .Some(sub_args[i + 1].clone())
+            i += 2
         } else if a == "--entities" {
             if i + 1 >= sub_args.len() {
                 return .Immediate(usage_error("partial", "`--entities` requires <entities.json>", as_json))
@@ -1405,6 +1901,9 @@ priv fn parse_partial_args(sub_args: Vec<str>, initial_json: bool) -> ParsedComm
     let .Some(ent_path) = ent_opt else {
         return .Immediate(usage_error("partial", "`partial` requires --entities <entities.json>", as_json))
     }
+    if strict && schema_opt.is_none() {
+        return .Immediate(usage_error("partial", "`--strict` requires `--schema <file.cedarschema>`", as_json))
+    }
 
     .Partial {
         pol_path: move pol_path,
@@ -1415,6 +1914,8 @@ priv fn parse_partial_args(sub_args: Vec<str>, initial_json: bool) -> ParsedComm
             resource: move resource_opt,
             context: .None,
         },
+        schema_path: move schema_opt,
+        mode: if strict { .Strict } else { .DecodeOnly },
         as_json,
     }
 }
@@ -1423,6 +1924,8 @@ priv fn parse_verify_args(sub_args: Vec<str>, initial_json: bool) -> ParsedComma
     let as_json = initial_json || has_flag(sub_args, "--json")
     let pol_opt: Option<str> = .None
     let ent_opt: Option<str> = .None
+    let schema_opt: Option<str> = .None
+    let strict = false
     let actions: Vec<cedar.EntityUid> = []
     let never_allow = false
     let must_allow = false
@@ -1437,6 +1940,15 @@ priv fn parse_verify_args(sub_args: Vec<str>, initial_json: bool) -> ParsedComma
         if a == "--json" {
             as_json = true
             i += 1
+        } else if a == "--strict" {
+            strict = true
+            i += 1
+        } else if a == "--schema" {
+            if i + 1 >= sub_args.len() {
+                return .Immediate(usage_error("verify", "`--schema` requires <file.cedarschema>", as_json))
+            }
+            schema_opt = .Some(sub_args[i + 1].clone())
+            i += 2
         } else if a == "--never-allow" {
             never_allow = true
             i += 1
@@ -1516,6 +2028,9 @@ priv fn parse_verify_args(sub_args: Vec<str>, initial_json: bool) -> ParsedComma
     if never_allow == must_allow {
         return .Immediate(usage_error("verify", "`verify` requires exactly one of `--never-allow` or `--must-allow`", as_json))
     }
+    if strict && schema_opt.is_none() {
+        return .Immediate(usage_error("verify", "`--strict` requires `--schema <file.cedarschema>`", as_json))
+    }
 
     .Verify {
         pol_path: move pol_path,
@@ -1529,6 +2044,8 @@ priv fn parse_verify_args(sub_args: Vec<str>, initial_json: bool) -> ParsedComma
             resource_uid: move resource_uid,
         },
         property: if must_allow { .MustAllow } else { .NeverAllow },
+        schema_path: move schema_opt,
+        mode: if strict { .Strict } else { .DecodeOnly },
         as_json,
     }
 }
@@ -1688,7 +2205,7 @@ priv fn dispatch_in_memory(args: Vec<str>, files: Map<str, str>, stdin_text: str
             }
             run_check_str(src, path, schema_src, as_json)
         }
-        .Eval { pol_path, ent_path, req_path, schema_path, links_path, strict, as_json } => {
+        .Eval { pol_path, ent_path, req_path, schema_path, links_path, mode, as_json } => {
             let pol_src = read_from_map(pol_path, files, stdin_text) catch {
                 err => return make_input_error_output("eval", err, as_json)
             }
@@ -1716,7 +2233,7 @@ priv fn dispatch_in_memory(args: Vec<str>, files: Map<str, str>, stdin_text: str
                 }
                 .None => .None
             }
-            if strict {
+            if mode is .Strict {
                 match schema_src {
                     .Some(ssrc) => run_eval_str_strict(
                         StrictEvalInput {
@@ -1734,7 +2251,7 @@ priv fn dispatch_in_memory(args: Vec<str>, files: Map<str, str>, stdin_text: str
                 run_eval_str_with(pol_src, ent_src, req_src, schema_src, links_src, as_json)
             }
         }
-        .Diff { old_path, new_path, ent_path, actions, as_json } => {
+        .Diff { old_path, new_path, ent_path, actions, schema_path, mode, as_json } => {
             let old_src = read_from_map(old_path, files, stdin_text) catch {
                 err => return make_input_error_output("diff", err, as_json)
             }
@@ -1744,25 +2261,94 @@ priv fn dispatch_in_memory(args: Vec<str>, files: Map<str, str>, stdin_text: str
             let ent_src = read_from_map(ent_path, files, stdin_text) catch {
                 err => return make_input_error_output("diff", err, as_json)
             }
-            run_diff_str(old_src, new_src, ent_src, actions, as_json)
+            let schema_src: Option<str> = match schema_path {
+                .Some(sp) => {
+                    let s = read_from_map(sp, files, stdin_text) catch {
+                        err => return make_input_error_output("diff", err, as_json)
+                    }
+                    .Some(move s)
+                }
+                .None => .None
+            }
+            if schema_src.is_none() && mode is .DecodeOnly {
+                run_diff_str(old_src, new_src, ent_src, actions, as_json)
+            } else {
+                run_diff_str_with(
+                    DiffInput {
+                        old_policy: move old_src,
+                        new_policy: move new_src,
+                        entities: move ent_src,
+                        actions: move actions,
+                        schema: move schema_src,
+                        mode,
+                    },
+                    as_json,
+                )
+            }
         }
-        .Partial { pol_path, ent_path, req, as_json } => {
+        .Partial { pol_path, ent_path, req, schema_path, mode, as_json } => {
             let pol_src = read_from_map(pol_path, files, stdin_text) catch {
                 err => return make_input_error_output("partial", err, as_json)
             }
             let ent_src = read_from_map(ent_path, files, stdin_text) catch {
                 err => return make_input_error_output("partial", err, as_json)
             }
-            run_partial_str(pol_src, ent_src, req, as_json)
+            let schema_src: Option<str> = match schema_path {
+                .Some(sp) => {
+                    let s = read_from_map(sp, files, stdin_text) catch {
+                        err => return make_input_error_output("partial", err, as_json)
+                    }
+                    .Some(move s)
+                }
+                .None => .None
+            }
+            if schema_src.is_none() && mode is .DecodeOnly {
+                run_partial_str(pol_src, ent_src, req, as_json)
+            } else {
+                run_partial_str_with(
+                    PartialInput {
+                        policy: move pol_src,
+                        entities: move ent_src,
+                        request: move req,
+                        schema: move schema_src,
+                        mode,
+                    },
+                    as_json,
+                )
+            }
         }
-        .Verify { pol_path, ent_path, actions, filter, property, as_json } => {
+        .Verify { pol_path, ent_path, actions, filter, property, schema_path, mode, as_json } => {
             let pol_src = read_from_map(pol_path, files, stdin_text) catch {
                 err => return make_input_error_output("verify", err, as_json)
             }
             let ent_src = read_from_map(ent_path, files, stdin_text) catch {
                 err => return make_input_error_output("verify", err, as_json)
             }
-            run_verify_str(pol_src, ent_src, actions, filter, property, as_json)
+            let schema_src: Option<str> = match schema_path {
+                .Some(sp) => {
+                    let s = read_from_map(sp, files, stdin_text) catch {
+                        err => return make_input_error_output("verify", err, as_json)
+                    }
+                    .Some(move s)
+                }
+                .None => .None
+            }
+            if schema_src.is_none() && mode is .DecodeOnly {
+                run_verify_str(pol_src, ent_src, actions, filter, property, as_json)
+            } else {
+                run_verify_str_with(
+                    VerifyInput {
+                        policy: move pol_src,
+                        entities: move ent_src,
+                        actions: move actions,
+                        filter: move filter,
+                        property,
+                        schema: move schema_src,
+                        mode,
+                    },
+                    as_json,
+                )
+            }
         }
         .Fmt { path, mode, as_json } => {
             let src = read_from_map(path, files, stdin_text) catch {
@@ -1844,7 +2430,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             }
             run_check_str(src, path, schema_src, as_json)
         }
-        .Eval { pol_path, ent_path, req_path, schema_path, links_path, strict, as_json } => {
+        .Eval { pol_path, ent_path, req_path, schema_path, links_path, mode, as_json } => {
             let pol_src = read_input_source(pol_path) catch {
                 err => return emit_output(make_input_error_output("eval", err, as_json))
             }
@@ -1872,7 +2458,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 }
                 .None => .None
             }
-            if strict {
+            if mode is .Strict {
                 match schema_src {
                     .Some(ssrc) => run_eval_str_strict(
                         StrictEvalInput {
@@ -1890,7 +2476,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 run_eval_str_with(pol_src, ent_src, req_src, schema_src, links_src, as_json)
             }
         }
-        .Diff { old_path, new_path, ent_path, actions, as_json } => {
+        .Diff { old_path, new_path, ent_path, actions, schema_path, mode, as_json } => {
             let old_src = read_input_source(old_path) catch {
                 err => return emit_output(make_input_error_output("diff", err, as_json))
             }
@@ -1900,25 +2486,94 @@ pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             let ent_src = read_input_source(ent_path) catch {
                 err => return emit_output(make_input_error_output("diff", err, as_json))
             }
-            run_diff_str(old_src, new_src, ent_src, actions, as_json)
+            let schema_src: Option<str> = match schema_path {
+                .Some(sp) => {
+                    let s = read_input_source(sp) catch {
+                        err => return emit_output(make_input_error_output("diff", err, as_json))
+                    }
+                    .Some(move s)
+                }
+                .None => .None
+            }
+            if schema_src.is_none() && mode is .DecodeOnly {
+                run_diff_str(old_src, new_src, ent_src, actions, as_json)
+            } else {
+                run_diff_str_with(
+                    DiffInput {
+                        old_policy: move old_src,
+                        new_policy: move new_src,
+                        entities: move ent_src,
+                        actions: move actions,
+                        schema: move schema_src,
+                        mode,
+                    },
+                    as_json,
+                )
+            }
         }
-        .Partial { pol_path, ent_path, req, as_json } => {
+        .Partial { pol_path, ent_path, req, schema_path, mode, as_json } => {
             let pol_src = read_input_source(pol_path) catch {
                 err => return emit_output(make_input_error_output("partial", err, as_json))
             }
             let ent_src = read_input_source(ent_path) catch {
                 err => return emit_output(make_input_error_output("partial", err, as_json))
             }
-            run_partial_str(pol_src, ent_src, req, as_json)
+            let schema_src: Option<str> = match schema_path {
+                .Some(sp) => {
+                    let s = read_input_source(sp) catch {
+                        err => return emit_output(make_input_error_output("partial", err, as_json))
+                    }
+                    .Some(move s)
+                }
+                .None => .None
+            }
+            if schema_src.is_none() && mode is .DecodeOnly {
+                run_partial_str(pol_src, ent_src, req, as_json)
+            } else {
+                run_partial_str_with(
+                    PartialInput {
+                        policy: move pol_src,
+                        entities: move ent_src,
+                        request: move req,
+                        schema: move schema_src,
+                        mode,
+                    },
+                    as_json,
+                )
+            }
         }
-        .Verify { pol_path, ent_path, actions, filter, property, as_json } => {
+        .Verify { pol_path, ent_path, actions, filter, property, schema_path, mode, as_json } => {
             let pol_src = read_input_source(pol_path) catch {
                 err => return emit_output(make_input_error_output("verify", err, as_json))
             }
             let ent_src = read_input_source(ent_path) catch {
                 err => return emit_output(make_input_error_output("verify", err, as_json))
             }
-            run_verify_str(pol_src, ent_src, actions, filter, property, as_json)
+            let schema_src: Option<str> = match schema_path {
+                .Some(sp) => {
+                    let s = read_input_source(sp) catch {
+                        err => return emit_output(make_input_error_output("verify", err, as_json))
+                    }
+                    .Some(move s)
+                }
+                .None => .None
+            }
+            if schema_src.is_none() && mode is .DecodeOnly {
+                run_verify_str(pol_src, ent_src, actions, filter, property, as_json)
+            } else {
+                run_verify_str_with(
+                    VerifyInput {
+                        policy: move pol_src,
+                        entities: move ent_src,
+                        actions: move actions,
+                        filter: move filter,
+                        property,
+                        schema: move schema_src,
+                        mode,
+                    },
+                    as_json,
+                )
+            }
         }
         .Fmt { path, mode, as_json } => {
             let src = read_input_source(path) catch {

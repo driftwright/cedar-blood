@@ -623,6 +623,31 @@
     background: linear-gradient(135deg, rgba(255, 107, 122, 0.14) 0%, rgba(17, 22, 34, 0.96) 60%);
   }
 
+  .eval-hero.invalid {
+    border-color: rgba(245, 185, 66, 0.45);
+    background: linear-gradient(135deg, rgba(245, 185, 66, 0.14) 0%, rgba(17, 22, 34, 0.96) 60%);
+  }
+
+  .decision-stamp.invalid {
+    background: rgba(245, 185, 66, 0.16);
+    color: var(--warn);
+    border: 1px solid rgba(245, 185, 66, 0.48);
+    box-shadow: 0 0 18px rgba(245, 185, 66, 0.14);
+    font-size: 15px;
+  }
+
+  .stat-chip.strict-ok {
+    border-color: rgba(61, 214, 140, 0.35);
+    background: rgba(61, 214, 140, 0.1);
+    color: var(--ok);
+  }
+
+  .finding-hint {
+    margin-top: 4px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
   .eval-hero-left {
     display: flex;
     align-items: center;
@@ -1176,7 +1201,10 @@
         <label class="check-toggle" title="Automatically re-run active tab as you edit">
           <input id="liveMode" type="checkbox" checked> Live
         </label>
-        <label id="rawExplainWrap" class="check-toggle" title="Show raw text output from cedar_eval">
+        <label id="strictEvalWrap" class="check-toggle" title="Validate entities and request strictly against the Schema editor before evaluating (calls cedar_eval_strict)">
+          <input id="strictEval" type="checkbox"> Strict schema validation
+        </label>
+        <label id="rawExplainWrap" class="check-toggle" title="Show raw text output from cedar_eval / cedar_eval_strict">
           <input id="rawExplain" type="checkbox"> Raw explain
         </label>
         <label id="prettyAstWrap" class="check-toggle" style="display:none;" title="Indent std.text.show output for readability">
@@ -1196,7 +1224,7 @@
 </main>
 
 <footer>
-  <span>Exports: <code>cedar_eval</code> · <code>cedar_check</code> · <code>cedar_fmt</code> · <code>cedar_ast</code> · <code>blood_alloc</code> · <code>blood_free</code></span>
+  <span>Exports: <code>cedar_eval</code> · <code>cedar_eval_strict</code> · <code>cedar_check</code> · <code>cedar_fmt</code> · <code>cedar_ast</code> · <code>blood_alloc</code> · <code>blood_free</code></span>
   <span>Shortcut: <code>Ctrl+Enter</code> to re-run</span>
 </footer>
 
@@ -1963,6 +1991,8 @@ unless { !false };`,
     btnApplyFmt: document.getElementById("btnApplyFmt"),
     btnCopyOut: document.getElementById("btnCopyOut"),
     liveMode: document.getElementById("liveMode"),
+    strictEvalWrap: document.getElementById("strictEvalWrap"),
+    strictEval: document.getElementById("strictEval"),
     rawExplainWrap: document.getElementById("rawExplainWrap"),
     rawExplain: document.getElementById("rawExplain"),
     prettyAstWrap: document.getElementById("prettyAstWrap"),
@@ -2326,8 +2356,25 @@ unless { !false };`,
     }
   }
 
+  function parseValidationErrorJson(text) {
+    if (!text || text[0] !== "{") return null;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && parsed.error && parsed.error.kind === "ValidationError" && Array.isArray(parsed.error.findings)) {
+        return parsed.error;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   function updateEvalBadge(res) {
     if (!res.ok) {
+      const vErr = parseValidationErrorJson(res.text);
+      if (vErr) {
+        els.evalBadge.className = "tab-count warn";
+        els.evalBadge.textContent = `SCHEMA ${vErr.findings.length}E`;
+        return null;
+      }
       els.evalBadge.className = "tab-count err";
       els.evalBadge.textContent = "ERR";
       return null;
@@ -2351,11 +2398,51 @@ unless { !false };`,
     lastRawOutput = res.text;
     els.btnApplyFmt.style.display = "none";
     els.prettyAstWrap.style.display = "none";
+    els.strictEvalWrap.style.display = "inline-flex";
     els.rawExplainWrap.style.display = "inline-flex";
     els.scenarioBar.classList.add("visible");
 
     if (!res.ok) {
       updateEvalBadge(res);
+      const vErr = parseValidationErrorJson(res.text);
+      if (vErr) {
+        const n = vErr.findings.length;
+        setStatus("warn", `ValidationError (${n})`);
+        if (els.rawExplain.checked) {
+          const pretty = JSON.stringify({ ok: false, error: vErr }, null, 2);
+          lastRawOutput = pretty;
+          els.outputBody.innerHTML = `<pre class="out-code">${escapeHtml(pretty)}</pre>`;
+          return;
+        }
+        const cards = vErr.findings.map((f) =>
+          `<div class="finding-card error">` +
+            `<span class="sev-pill error">${escapeHtml(f.target || "schema")}</span>` +
+            `<div>` +
+              `<div class="finding-meta"><strong>${escapeHtml(f.code)}</strong> · <code>${escapeHtml(f.path)}</code></div>` +
+              `<div>${escapeHtml(f.message)}</div>` +
+              (f.fix_hint ? `<div class="finding-hint">Hint: ${escapeHtml(f.fix_hint)}</div>` : "") +
+            `</div>` +
+          `</div>`
+        ).join("");
+        els.outputBody.innerHTML =
+          `<div class="eval-stack">` +
+            `<div class="eval-hero invalid">` +
+              `<div class="eval-hero-left">` +
+                `<div class="decision-stamp invalid"><span>&#9888;</span><span>VALIDATION ERROR</span></div>` +
+                `<div class="det-block">` +
+                  `<div class="det-label">Strict Schema Validation Failed (No Policy Decision)</div>` +
+                  `<div class="trace-detail">${escapeHtml(vErr.message || "Request/entities failed strict schema validation.")}</div>` +
+                `</div>` +
+              `</div>` +
+              `<div class="eval-stats">` +
+                `<span class="stat-chip has-err"><strong>${n}</strong> finding${n === 1 ? "" : "s"}</span>` +
+              `</div>` +
+            `</div>` +
+            `<div class="findings-list" style="margin-bottom:0;">${cards}</div>` +
+          `</div>`;
+        return;
+      }
+
       setStatus("err", "Eval error");
       els.outputBody.innerHTML =
         `<div class="findings-list">` +
@@ -2397,6 +2484,10 @@ unless { !false };`,
 
     const parts = [];
 
+    const strictChip = els.strictEval.checked
+      ? `<span class="stat-chip strict-ok"><strong>Strict</strong> schema OK</span>`
+      : "";
+
     parts.push(
       `<div class="eval-hero ${decCls}">` +
         `<div class="eval-hero-left">` +
@@ -2407,6 +2498,7 @@ unless { !false };`,
           `</div>` +
         `</div>` +
         `<div class="eval-stats">` +
+          strictChip +
           `<span class="stat-chip"><strong>${satCount}</strong> satisfied</span>` +
           `<span class="stat-chip"><strong>${naCount}</strong> not applicable</span>` +
           `<span class="stat-chip${errTraceCount > 0 ? " has-err" : ""}"><strong>${errTraceCount}</strong> error${errTraceCount === 1 ? "" : "s"}</span>` +
@@ -2514,6 +2606,7 @@ unless { !false };`,
     lastRawOutput = res.text;
     els.btnApplyFmt.style.display = "none";
     els.prettyAstWrap.style.display = "none";
+    els.strictEvalWrap.style.display = "none";
     els.rawExplainWrap.style.display = "none";
     els.scenarioBar.classList.remove("visible");
 
@@ -2575,6 +2668,7 @@ unless { !false };`,
   function renderFmt(res) {
     lastRawOutput = res.text;
     els.prettyAstWrap.style.display = "none";
+    els.strictEvalWrap.style.display = "none";
     els.rawExplainWrap.style.display = "none";
     els.scenarioBar.classList.remove("visible");
     els.btnApplyFmt.style.display = "inline-flex";
@@ -2595,6 +2689,7 @@ unless { !false };`,
   function renderAst(res) {
     lastFormatted = null;
     els.btnApplyFmt.style.display = "none";
+    els.strictEvalWrap.style.display = "none";
     els.rawExplainWrap.style.display = "none";
     els.scenarioBar.classList.remove("visible");
     els.prettyAstWrap.style.display = "inline-flex";
@@ -2616,12 +2711,17 @@ unless { !false };`,
     const pol = els.polEditor.value;
     const ent = els.entEditor.value;
     const req = els.reqEditor.value;
-    const schema = els.useSchema.checked ? els.schemaEditor.value : "";
+    const schemaText = els.schemaEditor.value;
+    const schema = els.useSchema.checked ? schemaText : "";
 
     try {
       let res;
       if (activeTab === "eval") {
-        res = callWasm("cedar_eval", [pol, ent, req]);
+        if (els.strictEval.checked) {
+          res = callWasm("cedar_eval_strict", [pol, schemaText, ent, req]);
+        } else {
+          res = callWasm("cedar_eval", [pol, ent, req]);
+        }
         renderEval(res);
       } else if (activeTab === "check") {
         res = callWasm("cedar_check", [pol, schema]);
@@ -2651,7 +2751,9 @@ unless { !false };`,
         updateCheckBadge(checkRes);
       }
       if (activeTab !== "eval") {
-        const evalRes = callWasm("cedar_eval", [pol, els.entEditor.value, els.reqEditor.value]);
+        const evalRes = els.strictEval.checked
+          ? callWasm("cedar_eval_strict", [pol, els.schemaEditor.value, els.entEditor.value, els.reqEditor.value])
+          : callWasm("cedar_eval", [pol, els.entEditor.value, els.reqEditor.value]);
         updateEvalBadge(evalRes);
       }
     } catch (_) {}
@@ -2823,6 +2925,10 @@ unless { !false };`,
     if (activeTab === "check") runActiveTab();
     else refreshCompanionBadges();
   });
+  els.strictEval.addEventListener("change", () => {
+    if (activeTab === "eval") runActiveTab();
+    else refreshCompanionBadges();
+  });
   els.rawExplain.addEventListener("change", () => {
     if (activeTab === "eval") runActiveTab();
   });
@@ -2832,7 +2938,7 @@ unless { !false };`,
   els.btnClearSchema.addEventListener("click", () => {
     els.schemaEditor.value = "";
     updateGutter(els.schemaEditor, els.schemaGutter);
-    if (activeTab === "check") runActiveTab();
+    if (activeTab === "check" || (activeTab === "eval" && els.strictEval.checked)) runActiveTab();
     else refreshCompanionBadges();
   });
   els.btnApplyFmt.addEventListener("click", () => {
@@ -2876,7 +2982,7 @@ unless { !false };`,
 
   els.schemaEditor.addEventListener("input", () => {
     updateGutter(els.schemaEditor, els.schemaGutter);
-    if (activeTab === "check") scheduleLiveRun();
+    if (activeTab === "check" || (activeTab === "eval" && els.strictEval.checked)) scheduleLiveRun();
   });
   els.schemaEditor.addEventListener("scroll", () => syncScroll(els.schemaEditor, els.schemaGutter));
 

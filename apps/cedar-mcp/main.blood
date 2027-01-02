@@ -60,6 +60,17 @@ priv fn mcp_arg_opt_str(args: std.json.Value, key: str) -> Result<Option<str>, s
     }
 }
 
+priv fn mcp_arg_opt_bool(args: std.json.Value, key: str) -> Result<bool, str> {
+    let .Some(val) = mcp_obj_get(args, key) else {
+        return .Ok(false)
+    }
+    match val {
+        .Null => .Ok(false)
+        .Bool { value } => .Ok(value)
+        _ => .Err("argument `$key` must be a boolean")
+    }
+}
+
 priv fn mcp_arg_req_str_list(args: std.json.Value, key: str) -> Result<Vec<str>, str> {
     let .Some(val) = mcp_obj_get(args, key) else {
         return .Err("missing required argument `$key`")
@@ -180,6 +191,14 @@ priv fn mcp_write_str_prop(mut w: std.json.Writer, name: str, description: str) 
     w.end_object()
 }
 
+priv fn mcp_write_bool_prop(mut w: std.json.Writer, name: str, description: str) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("type", "boolean")
+    w.field_str("description", description)
+    w.end_object()
+}
+
 priv fn mcp_write_str_enum_prop(mut w: std.json.Writer, name: str, description: str, values: Vec<str>) {
     w.key(name)
     w.begin_object()
@@ -269,6 +288,11 @@ priv fn mcp_tools_list_response(id_opt: Option<std.json.Value>) -> str {
     mcp_write_str_prop(mut w, "entities", "Cedar entities JSON array string.")
     mcp_write_str_prop(mut w, "request", "Cedar authorization request JSON object string.")
     mcp_write_str_prop(mut w, "schema", "Optional Cedar schema (.cedarschema) for schema-guided JSON coercion and action hierarchy.")
+    mcp_write_bool_prop(
+        mut w,
+        "strict",
+        "Optional boolean (default false). When true (requires `schema`), strictly validates entities and request against the schema before evaluation and returns a structured ValidationError JSON on failure.",
+    )
     mcp_write_str_prop(mut w, "links", "Optional template links JSON array string (`[{template_id, link_id, args}]`).")
     mcp_write_str_enum_prop(
         mut w,
@@ -404,6 +428,87 @@ priv fn tool_cedar_check(args: std.json.Value) -> ToolOutcome {
     ToolOutcome.ok(out.to_str() ?? "ok")
 }
 
+priv fn mcp_validation_target_str(target: cedar.ValidationTarget) -> str {
+    match target {
+        .Request => "request"
+        .Entities => "entities"
+    }
+}
+
+priv fn mcp_validation_code_str(code: cedar.ValidationCode) -> str {
+    match code {
+        .UnknownEntityType => "UnknownEntityType"
+        .UnknownAction => "UnknownAction"
+        .ActionNotApplicable => "ActionNotApplicable"
+        .IncompatiblePrincipalType => "IncompatiblePrincipalType"
+        .IncompatibleResourceType => "IncompatibleResourceType"
+        .MissingRequiredContextAttr => "MissingRequiredContextAttr"
+        .UnexpectedContextAttr => "UnexpectedContextAttr"
+        .MissingRequiredEntityAttr => "MissingRequiredEntityAttr"
+        .UnexpectedEntityAttr => "UnexpectedEntityAttr"
+        .MissingRequiredRecordAttr => "MissingRequiredRecordAttr"
+        .UnexpectedRecordAttr => "UnexpectedRecordAttr"
+        .TypeMismatch => "TypeMismatch"
+        .InvalidParentType => "InvalidParentType"
+        .UnexpectedEntityTag => "UnexpectedEntityTag"
+        .InvalidEnumEntityId => "InvalidEnumEntityId"
+    }
+}
+
+priv fn mcp_validation_fix_hint(code: cedar.ValidationCode) -> str {
+    match code {
+        .UnknownEntityType => "Declare this entity type in your `.cedarschema` file or fix the entity type name/namespace."
+        .UnknownAction => "Declare this action in your `.cedarschema` file or fix the action UID."
+        .ActionNotApplicable => "Use a concrete action with an `appliesTo` declaration in the schema rather than an action group."
+        .IncompatiblePrincipalType => "Use a principal whose entity type is listed in the action's `appliesTo.principal` in the schema."
+        .IncompatibleResourceType => "Use a resource whose entity type is listed in the action's `appliesTo.resource` in the schema."
+        .MissingRequiredContextAttr => "Add the missing required attribute to the request `context` object."
+        .UnexpectedContextAttr => "Remove the undeclared attribute from the request `context` or declare it in `appliesTo.context`."
+        .MissingRequiredEntityAttr => "Add the missing required attribute to the entity's `attrs` object in `entities`."
+        .UnexpectedEntityAttr => "Remove the undeclared attribute from the entity's `attrs` object or declare it in the schema."
+        .MissingRequiredRecordAttr => "Add the missing required field to the nested record value."
+        .UnexpectedRecordAttr => "Remove the undeclared field from the nested record value or declare it in the schema."
+        .TypeMismatch => "Update the attribute, tag, or context value so its type matches the schema declaration."
+        .InvalidParentType => "Ensure every parent entity UID has a type allowed by the entity's `in [...]` (`memberOf`) declaration in the schema."
+        .UnexpectedEntityTag => "Remove tags from this entity or add a `tags <Type>` clause to its entity declaration in the schema."
+        .InvalidEnumEntityId => "Use an entity ID listed in the entity type's `enum [...]` declaration in the schema."
+    }
+}
+
+priv fn mcp_format_validation_error_json(findings: Vec<cedar.ValidationFinding>) -> str {
+    let count = findings.len()
+    let summary = if count > 0 {
+        "strict schema validation failed with $count error(s): ${findings[0].message}"
+    } else {
+        "strict schema validation failed"
+    }
+    let overall_hint = "Update the request/entities JSON to satisfy the Cedar schema (required fields, closed shapes, types, parents, tags, and action applicability), or omit `strict` for schema-guided decoding only."
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.key("error")
+    w.begin_object()
+    w.field_str("kind", "ValidationError")
+    w.field_str("message", summary)
+    w.field_str("fix_hint", overall_hint)
+    w.key("findings")
+    w.begin_array()
+    for f in findings {
+        w.begin_object()
+        w.field_str("code", mcp_validation_code_str(f.code))
+        w.field_str("target", mcp_validation_target_str(f.target))
+        w.field_str("path", f.path)
+        w.field_str("message", f.message)
+        w.field_str("fix_hint", mcp_validation_fix_hint(f.code))
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
 priv fn tool_cedar_eval(args: std.json.Value) -> ToolOutcome {
     let policy_src = match mcp_arg_req_str(args, "policy") {
         .Ok(s) => s
@@ -425,9 +530,23 @@ priv fn tool_cedar_eval(args: std.json.Value) -> ToolOutcome {
         .Ok(opt) => opt
         .Err(msg) => return ToolOutcome.err(msg)
     }
+    let strict = match mcp_arg_opt_bool(args, "strict") {
+        .Ok(b) => b
+        .Err(msg) => return ToolOutcome.err(msg)
+    }
     let links_opt = match mcp_arg_opt_str(args, "links") {
         .Ok(opt) => opt
         .Err(msg) => return ToolOutcome.err(msg)
+    }
+
+    if strict {
+        let has_schema = match schema_opt {
+            .Some(s) => !s.trim().is_empty()
+            .None => false
+        }
+        if !has_schema {
+            return ToolOutcome.err("argument `strict: true` requires a non-empty `schema` argument")
+        }
     }
 
     let as_json = match fmt_opt {
@@ -466,20 +585,47 @@ priv fn tool_cedar_eval(args: std.json.Value) -> ToolOutcome {
             .Some(move sch)
         }
     }
-    let store = match schema_parsed {
-        .Some(sch) => cedar.parse_entities_json_with_schema(entities_src, sch) catch {
-            err => return ToolOutcome.err("entities error: ${err.message}")
-        }
-        .None => cedar.parse_entities_json(entities_src) catch {
-            err => return ToolOutcome.err("entities error: ${err.message}")
-        }
+
+    let store = cedar.EntityStore.new()
+    let req = cedar.Request {
+        principal: cedar.EntityUid { entity_type: cedar.Path.single("User"), id: "" },
+        action: cedar.EntityUid { entity_type: cedar.Path.single("Action"), id: "" },
+        resource: cedar.EntityUid { entity_type: cedar.Path.single("Resource"), id: "" },
+        context: [],
     }
-    let req = match schema_parsed {
-        .Some(sch) => cedar.parse_request_json_with_schema(request_src, sch) catch {
-            err => return ToolOutcome.err("request error: ${err.message}")
+
+    if strict {
+        let .Some(sch) = schema_parsed else {
+            return ToolOutcome.err("argument `strict: true` requires a non-empty `schema` argument")
         }
-        .None => cedar.parse_request_json(request_src) catch {
-            err => return ToolOutcome.err("request error: ${err.message}")
+        let outcome = cedar.validate_eval_json(entities_src, request_src, sch) catch {
+            err => return ToolOutcome.err("input JSON error: ${err.message}")
+        }
+        match move outcome {
+            .Valid { store: valid_store, request: valid_req } => {
+                store = move valid_store
+                req = move valid_req
+            }
+            .Invalid(findings) => {
+                return ToolOutcome.err(mcp_format_validation_error_json(findings))
+            }
+        }
+    } else {
+        store = match schema_parsed {
+            .Some(sch) => cedar.parse_entities_json_with_schema(entities_src, sch) catch {
+                err => return ToolOutcome.err("entities error: ${err.message}")
+            }
+            .None => cedar.parse_entities_json(entities_src) catch {
+                err => return ToolOutcome.err("entities error: ${err.message}")
+            }
+        }
+        req = match schema_parsed {
+            .Some(sch) => cedar.parse_request_json_with_schema(request_src, sch) catch {
+                err => return ToolOutcome.err("request error: ${err.message}")
+            }
+            .None => cedar.parse_request_json(request_src) catch {
+                err => return ToolOutcome.err("request error: ${err.message}")
+            }
         }
     }
 

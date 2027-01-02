@@ -192,6 +192,129 @@ pub fn ffi_eval_explain(pol: [u8], entities: [u8], request: [u8], mut out: [u8])
     eval_inner(pol, entities, request, false, mut out)
 }
 
+priv fn validation_target_str(target: cedar.ValidationTarget) -> str {
+    match target {
+        .Request => "request"
+        .Entities => "entities"
+    }
+}
+
+priv fn validation_code_str(code: cedar.ValidationCode) -> str {
+    match code {
+        .UnknownEntityType => "UnknownEntityType"
+        .UnknownAction => "UnknownAction"
+        .ActionNotApplicable => "ActionNotApplicable"
+        .IncompatiblePrincipalType => "IncompatiblePrincipalType"
+        .IncompatibleResourceType => "IncompatibleResourceType"
+        .MissingRequiredContextAttr => "MissingRequiredContextAttr"
+        .UnexpectedContextAttr => "UnexpectedContextAttr"
+        .MissingRequiredEntityAttr => "MissingRequiredEntityAttr"
+        .UnexpectedEntityAttr => "UnexpectedEntityAttr"
+        .MissingRequiredRecordAttr => "MissingRequiredRecordAttr"
+        .UnexpectedRecordAttr => "UnexpectedRecordAttr"
+        .TypeMismatch => "TypeMismatch"
+        .InvalidParentType => "InvalidParentType"
+        .UnexpectedEntityTag => "UnexpectedEntityTag"
+        .InvalidEnumEntityId => "InvalidEnumEntityId"
+    }
+}
+
+priv fn validation_fix_hint(code: cedar.ValidationCode) -> str {
+    match code {
+        .UnknownEntityType => "Declare this entity type in your `.cedarschema` file or fix the entity type name/namespace."
+        .UnknownAction => "Declare this action in your `.cedarschema` file or fix the action UID."
+        .ActionNotApplicable => "Use a concrete action with an `appliesTo` declaration in the schema rather than an action group."
+        .IncompatiblePrincipalType => "Use a principal whose entity type is listed in the action's `appliesTo.principal` in the schema."
+        .IncompatibleResourceType => "Use a resource whose entity type is listed in the action's `appliesTo.resource` in the schema."
+        .MissingRequiredContextAttr => "Add the missing required attribute to the request `context` object."
+        .UnexpectedContextAttr => "Remove the undeclared attribute from the request `context` or declare it in `appliesTo.context`."
+        .MissingRequiredEntityAttr => "Add the missing required attribute to the entity's `attrs` object in entities JSON."
+        .UnexpectedEntityAttr => "Remove the undeclared attribute from the entity's `attrs` object or declare it in the schema."
+        .MissingRequiredRecordAttr => "Add the missing required field to the nested record value."
+        .UnexpectedRecordAttr => "Remove the undeclared field from the nested record value or declare it in the schema."
+        .TypeMismatch => "Update the attribute, tag, or context value so its type matches the schema declaration."
+        .InvalidParentType => "Ensure every parent entity UID has a type allowed by the entity's `in [...]` (`memberOf`) declaration in the schema."
+        .UnexpectedEntityTag => "Remove tags from this entity or add a `tags <Type>` clause to its entity declaration in the schema."
+        .InvalidEnumEntityId => "Use an entity ID listed in the entity type's `enum [...]` declaration in the schema."
+    }
+}
+
+priv fn format_validation_error_json(findings: Vec<cedar.ValidationFinding>) -> str {
+    let count = findings.len()
+    let summary = if count > 0 {
+        "strict schema validation failed with $count error(s): ${findings[0].message}"
+    } else {
+        "strict schema validation failed"
+    }
+    let overall_hint = "Update the request/entities JSON to satisfy the Cedar schema (required fields, closed shapes, types, parents, tags, and action applicability), or call `cedar_ffi_eval_json` for non-strict evaluation."
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.key("error")
+    w.begin_object()
+    w.field_str("kind", "ValidationError")
+    w.field_str("message", summary)
+    w.field_str("fix_hint", overall_hint)
+    w.key("findings")
+    w.begin_array()
+    for f in findings {
+        w.begin_object()
+        w.field_str("code", validation_code_str(f.code))
+        w.field_str("target", validation_target_str(f.target))
+        w.field_str("path", f.path)
+        w.field_str("message", f.message)
+        w.field_str("fix_hint", validation_fix_hint(f.code))
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn eval_strict_json_inner(
+    pol: [u8],
+    schema: [u8],
+    entities: [u8],
+    request: [u8],
+    mut out: [u8],
+) -> i32 {
+    let pol_text = std.text.from_utf8_slice(pol) catch {
+        std.Malformed { .. } => return write_err("error: policies input is not valid UTF-8", mut out)
+    }
+    let schema_text = std.text.from_utf8_slice(schema) catch {
+        std.Malformed { .. } => return write_err("error: schema input is not valid UTF-8", mut out)
+    }
+    let ent_text = std.text.from_utf8_slice(entities) catch {
+        std.Malformed { .. } => return write_err("error: entities input is not valid UTF-8", mut out)
+    }
+    let req_text = std.text.from_utf8_slice(request) catch {
+        std.Malformed { .. } => return write_err("error: request input is not valid UTF-8", mut out)
+    }
+    if schema_text.trim().is_empty() {
+        return write_err("schema error: strict evaluation requires a non-empty Cedar schema", mut out)
+    }
+    let set = cedar.parse_policy_set(pol_text) catch {
+        err => return write_err("policy ${cedar.format_error(pol_text, err)}", mut out)
+    }
+    let parsed_schema = cedar.parse_schema(schema_text) catch {
+        err => return write_err("schema ${cedar.format_error(schema_text, err)}", mut out)
+    }
+    let outcome = cedar.validate_eval_json(ent_text, req_text, parsed_schema) catch {
+        err => return write_err("input JSON error: ${err.message}", mut out)
+    }
+    match move outcome {
+        .Valid { store, request: valid_req } => {
+            let resp = cedar.authorize(set, store, valid_req)
+            write_ok(cedar.format_response_json(resp), mut out)
+        }
+        .Invalid(findings) => {
+            write_err(format_validation_error_json(findings), mut out)
+        }
+    }
+}
+
 /// Evaluate a Cedar authorization request JSON against policies and entities JSON,
 /// writing a structured JSON authorization response into `out`.
 ///
@@ -200,4 +323,21 @@ pub fn ffi_eval_explain(pol: [u8], entities: [u8], request: [u8], mut out: [u8])
 @export("cedar_ffi_eval_json")
 pub fn ffi_eval_json(pol: [u8], entities: [u8], request: [u8], mut out: [u8]) -> i32 {
     eval_inner(pol, entities, request, true, mut out)
+}
+
+/// Strictly validate entities and request JSON against a Cedar schema and evaluate
+/// the request against policies, writing a structured JSON authorization response into `out`.
+///
+/// Returns bytes written (`>= 0`) on evaluation success, `-len` on parse/JSON/schema
+/// validation error written to `out` (structured `ValidationError` JSON when schema
+/// validation fails), or `-1` if `out` is too small.
+@export("cedar_ffi_eval_strict_json")
+pub fn ffi_eval_strict_json(
+    pol: [u8],
+    schema: [u8],
+    entities: [u8],
+    request: [u8],
+    mut out: [u8],
+) -> i32 {
+    eval_strict_json_inner(pol, schema, entities, request, mut out)
 }

@@ -69,6 +69,13 @@ extern int32_t cedar_ffi_eval_json(
     const uint8_t *request_ptr, size_t request_len,
     uint8_t *out_ptr, size_t out_len);
 
+extern int32_t cedar_ffi_eval_strict_json(
+    const uint8_t *pol_ptr, size_t pol_len,
+    const uint8_t *schema_ptr, size_t schema_len,
+    const uint8_t *entities_ptr, size_t entities_len,
+    const uint8_t *request_ptr, size_t request_len,
+    uint8_t *out_ptr, size_t out_len);
+
 /* Blood embedding runtime helpers */
 extern int32_t blood_thread_enter(void);
 extern void blood_thread_leave(void);
@@ -90,6 +97,7 @@ extern int32_t blood_cdylib_last_trap(void);
 | `cedar_ffi_check(pol, schema, out)` | Parses, lints, and (when `schema_len > 0` and non-blank) validates policies against a `.cedarschema`. Pass `(NULL, 0)` for `schema` to run lint-only mode. |
 | `cedar_ffi_eval_explain(pol, entities, request, out)` | Evaluates a Cedar request JSON against policies and entities JSON, returning a human-readable decision, determining policies, advice, errors, and per-policy trace. |
 | `cedar_ffi_eval_json(pol, entities, request, out)` | Evaluates a Cedar request JSON against policies and entities JSON, returning a structured JSON object (`decision`, `determining_policies`, `errors`, `traces`). |
+| `cedar_ffi_eval_strict_json(pol, schema, entities, request, out)` | Strictly validates entities and request JSON against a `.cedarschema` before evaluating, returning decision JSON (`rc >= 0`) on success or structured `ValidationError` JSON (`rc < -1`, with `error.kind == "ValidationError"` and `error.findings[]`) on schema validation failure. |
 
 ---
 
@@ -114,7 +122,7 @@ Every `cedar_ffi_*` function writes raw UTF-8 bytes (not NUL-terminated) into ca
 
 ## Python (`ctypes`) Example
 
-This example loads `cedar_ffi.dll` (or `libcedar_ffi.so` / `libcedar_ffi.dylib`) and exercises all five exported functions against `examples/photoflash.*`:
+This example loads `cedar_ffi.dll` (or `libcedar_ffi.so` / `libcedar_ffi.dylib`) and exercises all six exported functions against `examples/photoflash.*`:
 
 ```python
 import ctypes
@@ -155,6 +163,15 @@ lib.cedar_ffi_eval_json.argtypes = [
     c_out, ctypes.c_size_t,
 ]
 lib.cedar_ffi_eval_json.restype = ctypes.c_int32
+
+lib.cedar_ffi_eval_strict_json.argtypes = [
+    c_in, ctypes.c_size_t,
+    c_in, ctypes.c_size_t,
+    c_in, ctypes.c_size_t,
+    c_in, ctypes.c_size_t,
+    c_out, ctypes.c_size_t,
+]
+lib.cedar_ffi_eval_strict_json.restype = ctypes.c_int32
 
 lib.blood_last_trap_code.argtypes = []
 lib.blood_last_trap_code.restype = ctypes.c_int32
@@ -210,4 +227,16 @@ ok, json_out = decode(
 )
 result = json.loads(json_out)
 print("JSON decision:", result["decision"], "determining:", result["determining_policies"])
+
+# 6. Strictly validate against schema before evaluating (returns ValidationError JSON on failure)
+ok, strict_out = decode(
+    lib.cedar_ffi_eval_strict_json(
+        pol, len(pol), schema, len(schema), entities, len(entities), request, len(request), buf, len(buf)
+    )
+)
+strict_result = json.loads(strict_out)
+if ok:
+    print("Strict JSON decision:", strict_result["decision"])
+else:
+    print("Strict validation failed:", strict_result["error"]["kind"], strict_result["error"]["findings"])
 ```

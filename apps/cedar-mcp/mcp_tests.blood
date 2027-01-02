@@ -118,6 +118,13 @@ test "mcp tools/list exposes all 5 cedar tools with schemas" {
         assert test_obj_field(schema, "properties") is .Some(_)
         assert test_obj_field(schema, "required") is .Some(_)
     }
+
+    // Verify cedar_eval advertises the optional boolean `strict` property
+    let eval_tool = items.get(2)
+    let .Some(eval_schema) = test_obj_field(eval_tool, "inputSchema") else { assert false; return }
+    let .Some(eval_props) = test_obj_field(eval_schema, "properties") else { assert false; return }
+    let .Some(strict_prop) = test_obj_field(eval_props, "strict") else { assert false; return }
+    assert test_str_field(strict_prop, "type") == .Some("boolean")
 }
 
 test "mcp tool cedar_fmt formats valid policy and reports syntax errors" {
@@ -243,6 +250,117 @@ test "mcp tool cedar_eval supports explain and json formats" {
     let (text3, is_err3) = test_extract_tool_text(resp3)?
     assert !is_err3
     assert text3.contains("Decision: DENY")
+}
+
+test "mcp tool cedar_eval strict schema validation errors, valid requests, and missing schema" {
+    let schema = """
+    entity User = { active: Bool };
+    entity Photo;
+    action "view" appliesTo {
+        principal: [User],
+        resource: [Photo],
+        context: {
+            source_ip: ipaddr,
+            authenticated: Bool,
+        }
+    };
+    """
+    let policy = """
+    @id("allow-active-user")
+    permit(principal is User, action == Action::"view", resource is Photo)
+    when { principal.active && context.authenticated };
+    """
+    let entities = "[{\"uid\":\"User::\\\"alice\\\"\",\"attrs\":{\"active\":true},\"parents\":[]},{\"uid\":\"User::\\\"bob\\\"\",\"attrs\":{\"active\":false},\"parents\":[]},{\"uid\":\"Photo::\\\"p1\\\"\",\"attrs\":{},\"parents\":[]}]"
+    let valid_allow_req = "{\"principal\":\"User::\\\"alice\\\"\",\"action\":\"Action::\\\"view\\\"\",\"resource\":\"Photo::\\\"p1\\\"\",\"context\":{\"source_ip\":\"10.0.0.1\",\"authenticated\":true}}"
+    let valid_deny_req = "{\"principal\":\"User::\\\"bob\\\"\",\"action\":\"Action::\\\"view\\\"\",\"resource\":\"Photo::\\\"p1\\\"\",\"context\":{\"source_ip\":\"10.0.0.1\",\"authenticated\":true}}"
+    let missing_ctx_req = "{\"principal\":\"User::\\\"alice\\\"\",\"action\":\"Action::\\\"view\\\"\",\"resource\":\"Photo::\\\"p1\\\"\",\"context\":{\"source_ip\":\"10.0.0.1\"}}"
+
+    // 1. strict: true with missing required context field -> isError: true with ValidationError JSON, no decision
+    let w1 = std.json.Writer.new()
+    w1.begin_object()
+    w1.field_str("policy", policy)
+    w1.field_str("entities", entities)
+    w1.field_str("request", missing_ctx_req)
+    w1.field_str("schema", schema)
+    w1.field_bool("strict", true)
+    w1.field_str("format", "json")
+    w1.end_object()
+    let req1 = test_build_tool_call(33, "cedar_eval", w1.finish())?
+    let .Some(resp1) = handle_message(req1) else { assert false; return }
+    let (text1, is_err1) = test_extract_tool_text(resp1)?
+    assert is_err1
+    let err_json = test_parse_json(text1)?
+    assert test_obj_field(err_json, "decision") is .None
+    let .Some(err_obj) = test_obj_field(err_json, "error") else { assert false; return }
+    assert test_str_field(err_obj, "kind") == .Some("ValidationError")
+    let .Some(findings_val) = test_obj_field(err_obj, "findings") else { assert false; return }
+    let .List { items: finding_items } = findings_val else { assert false; return }
+    assert finding_items.len() == 1
+    assert test_str_field(finding_items.get(0), "code") == .Some("MissingRequiredContextAttr")
+    assert test_str_field(finding_items.get(0), "target") == .Some("request")
+    assert test_str_field(finding_items.get(0), "path") == .Some("context.authenticated")
+
+    // 2. strict: true with valid request -> Allow (json) and Deny (explain)
+    let w2 = std.json.Writer.new()
+    w2.begin_object()
+    w2.field_str("policy", policy)
+    w2.field_str("entities", entities)
+    w2.field_str("request", valid_allow_req)
+    w2.field_str("schema", schema)
+    w2.field_bool("strict", true)
+    w2.field_str("format", "json")
+    w2.end_object()
+    let req2 = test_build_tool_call(34, "cedar_eval", w2.finish())?
+    let .Some(resp2) = handle_message(req2) else { assert false; return }
+    let (text2, is_err2) = test_extract_tool_text(resp2)?
+    assert !is_err2
+    let allow_json = test_parse_json(text2)?
+    assert test_str_field(allow_json, "decision") == .Some("Allow")
+
+    let w3 = std.json.Writer.new()
+    w3.begin_object()
+    w3.field_str("policy", policy)
+    w3.field_str("entities", entities)
+    w3.field_str("request", valid_deny_req)
+    w3.field_str("schema", schema)
+    w3.field_bool("strict", true)
+    w3.end_object()
+    let req3 = test_build_tool_call(35, "cedar_eval", w3.finish())?
+    let .Some(resp3) = handle_message(req3) else { assert false; return }
+    let (text3, is_err3) = test_extract_tool_text(resp3)?
+    assert !is_err3
+    assert text3.contains("Decision: DENY")
+
+    // 3. strict: true without schema -> isError: true explaining strict requires schema
+    let w4 = std.json.Writer.new()
+    w4.begin_object()
+    w4.field_str("policy", policy)
+    w4.field_str("entities", entities)
+    w4.field_str("request", valid_allow_req)
+    w4.field_bool("strict", true)
+    w4.end_object()
+    let req4 = test_build_tool_call(36, "cedar_eval", w4.finish())?
+    let .Some(resp4) = handle_message(req4) else { assert false; return }
+    let (text4, is_err4) = test_extract_tool_text(resp4)?
+    assert is_err4
+    assert text4.contains("strict")
+    assert text4.contains("schema")
+
+    // 4. strict: true with blank schema -> isError: true explaining strict requires schema
+    let w5 = std.json.Writer.new()
+    w5.begin_object()
+    w5.field_str("policy", policy)
+    w5.field_str("entities", entities)
+    w5.field_str("request", valid_allow_req)
+    w5.field_str("schema", "   \n ")
+    w5.field_bool("strict", true)
+    w5.end_object()
+    let req5 = test_build_tool_call(37, "cedar_eval", w5.finish())?
+    let .Some(resp5) = handle_message(req5) else { assert false; return }
+    let (text5, is_err5) = test_extract_tool_text(resp5)?
+    assert is_err5
+    assert text5.contains("strict")
+    assert text5.contains("schema")
 }
 
 test "mcp tool cedar_partial_eval produces residual policy and concrete decision" {

@@ -22,6 +22,23 @@ pub enum FmtMode {
     Check
 }
 
+/// Schema handling mode for `eval`.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum EvalSchemaMode {
+    DecodeOnly
+    Strict
+}
+
+/// In-memory inputs for `eval --schema --strict` (`run_eval_str_strict`).
+@derive(Eq, Show)
+pub struct StrictEvalInput {
+    pub policy: str
+    pub entities: str
+    pub request: str
+    pub schema: str
+    pub links: Option<str> = .None
+}
+
 priv enum InputError {
     Io(str)
     Utf8(str)
@@ -30,7 +47,15 @@ priv enum InputError {
 priv enum ParsedCommand {
     Immediate(Output)
     Check { path: str, schema_path: Option<str>, as_json: bool }
-    Eval { pol_path: str, ent_path: str, req_path: str, schema_path: Option<str>, links_path: Option<str>, as_json: bool }
+    Eval {
+        pol_path: str
+        ent_path: str
+        req_path: str
+        schema_path: Option<str>
+        links_path: Option<str>
+        strict: bool
+        as_json: bool
+    }
     Diff { old_path: str, new_path: str, ent_path: str, actions: Vec<cedar.EntityUid>, as_json: bool }
     Partial { pol_path: str, ent_path: str, req: cedar.PartialRequest, as_json: bool }
     Verify {
@@ -47,7 +72,7 @@ priv enum ParsedCommand {
 }
 
 priv fn usage() -> str {
-    "cedar-blood CLI (v0.1.0)\n\nUsage:\n  cedar-cli [--json] check <file.cedar | -> [--schema <file.cedarschema>] [--json]\n  cedar-cli [--json] eval <file.cedar | -> --entities <entities.json> --request <request.json> [--schema <file.cedarschema>] [--links <links.json>] [--explain | --json]\n  cedar-cli [--json] diff <old.cedar> <new.cedar> --entities <entities.json> --action <EntityUid> [--action ...] [--json]\n  cedar-cli [--json] partial <file.cedar | -> --entities <entities.json> [--principal <EntityUid>] [--action <EntityUid>] [--resource <EntityUid>] [--json]\n  cedar-cli [--json] verify <file.cedar | -> --entities <entities.json> --action <EntityUid> [--action ...] (--never-allow | --must-allow) [--principal-type <Path>] [--principal <EntityUid>] [--resource-type <Path>] [--resource <EntityUid>] [--json]\n  cedar-cli [--json] fmt <file.cedar | -> [--check] [--json]\n  cedar-cli [--json] schema <file.cedarschema | -> [--json]\n  cedar-cli [--json] ast <file.cedar | -> [--json]\n\nExit codes:\n  0  success / Allow / Proved / no_more_permissive / formatted cleanly\n  1  parse, schema, lint-error, JSON, or file I/O error\n  2  invalid CLI usage / unknown command or flag\n  3  authorization Deny (eval)\n  4  security regression (diff), invariant Violated (verify), or unformatted (fmt --check)\n"
+    "cedar-blood CLI (v0.1.0)\n\nUsage:\n  cedar-cli [--json] check <file.cedar | -> [--schema <file.cedarschema>] [--json]\n  cedar-cli [--json] eval <file.cedar | -> --entities <entities.json> --request <request.json> [--schema <file.cedarschema>] [--strict] [--links <links.json>] [--explain | --json]\n  cedar-cli [--json] diff <old.cedar> <new.cedar> --entities <entities.json> --action <EntityUid> [--action ...] [--json]\n  cedar-cli [--json] partial <file.cedar | -> --entities <entities.json> [--principal <EntityUid>] [--action <EntityUid>] [--resource <EntityUid>] [--json]\n  cedar-cli [--json] verify <file.cedar | -> --entities <entities.json> --action <EntityUid> [--action ...] (--never-allow | --must-allow) [--principal-type <Path>] [--principal <EntityUid>] [--resource-type <Path>] [--resource <EntityUid>] [--json]\n  cedar-cli [--json] fmt <file.cedar | -> [--check] [--json]\n  cedar-cli [--json] schema <file.cedarschema | -> [--json]\n  cedar-cli [--json] ast <file.cedar | -> [--json]\n\nSchema validation in `eval`:\n  --schema <file>          Guides Cedar JSON decoding (implicit entity refs, extension strings) and loads schema action hierarchies.\n  --schema <file> --strict Additionally validates required/closed context and entity shapes, attribute/tag types, parent types, enum IDs, and action applicability before evaluation; fails with exit code 1 and a structured ValidationError instead of a policy decision.\n\nExit codes:\n  0  success / Allow / Proved / no_more_permissive / formatted cleanly\n  1  parse, schema, strict validation, lint-error, JSON, or file I/O error\n  2  invalid CLI usage / unknown command or flag\n  3  authorization Deny (eval)\n  4  security regression (diff), invariant Violated (verify), or unformatted (fmt --check)\n"
 }
 
 // ============================================================================
@@ -111,6 +136,53 @@ priv fn lint_fix_hint(code: cedar.LintCode) -> str {
         .AlwaysTrueUnless => "Replace the constant-true `unless` clause with a real exception predicate or delete this unreachable policy."
         .DuplicatePolicyId => "Give each policy a unique `@id(\"...\")` annotation value across the policy set."
         .UnboundTemplateSlot => "Link this template with concrete entity UIDs for `?principal`/`?resource` before evaluation, or replace the slot with a concrete entity UID."
+    }
+}
+
+priv fn validation_target_str(target: cedar.ValidationTarget) -> str {
+    match target {
+        .Request => "request"
+        .Entities => "entities"
+    }
+}
+
+priv fn validation_code_str(code: cedar.ValidationCode) -> str {
+    match code {
+        .UnknownEntityType => "UnknownEntityType"
+        .UnknownAction => "UnknownAction"
+        .ActionNotApplicable => "ActionNotApplicable"
+        .IncompatiblePrincipalType => "IncompatiblePrincipalType"
+        .IncompatibleResourceType => "IncompatibleResourceType"
+        .MissingRequiredContextAttr => "MissingRequiredContextAttr"
+        .UnexpectedContextAttr => "UnexpectedContextAttr"
+        .MissingRequiredEntityAttr => "MissingRequiredEntityAttr"
+        .UnexpectedEntityAttr => "UnexpectedEntityAttr"
+        .MissingRequiredRecordAttr => "MissingRequiredRecordAttr"
+        .UnexpectedRecordAttr => "UnexpectedRecordAttr"
+        .TypeMismatch => "TypeMismatch"
+        .InvalidParentType => "InvalidParentType"
+        .UnexpectedEntityTag => "UnexpectedEntityTag"
+        .InvalidEnumEntityId => "InvalidEnumEntityId"
+    }
+}
+
+priv fn validation_fix_hint(code: cedar.ValidationCode) -> str {
+    match code {
+        .UnknownEntityType => "Declare this entity type in your `.cedarschema` file or fix the entity type name/namespace."
+        .UnknownAction => "Declare this action in your `.cedarschema` file or fix the action UID."
+        .ActionNotApplicable => "Use a concrete action with an `appliesTo` declaration in the schema rather than an action group."
+        .IncompatiblePrincipalType => "Use a principal whose entity type is listed in the action's `appliesTo.principal` in the schema."
+        .IncompatibleResourceType => "Use a resource whose entity type is listed in the action's `appliesTo.resource` in the schema."
+        .MissingRequiredContextAttr => "Add the missing required attribute to the request `context` object."
+        .UnexpectedContextAttr => "Remove the undeclared attribute from the request `context` or declare it in `appliesTo.context`."
+        .MissingRequiredEntityAttr => "Add the missing required attribute to the entity's `attrs` object in `entities.json`."
+        .UnexpectedEntityAttr => "Remove the undeclared attribute from the entity's `attrs` object or declare it in the schema."
+        .MissingRequiredRecordAttr => "Add the missing required field to the nested record value."
+        .UnexpectedRecordAttr => "Remove the undeclared field from the nested record value or declare it in the schema."
+        .TypeMismatch => "Update the attribute, tag, or context value so its type matches the schema declaration."
+        .InvalidParentType => "Ensure every parent entity UID has a type allowed by the entity's `in [...]` (`memberOf`) declaration in the schema."
+        .UnexpectedEntityTag => "Remove tags from this entity or add a `tags <Type>` clause to its entity declaration in the schema."
+        .InvalidEnumEntityId => "Use an entity ID listed in the entity type's `enum [...]` declaration in the schema."
     }
 }
 
@@ -304,6 +376,65 @@ priv fn make_input_error_output(cmd: str, err: InputError, as_json: bool) -> Out
     }
 }
 
+priv fn make_validation_error_output(cmd: str, findings: Vec<cedar.ValidationFinding>, as_json: bool) -> Output {
+    let count = findings.len()
+    let summary = if count > 0 {
+        "strict schema validation failed with $count error(s): ${findings[0].message}"
+    } else {
+        "strict schema validation failed"
+    }
+    let overall_hint = "Update the request/entities JSON to satisfy the Cedar schema (required fields, closed shapes, types, parents, tags, and action applicability), or omit `--strict` for schema-guided decoding only."
+
+    if as_json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        write_envelope(mut w, cmd, 1)
+        w.key("error")
+        w.begin_object()
+        w.field_str("kind", "ValidationError")
+        w.field_str("message", summary)
+        w.field_str("fix_hint", overall_hint)
+        w.key("findings")
+        w.begin_array()
+        for f in findings {
+            w.begin_object()
+            w.field_str("code", validation_code_str(f.code))
+            w.field_str("target", validation_target_str(f.target))
+            w.field_str("path", f.path)
+            w.field_str("message", f.message)
+            w.field_str("fix_hint", validation_fix_hint(f.code))
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        w.end_object()
+        return Output { exit_code: 1, stdout: "${w.finish()}\n", stderr: "" }
+    }
+
+    let err_buf = std.bytes.Bytes.new()
+    for f in findings {
+        err_buf.push_str("error[")
+        err_buf.push_str(validation_code_str(f.code))
+        err_buf.push_str("] (")
+        err_buf.push_str(validation_target_str(f.target))
+        err_buf.push_str(" at ")
+        err_buf.push_str(f.path)
+        err_buf.push_str("): ")
+        err_buf.push_str(f.message)
+        err_buf.push_str("\n  hint: ")
+        err_buf.push_str(validation_fix_hint(f.code))
+        err_buf.push_byte('\n')
+    }
+    err_buf.push_str("failed: ")
+    err_buf.push_u64(count)
+    err_buf.push_str(" validation error(s)\n")
+    Output {
+        exit_code: 1,
+        stdout: "",
+        stderr: err_buf.to_str() ?? "error: strict schema validation failed\n",
+    }
+}
+
 priv fn format_finding_text(src: str, f: cedar.LintFinding) -> str {
     let lc = cedar.line_col(src, f.span.start)
     let sev = if f.severity == .Error { "error" } else { "warning" }
@@ -400,7 +531,7 @@ priv fn run_eval_str(pol_src: str, ent_src: str, req_src: str, as_json: bool) ->
 }
 
 /// Run `eval` purely on in-memory strings with optional Cedar schema (for schema-guided
-/// JSON coercion and action hierarchy loading) and optional template links JSON.
+/// JSON coercion and action hierarchy loading only) and optional template links JSON.
 pub fn run_eval_str_with(
     pol_src: str,
     ent_src: str,
@@ -409,6 +540,38 @@ pub fn run_eval_str_with(
     links_opt: Option<str>,
     as_json: bool,
 ) -> Output {
+    eval_str_impl(pol_src, ent_src, req_src, schema_opt, links_opt, .DecodeOnly, as_json)
+}
+
+/// Run `eval` purely on in-memory strings with strict pre-evaluation schema validation
+/// (`--schema` + `--strict`). All entities and the request are validated against
+/// `input.schema` before evaluation; validation failures return exit code `1` with a
+/// structured `ValidationError` instead of a policy decision.
+pub fn run_eval_str_strict(input: StrictEvalInput, as_json: bool) -> Output {
+    eval_str_impl(
+        input.policy,
+        input.entities,
+        input.request,
+        .Some(input.schema.clone()),
+        input.links,
+        .Strict,
+        as_json,
+    )
+}
+
+priv fn eval_str_impl(
+    pol_src: str,
+    ent_src: str,
+    req_src: str,
+    schema_opt: Option<str>,
+    links_opt: Option<str>,
+    mode: EvalSchemaMode,
+    as_json: bool,
+) -> Output {
+    if mode is .Strict && schema_opt.is_none() {
+        return usage_error("eval", "`--strict` requires `--schema <file.cedarschema>`", as_json)
+    }
+
     let parsed_set = cedar.parse_policy_set(pol_src) catch {
         err => return make_parse_error_output("eval", "", pol_src, err, as_json)
     }
@@ -446,48 +609,82 @@ pub fn run_eval_str_with(
             .Some(move sch)
         }
     }
-    let store = match schema_parsed {
-        .Some(sch) => cedar.parse_entities_json_with_schema(ent_src, sch) catch {
-            err => return make_simple_error_output(
-                "eval",
-                1,
-                "JsonError",
-                "entities error: ${err.message}",
-                "Check that entities JSON matches the Cedar schema and entity array format.",
-                as_json,
-            )
-        }
-        .None => cedar.parse_entities_json(ent_src) catch {
-            err => return make_simple_error_output(
-                "eval",
-                1,
-                "JsonError",
-                "entities error: ${err.message}",
-                "Check that entities JSON is a valid array of `{uid, attrs, parents}` objects.",
-                as_json,
-            )
-        }
+
+    let store = cedar.EntityStore.new()
+    let req = cedar.Request {
+        principal: cedar.EntityUid { entity_type: cedar.Path.single("User"), id: "" },
+        action: cedar.EntityUid { entity_type: cedar.Path.single("Action"), id: "" },
+        resource: cedar.EntityUid { entity_type: cedar.Path.single("Resource"), id: "" },
+        context: [],
     }
-    let req = match schema_parsed {
-        .Some(sch) => cedar.parse_request_json_with_schema(req_src, sch) catch {
+
+    if mode is .Strict {
+        let .Some(sch) = schema_parsed else {
+            return usage_error("eval", "`--strict` requires `--schema <file.cedarschema>`", as_json)
+        }
+        let outcome = cedar.validate_eval_json(ent_src, req_src, sch) catch {
             err => return make_simple_error_output(
                 "eval",
                 1,
                 "JsonError",
-                "request error: ${err.message}",
-                "Check that request JSON matches the Cedar schema and `{principal, action, resource, context}` format.",
+                "input JSON error: ${err.message}",
+                "Check that entities and request JSON are valid UTF-8 Cedar JSON documents.",
                 as_json,
             )
         }
-        .None => cedar.parse_request_json(req_src) catch {
-            err => return make_simple_error_output(
-                "eval",
-                1,
-                "JsonError",
-                "request error: ${err.message}",
-                "Check that request JSON is an object with `principal`, `action`, `resource`, and optional `context`.",
-                as_json,
-            )
+        match move outcome {
+            .Valid { store: valid_store, request: valid_req } => {
+                store = move valid_store
+                req = move valid_req
+            }
+            .Invalid(findings) => {
+                return make_validation_error_output("eval", findings, as_json)
+            }
+        }
+    } else {
+        store = match schema_parsed {
+            .Some(sch) => cedar.parse_entities_json_with_schema(ent_src, sch) catch {
+                err => return make_simple_error_output(
+                    "eval",
+                    1,
+                    "JsonError",
+                    "entities error: ${err.message}",
+                    "Check that entities JSON matches the Cedar schema and entity array format.",
+                    as_json,
+                )
+            }
+            .None => cedar.parse_entities_json(ent_src) catch {
+                err => return make_simple_error_output(
+                    "eval",
+                    1,
+                    "JsonError",
+                    "entities error: ${err.message}",
+                    "Check that entities JSON is a valid array of `{uid, attrs, parents}` objects.",
+                    as_json,
+                )
+            }
+        }
+        req = match schema_parsed {
+            .Some(sch) => cedar.parse_request_json_with_schema(req_src, sch) catch {
+                err => return make_simple_error_output(
+                    "eval",
+                    1,
+                    "JsonError",
+                    "request error: ${err.message}",
+                    "Check that request JSON matches the Cedar schema and `{principal, action, resource, context}` format.",
+                    as_json,
+                )
+            }
+            .None => cedar.parse_request_json(req_src) catch {
+                err => return make_simple_error_output(
+                    "eval",
+                    1,
+                    "JsonError",
+                    "request error: ${err.message}",
+                    "Check that request JSON is an object with `principal`, `action`, `resource`, and optional `context`.",
+                    as_json,
+                )
+            }
         }
     }
 
@@ -1012,6 +1209,7 @@ priv fn parse_eval_args(sub_args: Vec<str>, initial_json: bool) -> ParsedCommand
     let req_opt: Option<str> = .None
     let schema_opt: Option<str> = .None
     let links_opt: Option<str> = .None
+    let strict = false
 
     let i: u64 = 0
     while i < sub_args.len() {
@@ -1040,6 +1238,9 @@ priv fn parse_eval_args(sub_args: Vec<str>, initial_json: bool) -> ParsedCommand
             }
             links_opt = .Some(sub_args[i + 1].clone())
             i += 2
+        } else if a == "--strict" {
+            strict = true
+            i += 1
         } else if a == "--json" {
             as_json = true
             i += 1
@@ -1065,12 +1266,16 @@ priv fn parse_eval_args(sub_args: Vec<str>, initial_json: bool) -> ParsedCommand
     let .Some(req_path) = req_opt else {
         return .Immediate(usage_error("eval", "`eval` requires --request <request.json>", as_json))
     }
+    if strict && schema_opt.is_none() {
+        return .Immediate(usage_error("eval", "`--strict` requires `--schema <file.cedarschema>`", as_json))
+    }
     .Eval {
         pol_path: move pol_path,
         ent_path: move ent_path,
         req_path: move req_path,
         schema_path: move schema_opt,
         links_path: move links_opt,
+        strict,
         as_json,
     }
 }
@@ -1483,7 +1688,7 @@ priv fn dispatch_in_memory(args: Vec<str>, files: Map<str, str>, stdin_text: str
             }
             run_check_str(src, path, schema_src, as_json)
         }
-        .Eval { pol_path, ent_path, req_path, schema_path, links_path, as_json } => {
+        .Eval { pol_path, ent_path, req_path, schema_path, links_path, strict, as_json } => {
             let pol_src = read_from_map(pol_path, files, stdin_text) catch {
                 err => return make_input_error_output("eval", err, as_json)
             }
@@ -1511,7 +1716,23 @@ priv fn dispatch_in_memory(args: Vec<str>, files: Map<str, str>, stdin_text: str
                 }
                 .None => .None
             }
-            run_eval_str_with(pol_src, ent_src, req_src, schema_src, links_src, as_json)
+            if strict {
+                match schema_src {
+                    .Some(ssrc) => run_eval_str_strict(
+                        StrictEvalInput {
+                            policy: move pol_src,
+                            entities: move ent_src,
+                            request: move req_src,
+                            schema: move ssrc,
+                            links: move links_src,
+                        },
+                        as_json,
+                    )
+                    .None => usage_error("eval", "`--strict` requires `--schema <file.cedarschema>`", as_json)
+                }
+            } else {
+                run_eval_str_with(pol_src, ent_src, req_src, schema_src, links_src, as_json)
+            }
         }
         .Diff { old_path, new_path, ent_path, actions, as_json } => {
             let old_src = read_from_map(old_path, files, stdin_text) catch {
@@ -1623,7 +1844,7 @@ pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             }
             run_check_str(src, path, schema_src, as_json)
         }
-        .Eval { pol_path, ent_path, req_path, schema_path, links_path, as_json } => {
+        .Eval { pol_path, ent_path, req_path, schema_path, links_path, strict, as_json } => {
             let pol_src = read_input_source(pol_path) catch {
                 err => return emit_output(make_input_error_output("eval", err, as_json))
             }
@@ -1651,7 +1872,23 @@ pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 }
                 .None => .None
             }
-            run_eval_str_with(pol_src, ent_src, req_src, schema_src, links_src, as_json)
+            if strict {
+                match schema_src {
+                    .Some(ssrc) => run_eval_str_strict(
+                        StrictEvalInput {
+                            policy: move pol_src,
+                            entities: move ent_src,
+                            request: move req_src,
+                            schema: move ssrc,
+                            links: move links_src,
+                        },
+                        as_json,
+                    )
+                    .None => usage_error("eval", "`--strict` requires `--schema <file.cedarschema>`", as_json)
+                }
+            } else {
+                run_eval_str_with(pol_src, ent_src, req_src, schema_src, links_src, as_json)
+            }
         }
         .Diff { old_path, new_path, ent_path, actions, as_json } => {
             let old_src = read_input_source(old_path) catch {

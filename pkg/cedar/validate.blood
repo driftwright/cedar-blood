@@ -1,0 +1,790 @@
+namespace cedar
+
+// ============================================================================
+// Strict pre-evaluation schema validation for requests and entity stores
+// ============================================================================
+
+/// Target input section of a strict schema validation diagnostic.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ValidationTarget {
+    Request
+    Entities
+}
+
+/// Machine-readable diagnostic code for strict request and entity validation.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ValidationCode {
+    UnknownEntityType
+    UnknownAction
+    ActionNotApplicable
+    IncompatiblePrincipalType
+    IncompatibleResourceType
+    MissingRequiredContextAttr
+    UnexpectedContextAttr
+    MissingRequiredEntityAttr
+    UnexpectedEntityAttr
+    MissingRequiredRecordAttr
+    UnexpectedRecordAttr
+    TypeMismatch
+    InvalidParentType
+    UnexpectedEntityTag
+    InvalidEnumEntityId
+}
+
+/// A single structured diagnostic produced by `validate_request` or `validate_entities`.
+@derive(Eq, Show)
+pub struct ValidationFinding {
+    pub code: ValidationCode
+    pub target: ValidationTarget
+    pub path: str
+    pub message: str
+}
+
+/// Outcome of decoding and strictly validating evaluation JSON inputs against a schema.
+@derive(Eq, Show)
+pub enum ValidationOutcome {
+    Valid { store: EntityStore, request: Request }
+    Invalid(Vec<ValidationFinding>)
+}
+
+// ============================================================================
+// Private index, formatting, and schema lookup helpers (`vld_*`)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct VldIdx {
+    ns_idx: u64
+    idx: u64
+}
+
+priv fn vld_push_path(mut out: std.bytes.Bytes, p: Path) {
+    for i in 0..p.namespaces.len() {
+        out.push_str(p.namespaces[i])
+        out.push_str("::")
+    }
+    out.push_str(p.basename)
+}
+
+priv fn vld_format_path(p: Path) -> str {
+    if p.namespaces.is_empty() {
+        return p.basename.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(p.basename.len() + p.namespaces.len() * 12)
+    vld_push_path(mut out, p)
+    out.to_str() ?? p.basename.clone()
+}
+
+priv fn vld_format_ns_item(ns: Vec<str>, name: str) -> str {
+    if ns.is_empty() {
+        return name.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(name.len() + ns.len() * 12)
+    for i in 0..ns.len() {
+        out.push_str(ns[i])
+        out.push_str("::")
+    }
+    out.push_str(name)
+    out.to_str() ?? name.clone()
+}
+
+priv fn vld_format_uid(u: EntityUid) -> str {
+    let out = std.bytes.Bytes.with_capacity(
+        u.entity_type.basename.len() + u.id.len() + 4 + u.entity_type.namespaces.len() * 12,
+    )
+    vld_push_path(mut out, u.entity_type)
+    out.push_str("::\"")
+    for i in 0..u.id.len() {
+        let b = u.id.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? u.id.clone()
+}
+
+priv fn vld_value_type_name(val: Value) -> str {
+    match val {
+        .Bool(_) => "Bool"
+        .Long(_) => "Long"
+        .Str(_) => "String"
+        .Entity(uid) => "entity `${vld_format_path(uid.entity_type)}`"
+        .Ip(_) => "ipaddr"
+        .Dec(_) => "decimal"
+        .Dt(_) => "datetime"
+        .Dur(_) => "duration"
+        .Set(_) => "Set"
+        .Record(_) => "Record"
+    }
+}
+
+priv fn vld_str_in_list(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vld_idx_in_list(list: Vec<VldIdx>, target: VldIdx) -> bool {
+    for i in 0..list.len() {
+        if list[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vld_find_entity_exact(schema: Schema, ns_name: Vec<str>, name: str) -> Option<VldIdx> {
+    for i in 0..schema.namespaces.len() {
+        let ns = schema.namespaces[i]
+        if ns.name == ns_name {
+            for j in 0..ns.entity_types.len() {
+                if ns.entity_types[j].name == name {
+                    return .Some(VldIdx { ns_idx: i, idx: j })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn vld_find_entity(schema: Schema, path: Path) -> Option<VldIdx> {
+    vld_find_entity_exact(schema, path.namespaces, path.basename)
+}
+
+priv fn vld_resolve_entity(schema: Schema, cur_ns_idx: u64, path: Path) -> Option<VldIdx> {
+    if path.namespaces.is_empty() && cur_ns_idx < schema.namespaces.len() {
+        let cur_ns = schema.namespaces[cur_ns_idx]
+        if !cur_ns.name.is_empty() {
+            if vld_find_entity_exact(schema, cur_ns.name, path.basename) is .Some(loc) {
+                return .Some(loc)
+            }
+        }
+    }
+    vld_find_entity(schema, path)
+}
+
+priv fn vld_find_action_exact(schema: Schema, ns_name: Vec<str>, act_id: str) -> Option<VldIdx> {
+    for i in 0..schema.namespaces.len() {
+        let ns = schema.namespaces[i]
+        if ns.name == ns_name {
+            for j in 0..ns.actions.len() {
+                if ns.actions[j].name == act_id {
+                    return .Some(VldIdx { ns_idx: i, idx: j })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn vld_find_action(schema: Schema, uid: EntityUid) -> Option<VldIdx> {
+    if uid.entity_type.basename != "Action" {
+        return .None
+    }
+    vld_find_action_exact(schema, uid.entity_type.namespaces, uid.id)
+}
+
+priv fn vld_resolve_action(schema: Schema, cur_ns_idx: u64, uid: EntityUid) -> Option<VldIdx> {
+    if uid.entity_type.basename != "Action" {
+        return .None
+    }
+    if uid.entity_type.namespaces.is_empty() && cur_ns_idx < schema.namespaces.len() {
+        let cur_ns = schema.namespaces[cur_ns_idx]
+        if !cur_ns.name.is_empty() {
+            if vld_find_action_exact(schema, cur_ns.name, uid.id) is .Some(loc) {
+                return .Some(loc)
+            }
+        }
+    }
+    vld_find_action(schema, uid)
+}
+
+priv fn vld_find_ct_exact(schema: Schema, ns_name: Vec<str>, name: str) -> Option<VldIdx> {
+    for i in 0..schema.namespaces.len() {
+        let ns = schema.namespaces[i]
+        if ns.name == ns_name {
+            for j in 0..ns.common_types.len() {
+                if ns.common_types[j].name == name {
+                    return .Some(VldIdx { ns_idx: i, idx: j })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn vld_lookup_ct(schema: Schema, cur_ns_idx: u64, path: Path) -> Option<VldIdx> {
+    if path.namespaces.is_empty() && cur_ns_idx < schema.namespaces.len() {
+        let cur_ns = schema.namespaces[cur_ns_idx]
+        if !cur_ns.name.is_empty() {
+            if vld_find_ct_exact(schema, cur_ns.name, path.basename) is .Some(loc) {
+                return .Some(loc)
+            }
+        }
+    }
+    vld_find_ct_exact(schema, path.namespaces, path.basename)
+}
+
+priv fn vld_find_attr_decl(attrs: Vec<AttrDecl>, name: str) -> Option<u64> {
+    for i in 0..attrs.len() {
+        if attrs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn vld_check_enum_id(
+    schema: Schema,
+    ent_loc: VldIdx,
+    uid: EntityUid,
+    target: ValidationTarget,
+    path: str,
+    mut findings: Vec<ValidationFinding>,
+) {
+    let decl = schema.namespaces[ent_loc.ns_idx].entity_types[ent_loc.idx]
+    if decl.enum_choices is .Some(choices) {
+        if !vld_str_in_list(choices, uid.id) {
+            findings.push(ValidationFinding {
+                code: .InvalidEnumEntityId,
+                target,
+                path: path.clone(),
+                message: "entity `${vld_format_uid(uid)}` has ID `\"${uid.id}\"` not listed in enum entity type `${vld_format_path(uid.entity_type)}`",
+            })
+        }
+    }
+}
+
+priv fn vld_action_is_schema_ancestor(schema: Schema, child: VldIdx, target_parent: VldIdx) -> bool {
+    let queue: Vec<VldIdx> = [child]
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        let member_of = schema.namespaces[cur.ns_idx].actions[cur.idx].member_of
+        for k in 0..member_of.len() {
+            if vld_resolve_action(schema, cur.ns_idx, member_of[k]) is .Some(par) {
+                if par == target_parent {
+                    return true
+                }
+                if !vld_idx_in_list(queue, par) {
+                    queue.push(par)
+                }
+            }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Private recursive value and closed-record validation (`vld_*`)
+// ============================================================================
+
+priv fn vld_validate_record_entries(
+    schema: Schema,
+    cur_ns_idx: u64,
+    target: ValidationTarget,
+    base_path: str,
+    entries: Vec<ValueEntry>,
+    attr_decls: Vec<AttrDecl>,
+    missing_code: ValidationCode,
+    unexpected_code: ValidationCode,
+    owner_desc: str,
+    mut findings: Vec<ValidationFinding>,
+) {
+    // 1. Check required attributes
+    for i in 0..attr_decls.len() {
+        let decl = attr_decls[i]
+        if !decl.optional && value_record_get_view(entries, decl.name).is_none() {
+            findings.push(ValidationFinding {
+                code: missing_code,
+                target,
+                path: "$base_path.${decl.name}",
+                message: "missing required attribute `${decl.name}` in $owner_desc",
+            })
+        }
+    }
+
+    // 2. Check closed shape (no unexpected attributes) and validate declared attribute types
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let field_path = "$base_path.${entry.key}"
+        if vld_find_attr_decl(attr_decls, entry.key) is .Some(ai) {
+            vld_validate_value(
+                schema,
+                cur_ns_idx,
+                target,
+                field_path,
+                entry.value,
+                attr_decls[ai].ty,
+                0,
+                mut findings,
+            )
+        } else {
+            findings.push(ValidationFinding {
+                code: unexpected_code,
+                target,
+                path: move field_path,
+                message: "unexpected attribute `${entry.key}` not declared in $owner_desc",
+            })
+        }
+    }
+}
+
+priv fn vld_validate_value(
+    schema: Schema,
+    cur_ns_idx: u64,
+    target: ValidationTarget,
+    path_str: str,
+    val: Value,
+    ty: SchemaType,
+    alias_depth: u64,
+    mut findings: Vec<ValidationFinding>,
+) {
+    match ty {
+        .TypeRef(ref_path) => {
+            if alias_depth >= 32 {
+                return
+            }
+            if vld_lookup_ct(schema, cur_ns_idx, ref_path) is .Some(loc) {
+                vld_validate_value(
+                    schema,
+                    loc.ns_idx,
+                    target,
+                    path_str,
+                    val,
+                    schema.namespaces[loc.ns_idx].common_types[loc.idx].ty,
+                    alias_depth + 1,
+                    mut findings,
+                )
+            }
+        }
+        .Bool => {
+            if !(val is .Bool(_)) {
+                findings.push(ValidationFinding {
+                    code: .TypeMismatch,
+                    target,
+                    path: path_str.clone(),
+                    message: "expected `Bool` at `$path_str`, found ${vld_value_type_name(val)}",
+                })
+            }
+        }
+        .Long => {
+            if !(val is .Long(_)) {
+                findings.push(ValidationFinding {
+                    code: .TypeMismatch,
+                    target,
+                    path: path_str.clone(),
+                    message: "expected `Long` at `$path_str`, found ${vld_value_type_name(val)}",
+                })
+            }
+        }
+        .String => {
+            if !(val is .Str(_)) {
+                findings.push(ValidationFinding {
+                    code: .TypeMismatch,
+                    target,
+                    path: path_str.clone(),
+                    message: "expected `String` at `$path_str`, found ${vld_value_type_name(val)}",
+                })
+            }
+        }
+        .Extension(ext_name) => {
+            let ok = if ext_name == "ipaddr" {
+                val is .Ip(_)
+            } else if ext_name == "decimal" {
+                val is .Dec(_)
+            } else if ext_name == "datetime" {
+                val is .Dt(_)
+            } else if ext_name == "duration" {
+                val is .Dur(_)
+            } else {
+                false
+            }
+            if !ok {
+                findings.push(ValidationFinding {
+                    code: .TypeMismatch,
+                    target,
+                    path: path_str.clone(),
+                    message: "expected `$ext_name` at `$path_str`, found ${vld_value_type_name(val)}",
+                })
+            }
+        }
+        .EntityRef(expected_path) => {
+            let exp_loc_opt = vld_resolve_entity(schema, cur_ns_idx, expected_path)
+            let exp_name = match exp_loc_opt {
+                .Some(loc) => vld_format_ns_item(schema.namespaces[loc.ns_idx].name, schema.namespaces[loc.ns_idx].entity_types[loc.idx].name)
+                .None => vld_format_path(expected_path)
+            }
+            let .Entity(uid) = val else {
+                findings.push(ValidationFinding {
+                    code: .TypeMismatch,
+                    target,
+                    path: path_str.clone(),
+                    message: "expected entity of type `$exp_name` at `$path_str`, found ${vld_value_type_name(val)}",
+                })
+                return
+            }
+            match exp_loc_opt {
+                .Some(exp_loc) => {
+                    if vld_find_entity(schema, uid.entity_type) != .Some(exp_loc) {
+                        findings.push(ValidationFinding {
+                            code: .TypeMismatch,
+                            target,
+                            path: path_str.clone(),
+                            message: "expected entity of type `$exp_name` at `$path_str`, found `${vld_format_path(uid.entity_type)}`",
+                        })
+                    } else {
+                        vld_check_enum_id(schema, exp_loc, uid, target, path_str, mut findings)
+                    }
+                }
+                .None => {
+                    if uid.entity_type != expected_path {
+                        findings.push(ValidationFinding {
+                            code: .TypeMismatch,
+                            target,
+                            path: path_str.clone(),
+                            message: "expected entity of type `$exp_name` at `$path_str`, found `${vld_format_path(uid.entity_type)}`",
+                        })
+                    }
+                }
+            }
+        }
+        .Set(elem_box) => {
+            let .Set(items) = val else {
+                findings.push(ValidationFinding {
+                    code: .TypeMismatch,
+                    target,
+                    path: path_str.clone(),
+                    message: "expected `Set` at `$path_str`, found ${vld_value_type_name(val)}",
+                })
+                return
+            }
+            for i in 0..items.len() {
+                vld_validate_value(
+                    schema,
+                    cur_ns_idx,
+                    target,
+                    "$path_str[$i]",
+                    items[i],
+                    elem_box.view(),
+                    0,
+                    mut findings,
+                )
+            }
+        }
+        .Record(attr_decls) => {
+            let .Record(entries) = val else {
+                findings.push(ValidationFinding {
+                    code: .TypeMismatch,
+                    target,
+                    path: path_str.clone(),
+                    message: "expected record at `$path_str`, found ${vld_value_type_name(val)}",
+                })
+                return
+            }
+            vld_validate_record_entries(
+                schema,
+                cur_ns_idx,
+                target,
+                path_str,
+                entries,
+                attr_decls,
+                .MissingRequiredRecordAttr,
+                .UnexpectedRecordAttr,
+                "record `$path_str`",
+                mut findings,
+            )
+        }
+    }
+}
+
+// ============================================================================
+// Public strict schema validation entrypoints
+// ============================================================================
+
+/// Strictly validate an `EntityStore` against `schema`.
+/// Checks that every entity has a declared entity (or action) type, conforms to its
+/// closed attribute shape (all required attributes present, no undeclared attributes,
+/// matching recursive types), obeys `tags` declarations, uses only allowed direct
+/// parent types (`memberOf`), and satisfies any `enum` entity ID constraints.
+pub fn validate_entities(store: EntityStore, schema: Schema) -> Vec<ValidationFinding> {
+    let findings: Vec<ValidationFinding> = []
+
+    for i in 0..store.entities.len() {
+        let ent = store.entities[i]
+        let uid_str = vld_format_uid(ent.uid)
+
+        if vld_find_entity(schema, ent.uid.entity_type) is .Some(e_loc) {
+            let decl = schema.namespaces[e_loc.ns_idx].entity_types[e_loc.idx]
+
+            // 1. Enumerated entity ID check
+            vld_check_enum_id(schema, e_loc, ent.uid, .Entities, uid_str, mut findings)
+
+            // 2. Closed entity attribute shape check
+            vld_validate_record_entries(
+                schema,
+                e_loc.ns_idx,
+                .Entities,
+                "$uid_str.attrs",
+                ent.attrs,
+                decl.attrs,
+                .MissingRequiredEntityAttr,
+                .UnexpectedEntityAttr,
+                "entity `$uid_str`",
+                mut findings,
+            )
+
+            // 3. Entity tags check
+            match decl.tags {
+                .None => {
+                    for t in 0..ent.tags.len() {
+                        let tag = ent.tags[t]
+                        findings.push(ValidationFinding {
+                            code: .UnexpectedEntityTag,
+                            target: .Entities,
+                            path: "$uid_str.tags.${tag.key}",
+                            message: "entity `$uid_str` has tag `${tag.key}`, but entity type `${vld_format_path(ent.uid.entity_type)}` does not declare `tags` in schema",
+                        })
+                    }
+                }
+                .Some(tag_ty) => {
+                    for t in 0..ent.tags.len() {
+                        let tag = ent.tags[t]
+                        vld_validate_value(
+                            schema,
+                            e_loc.ns_idx,
+                            .Entities,
+                            "$uid_str.tags.${tag.key}",
+                            tag.value,
+                            tag_ty,
+                            0,
+                            mut findings,
+                        )
+                    }
+                }
+            }
+
+            // 4. Direct parent hierarchy check (`parents` vs `member_of`)
+            for p in 0..ent.parents.len() {
+                let p_uid = ent.parents[p]
+                let p_loc_opt = vld_find_entity(schema, p_uid.entity_type)
+                let allowed = match p_loc_opt {
+                    .Some(p_loc) => for m in 0..decl.member_of.len() {
+                        if vld_resolve_entity(schema, e_loc.ns_idx, decl.member_of[m]) == .Some(p_loc) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    .None => false
+                }
+                if !allowed {
+                    findings.push(ValidationFinding {
+                        code: .InvalidParentType,
+                        target: .Entities,
+                        path: "$uid_str.parents",
+                        message: "entity `$uid_str` has parent `${vld_format_uid(p_uid)}` whose type `${vld_format_path(p_uid.entity_type)}` is not allowed in `memberOf` for `${vld_format_path(ent.uid.entity_type)}`",
+                    })
+                } else if p_loc_opt is .Some(p_loc) {
+                    vld_check_enum_id(schema, p_loc, p_uid, .Entities, "$uid_str.parents", mut findings)
+                }
+            }
+        } else if ent.uid.entity_type.basename == "Action" {
+            if vld_find_action(schema, ent.uid) is .Some(a_loc) {
+                for a in 0..ent.attrs.len() {
+                    let attr = ent.attrs[a]
+                    findings.push(ValidationFinding {
+                        code: .UnexpectedEntityAttr,
+                        target: .Entities,
+                        path: "$uid_str.attrs.${attr.key}",
+                        message: "action entity `$uid_str` cannot have attribute `${attr.key}`",
+                    })
+                }
+                for t in 0..ent.tags.len() {
+                    let tag = ent.tags[t]
+                    findings.push(ValidationFinding {
+                        code: .UnexpectedEntityTag,
+                        target: .Entities,
+                        path: "$uid_str.tags.${tag.key}",
+                        message: "action entity `$uid_str` cannot have tag `${tag.key}`",
+                    })
+                }
+                for p in 0..ent.parents.len() {
+                    let p_uid = ent.parents[p]
+                    let valid_par = if vld_find_action(schema, p_uid) is .Some(p_loc) {
+                        vld_action_is_schema_ancestor(schema, a_loc, p_loc)
+                    } else {
+                        false
+                    }
+                    if !valid_par {
+                        findings.push(ValidationFinding {
+                            code: .InvalidParentType,
+                            target: .Entities,
+                            path: "$uid_str.parents",
+                            message: "action entity `$uid_str` has parent `${vld_format_uid(p_uid)}` which is not a declared action ancestor in schema",
+                        })
+                    }
+                }
+            } else {
+                findings.push(ValidationFinding {
+                    code: .UnknownAction,
+                    target: .Entities,
+                    path: uid_str,
+                    message: "unknown action entity `$uid_str` not declared in schema",
+                })
+            }
+        } else {
+            findings.push(ValidationFinding {
+                code: .UnknownEntityType,
+                target: .Entities,
+                path: uid_str,
+                message: "unknown entity type `${vld_format_path(ent.uid.entity_type)}` for entity `$uid_str` not declared in schema",
+            })
+        }
+    }
+
+    findings
+}
+
+/// Strictly validate an authorization `Request` against `schema`.
+/// Checks that `principal` and `resource` have declared entity types (and valid enum IDs),
+/// `action` is declared in `schema` with an `appliesTo` clause, `principal` and `resource`
+/// types are allowed by `appliesTo`, and `context` conforms to the action's closed
+/// context record shape (all required fields present, no unexpected fields, matching types).
+pub fn validate_request(req: Request, schema: Schema) -> Vec<ValidationFinding> {
+    let findings: Vec<ValidationFinding> = []
+
+    // 1. Validate principal entity type & enum ID
+    let p_loc_opt = vld_find_entity(schema, req.principal.entity_type)
+    match p_loc_opt {
+        .Some(p_loc) => vld_check_enum_id(schema, p_loc, req.principal, .Request, "principal", mut findings)
+        .None => {
+            findings.push(ValidationFinding {
+                code: .UnknownEntityType,
+                target: .Request,
+                path: "principal",
+                message: "unknown principal entity type `${vld_format_path(req.principal.entity_type)}` not declared in schema",
+            })
+        }
+    }
+
+    // 2. Validate resource entity type & enum ID
+    let r_loc_opt = vld_find_entity(schema, req.resource.entity_type)
+    match r_loc_opt {
+        .Some(r_loc) => vld_check_enum_id(schema, r_loc, req.resource, .Request, "resource", mut findings)
+        .None => {
+            findings.push(ValidationFinding {
+                code: .UnknownEntityType,
+                target: .Request,
+                path: "resource",
+                message: "unknown resource entity type `${vld_format_path(req.resource.entity_type)}` not declared in schema",
+            })
+        }
+    }
+
+    // 3. Validate action existence, `appliesTo` applicability, and closed `context` shape
+    let .Some(a_loc) = vld_find_action(schema, req.action) else {
+        findings.push(ValidationFinding {
+            code: .UnknownAction,
+            target: .Request,
+            path: "action",
+            message: "unknown action `${vld_format_uid(req.action)}` not declared in schema",
+        })
+        return findings
+    }
+
+    let act = schema.namespaces[a_loc.ns_idx].actions[a_loc.idx]
+    let act_uid_str = vld_format_uid(req.action)
+    let .Some(at) = act.applies_to else {
+        findings.push(ValidationFinding {
+            code: .ActionNotApplicable,
+            target: .Request,
+            path: "action",
+            message: "action `$act_uid_str` has no `appliesTo` declaration and cannot be applied to a request",
+        })
+        return findings
+    }
+
+    if p_loc_opt is .Some(p_loc) {
+        let p_ok = for i in 0..at.principal_types.len() {
+            if vld_resolve_entity(schema, a_loc.ns_idx, at.principal_types[i]) == .Some(p_loc) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !p_ok {
+            findings.push(ValidationFinding {
+                code: .IncompatiblePrincipalType,
+                target: .Request,
+                path: "principal",
+                message: "principal type `${vld_format_path(req.principal.entity_type)}` is not allowed by `appliesTo.principal` for action `$act_uid_str`",
+            })
+        }
+    }
+
+    if r_loc_opt is .Some(r_loc) {
+        let r_ok = for i in 0..at.resource_types.len() {
+            if vld_resolve_entity(schema, a_loc.ns_idx, at.resource_types[i]) == .Some(r_loc) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !r_ok {
+            findings.push(ValidationFinding {
+                code: .IncompatibleResourceType,
+                target: .Request,
+                path: "resource",
+                message: "resource type `${vld_format_path(req.resource.entity_type)}` is not allowed by `appliesTo.resource` for action `$act_uid_str`",
+            })
+        }
+    }
+
+    vld_validate_record_entries(
+        schema,
+        a_loc.ns_idx,
+        .Request,
+        "context",
+        req.context,
+        at.context_attrs,
+        .MissingRequiredContextAttr,
+        .UnexpectedContextAttr,
+        "context for action `$act_uid_str`",
+        mut findings,
+    )
+
+    findings
+}
+
+/// Decode `entities_json` and `request_json` using `schema`-guided coercion and then
+/// run strict pre-evaluation schema validation (`validate_entities` + `validate_request`).
+/// Fails with `JsonError` only for malformed JSON syntax/structure; schema conformance
+/// failures are returned in `ValidationOutcome.Invalid(findings)`.
+pub fn validate_eval_json(
+    entities_json: str,
+    request_json: str,
+    schema: Schema,
+) -> ValidationOutcome fails { JsonError } {
+    let store = sjs_parse_entities_json_mode(entities_json, schema, true)?
+    let req = sjs_parse_request_json_mode(request_json, schema, true)?
+
+    let findings = validate_entities(store, schema)
+    let req_findings = validate_request(req, schema)
+    for f in move req_findings {
+        findings.push(move f)
+    }
+
+    if findings.is_empty() {
+        return .Valid { store: move store, request: move req }
+    }
+    .Invalid(move findings)
+}

@@ -28,6 +28,7 @@ pub struct EntityTypeDecl {
     pub member_of: Vec<Path>
     pub attrs: Vec<AttrDecl>
     pub tags: Option<SchemaType>
+    pub enum_choices: Option<Vec<str>> = .None
 }
 
 /// Principal, resource, and context specification for an action.
@@ -523,8 +524,9 @@ priv fn sch_parse_entity_decl(
     if sch_peek_kind(p) == .Ident && sch_peek_text(p, src) == "enum" {
         let _ = sch_bump(mut p)
         let _ = sch_expect(mut p, .LBracket)?
+        let choices: Vec<str> = []
         while sch_peek_kind(p) != .RBracket {
-            let _ = sch_expect_string(mut p, src)?
+            choices.push(sch_expect_string(mut p, src)?)
             if sch_peek_kind(p) == .Comma {
                 let _ = sch_bump(mut p)
             } else {
@@ -538,6 +540,7 @@ priv fn sch_parse_entity_decl(
             member_of: [],
             attrs: [],
             tags: .None,
+            enum_choices: .Some(choices.clone()),
         })
         for name in mut extra_names {
             out_entities.push(EntityTypeDecl {
@@ -545,6 +548,7 @@ priv fn sch_parse_entity_decl(
                 member_of: [],
                 attrs: [],
                 tags: .None,
+                enum_choices: .Some(choices.clone()),
             })
         }
         return
@@ -953,6 +957,27 @@ priv fn sch_resolve_attrs_in_place(
     }
 }
 
+priv fn sch_resolve_ct_record(schema: Schema, start_ns_idx: u64, start_path: Path) -> Option<Vec<AttrDecl>> {
+    let cur_ns = start_ns_idx
+    let cur_path = start_path.clone()
+    let depth: u64 = 0
+    while depth < 32 {
+        let .Some(loc) = sch_lookup_ct_loc(schema, cur_ns, cur_path) else {
+            return .None
+        }
+        match schema.namespaces[loc.ns_idx].common_types[loc.ct_idx].ty {
+            .Record(rec_attrs) => return .Some(rec_attrs.clone())
+            .TypeRef(next_path) => {
+                cur_ns = loc.ns_idx
+                cur_path = next_path.clone()
+                depth += 1
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
 priv fn sch_finalize_schema(
     move raw: Schema,
     pending_entity_shapes: Vec<SchPendingRef>,
@@ -1004,11 +1029,9 @@ priv fn sch_finalize_schema(
     for i in 0..pending_entity_shapes.len() {
         let r = pending_entity_shapes[i]
         if r.ns_idx < raw.namespaces.len() {
-            if sch_lookup_ct_loc(raw, r.ns_idx, r.target) is .Some(loc) {
-                if raw.namespaces[loc.ns_idx].common_types[loc.ct_idx].ty is .Record(rec_attrs) {
-                    if r.item_idx < raw.namespaces[r.ns_idx].entity_types.len() {
-                        raw.namespaces[r.ns_idx].entity_types[r.item_idx].attrs = rec_attrs.clone()
-                    }
+            if sch_resolve_ct_record(raw, r.ns_idx, r.target) is .Some(rec_attrs) {
+                if r.item_idx < raw.namespaces[r.ns_idx].entity_types.len() {
+                    raw.namespaces[r.ns_idx].entity_types[r.item_idx].attrs = move rec_attrs
                 }
             }
         }
@@ -1017,18 +1040,15 @@ priv fn sch_finalize_schema(
     for i in 0..pending_action_contexts.len() {
         let r = pending_action_contexts[i]
         if r.ns_idx < raw.namespaces.len() {
-            if sch_lookup_ct_loc(raw, r.ns_idx, r.target) is .Some(loc) {
-                if raw.namespaces[loc.ns_idx].common_types[loc.ct_idx].ty is .Record(rec_attrs) {
-                    if r.item_idx < raw.namespaces[r.ns_idx].actions.len() {
-                        let copied = rec_attrs.clone()
-                        let old_at = std.mem.replace(mut raw.namespaces[r.ns_idx].actions[r.item_idx].applies_to, .None)
-                        raw.namespaces[r.ns_idx].actions[r.item_idx].applies_to = match move old_at {
-                            .Some(at) => {
-                                at.context_attrs = move copied
-                                .Some(move at)
-                            }
-                            .None => .None
+            if sch_resolve_ct_record(raw, r.ns_idx, r.target) is .Some(rec_attrs) {
+                if r.item_idx < raw.namespaces[r.ns_idx].actions.len() {
+                    let old_at = std.mem.replace(mut raw.namespaces[r.ns_idx].actions[r.item_idx].applies_to, .None)
+                    raw.namespaces[r.ns_idx].actions[r.item_idx].applies_to = match move old_at {
+                        .Some(at) => {
+                            at.context_attrs = move rec_attrs
+                            .Some(move at)
                         }
+                        .None => .None
                     }
                 }
             }

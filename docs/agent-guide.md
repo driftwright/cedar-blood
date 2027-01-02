@@ -107,8 +107,12 @@ Exit `0` means zero privilege escalations (`newly_allowed_count == 0`, status `"
 ./target/cedar-cli eval examples/photoflash.cedar \
   --entities examples/photoflash.entities.json \
   --request examples/photoflash.request.json \
+  --schema examples/photoflash.cedarschema \
+  --strict \
   --json
 ```
+
+> **Schema semantics in `eval`:** Passing `--schema` alone guides Cedar JSON decoding (implicit entity refs, extension strings) and injects schema action hierarchies, without rejecting omitted or unexpected attributes. Add `--strict` (which requires `--schema`) to enforce full pre-evaluation validation of required context fields, closed entity/record/context shapes, recursive attribute/tag types, entity parent types (`memberOf`), `enum` entity IDs, and action `appliesTo` applicability. On strict validation failure, `eval` exits with code `1` and returns `{"schema_version":1,"ok":false,"command":"eval","exit_code":1,"error":{"kind":"ValidationError","message":"...","fix_hint":"...","findings":[{"code":"...","target":"request"|"entities","path":"...","message":"...","fix_hint":"..."}]}}` with no `decision` field (distinct from `Allow` exit `0` and `Deny` exit `3`).
 
 Expected `--json` output on `Allow` (exit `0`; `Deny` returns exit `3` with `"ok":false`):
 

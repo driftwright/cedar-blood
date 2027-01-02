@@ -45,6 +45,8 @@ Capability boundaries are enforced statically by the Blood compiler (`toolchain:
 - [pkg/cedar/eval.blood](pkg/cedar/eval.blood): Default-deny / forbid-overrides-permit evaluator (`authorize`, `eval_expr`, `AuthResponse`, `PolicyTrace`, `EvalError`).
 - [pkg/cedar/json.blood](pkg/cedar/json.blood): Cedar JSON loader (`parse_entities_json`, `parse_request_json`, `parse_entity_uid_str`) and response formatters (`format_response_json`, `format_response_explain`).
 - [pkg/cedar/schema.blood](pkg/cedar/schema.blood): `.cedarschema` parser (`parse_schema`, `Schema`).
+- [pkg/cedar/schema_json.blood](pkg/cedar/schema_json.blood): Schema-guided Cedar JSON loaders (`parse_entities_json_with_schema`, `parse_request_json_with_schema`).
+- [pkg/cedar/validate.blood](pkg/cedar/validate.blood): Strict pre-evaluation schema validation for entities and requests (`validate_entities`, `validate_request`, `validate_eval_json`, `ValidationFinding`, `ValidationCode`, `ValidationOutcome`).
 - [pkg/cedar/lint.blood](pkg/cedar/lint.blood): Static linter (`lint_policies`) and schema validator (`validate_policies`) with 9 `LintCode` diagnostics.
 - [pkg/cedar/partial.blood](pkg/cedar/partial.blood): Error-sound partial evaluator (`partial_authorize`, `partial_eval_policy`, `partial_eval_expr`, `value_to_expr`).
 - [pkg/cedar/analyze.blood](pkg/cedar/analyze.blood): Finite-domain analyzer (`AnalysisDomain`, `verify_never_allow`, `verify_must_allow`, `find_shadowed_permits`, `diff_policy_sets`, `PolicyDiffReport`).
@@ -57,7 +59,7 @@ Capability boundaries are enforced statically by the Blood compiler (`toolchain:
 
 ```text
 cedar-cli check   <file.cedar|-> [--schema <file.cedarschema>] [--json]
-cedar-cli eval    <file.cedar|-> --entities <ent.json> --request <req.json> [--explain|--json]
+cedar-cli eval    <file.cedar|-> --entities <ent.json> --request <req.json> [--schema <s.cedarschema>] [--strict] [--links <links.json>] [--explain|--json]
 cedar-cli diff    <old.cedar> <new.cedar> --entities <ent.json> --action <Uid> [--action ...] [--json]
 cedar-cli partial <file.cedar|-> --entities <ent.json> [--principal <Uid>] [--action <Uid>] [--resource <Uid>] [--json]
 cedar-cli verify  <file.cedar|-> --entities <ent.json> --action <Uid> [--action ...] (--never-allow|--must-allow) [--principal-type <Path>] [--principal <Uid>] [--resource-type <Path>] [--resource <Uid>] [--json]
@@ -66,8 +68,9 @@ cedar-cli schema  <file.cedarschema|-> [--json]
 cedar-cli ast     <file.cedar|-> [--json]
 ```
 
-Exit codes: `0` ok/Allow/Proved/no-escalation/formatted; `1` parse/schema/lint-error/JSON/I/O error; `2` CLI usage error; `3` `eval` Deny; `4` `diff` escalation (`newly_allowed_count > 0`) / `verify` Violated / `fmt --check` dirty.
-JSON fields: `check` (`policy_count`, `schema_validated`, `error_count`, `warning_count`, `findings[].fix_hint`), `eval` (`decision`, `determining_policies`, `errors`, `traces`), `diff` (`status`, `total_checked`, `unchanged_allow`, `unchanged_deny`, `newly_allowed_count`, `newly_denied_count`, `newly_allowed`, `newly_denied`), `partial` (`decision`, `satisfied_permits`, `satisfied_forbids`, `residual_count`, `residual_cedar`, `errors`), `verify` (`property`, `verdict`, `checked`, `counterexample`, `determining_policies`), `fmt` (`changed`, `formatted`), `schema` (`namespaces`, `entity_types`, `actions`, `common_types`), `ast` (`policy_count`, `ast`), error (`error: { kind, message, fix_hint, [line, col, start, end] }`).
+Exit codes: `0` ok/Allow/Proved/no-escalation/formatted; `1` parse/schema/strict-validation/lint-error/JSON/I/O error; `2` CLI usage error (including `--strict` without `--schema`); `3` `eval` Deny; `4` `diff` escalation (`newly_allowed_count > 0`) / `verify` Violated / `fmt --check` dirty.
+Note: `eval --schema` alone performs schema-guided JSON decoding and injects schema action hierarchies; add `--strict` to validate required context fields, closed entity/record/context shapes, types, parents, tags, enum IDs, and action applicability before evaluation (fails with exit `1` and `error.kind == "ValidationError"` + `error.findings[]`, with no `decision` field).
+JSON fields: `check` (`policy_count`, `schema_validated`, `error_count`, `warning_count`, `findings[].fix_hint`), `eval` (`decision`, `determining_policies`, `errors`, `traces`), `diff` (`status`, `total_checked`, `unchanged_allow`, `unchanged_deny`, `newly_allowed_count`, `newly_denied_count`, `newly_allowed`, `newly_denied`), `partial` (`decision`, `satisfied_permits`, `satisfied_forbids`, `residual_count`, `residual_cedar`, `errors`), `verify` (`property`, `verdict`, `checked`, `counterexample`, `determining_policies`), `fmt` (`changed`, `formatted`), `schema` (`namespaces`, `entity_types`, `actions`, `common_types`), `ast` (`policy_count`, `ast`), error (`error: { kind, message, fix_hint, [line, col, start, end], [findings] }`).
 
 ### MCP Server (`cedar-mcp`, stdio JSON-RPC 2.0, `protocolVersion: "2024-11-05"`)
 
@@ -95,6 +98,7 @@ format_response_json(AuthResponse)->str | format_response_explain(PolicySet, Aut
 IpAddr.{parse, to_canonical, is_ipv4, is_ipv6, is_loopback, is_multicast, is_in_range} | Decimal.{parse, to_canonical, less_than, less_than_or_equal, greater_than, greater_than_or_equal}
 parse_schema(str)->Schema [fails ParseError] | Schema.{has_entity_type(Path), has_action(EntityUid)}
 lint_policies(PolicySet)->Vec<LintFinding> | validate_policies(PolicySet, Schema)->Vec<LintFinding>
+validate_entities(EntityStore, Schema)->Vec<ValidationFinding> | validate_request(Request, Schema)->Vec<ValidationFinding> | validate_eval_json(str, str, Schema)->ValidationOutcome [fails JsonError]
 partial_eval_expr(Expr, EntityStore, PartialRequest)->PartialValue [fails EvalError] | partial_eval_policy(Policy, EntityStore, PartialRequest)->PartialPolicyOutcome | partial_authorize(PolicySet, EntityStore, PartialRequest)->PartialResponse | value_to_expr(Value)->Option<Expr>
 AnalysisDomain.from_store(EntityStore, Vec<EntityUid>, Vec<Vec<ValueEntry>>)->AnalysisDomain | RequestFilter.any()->RequestFilter
 verify_never_allow / verify_must_allow (PolicySet, AnalysisDomain, RequestFilter)->InvariantVerdict | find_shadowed_permits(PolicySet, AnalysisDomain)->Vec<u64>

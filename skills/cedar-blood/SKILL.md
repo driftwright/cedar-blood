@@ -39,7 +39,7 @@ When `ok` is `false`, inspect `error.fix_hint` or `findings[].fix_hint`, patch t
 | Command | Invocation |
 |---|---|
 | `check` | `cedar-cli check <file.cedar \| -> [--schema <file.cedarschema>] [--json]` |
-| `eval` | `cedar-cli eval <file.cedar \| -> --entities <ent.json> --request <req.json> [--schema <s.cedarschema>] [--links <links.json>] [--explain \| --json]` |
+| `eval` | `cedar-cli eval <file.cedar \| -> --entities <ent.json> --request <req.json> [--schema <s.cedarschema>] [--strict] [--links <links.json>] [--explain \| --json]` |
 | `diff` | `cedar-cli diff <old.cedar> <new.cedar> --entities <ent.json> --action <Uid> [--action ...] [--json]` |
 | `partial` | `cedar-cli partial <file.cedar \| -> --entities <ent.json> [--principal <Uid>] [--action <Uid>] [--resource <Uid>] [--json]` |
 | `verify` | `cedar-cli verify <file.cedar \| -> --entities <ent.json> --action <Uid> [--action ...] (--never-allow \| --must-allow) [--principal-type <Path>] [--principal <Uid>] [--resource-type <Path>] [--resource <Uid>] [--json]` |
@@ -52,8 +52,8 @@ When `ok` is `false`, inspect `error.fix_hint` or `findings[].fix_hint`, patch t
 | Exit | Meaning |
 |---|---|
 | `0` | Success (`check` 0 errors, `eval` `Allow`, `diff` `newly_allowed_count == 0`, `partial` ok, `verify` `Proved`, `fmt` ok/`--check` clean, `schema`/`ast` valid, `--help`) |
-| `1` | Parse, schema, lint-error (`check` `error_count > 0`), JSON input, or file I/O / UTF-8 error |
-| `2` | Invalid CLI usage (unknown command/flag, missing args, invalid UID/Path, missing/conflicting `--never-allow`/`--must-allow`) |
+| `1` | Parse, schema, `eval --schema --strict` validation error (`ValidationError`), lint-error (`check` `error_count > 0`), JSON input, or file I/O / UTF-8 error |
+| `2` | Invalid CLI usage (unknown command/flag, missing args, `--strict` without `--schema`, invalid UID/Path, missing/conflicting `--never-allow`/`--must-allow`) |
 | `3` | Authorization `Deny` (`eval`) |
 | `4` | Security regression (`diff` `newly_allowed_count > 0`), invariant `Violated` (`verify`), or unformatted policy (`fmt --check` with `changed: true`) |
 
@@ -72,7 +72,9 @@ Every `--json` response emits one compact JSON object on `stdout` with envelope:
 | `fmt` | `changed: bool`, `formatted: str` |
 | `schema` | `namespaces`, `entity_types`, `actions`, `common_types` |
 | `ast` | `policy_count`, `ast: str` |
-| *Error* | `error: { kind, message, fix_hint }` (parse errors add `line`, `col`, `start`, `end`; non-parse `kind`: `IoError`\|`Utf8Error`\|`JsonError`\|`UsageError`) |
+| *Error* | `error: { kind, message, fix_hint }` (parse errors add `line`, `col`, `start`, `end`; `ValidationError` from `eval --schema --strict` adds `findings: [{ code, target, path, message, fix_hint }]` with no `decision` field; non-parse `kind`: `ValidationError`\|`IoError`\|`Utf8Error`\|`JsonError`\|`UsageError`) |
+
+> **`eval --schema` vs `eval --schema --strict`:** `--schema` alone guides Cedar JSON decoding and loads schema action hierarchies. Add `--strict` to validate required context fields, closed entity/record/context shapes, recursive types, parent types, tags, enum IDs, and action applicability before evaluation (exits `1` with `ValidationError`, never `Allow`/`Deny`).
 
 ## MCP Server (`cedar-mcp`)
 
@@ -119,9 +121,11 @@ Extensions:
   IpAddr.parse(str)->IpAddr fails { ExtError } | .to_canonical()->str | .is_ipv4()/.is_ipv6()/.is_loopback()/.is_multicast()/.is_in_range(IpAddr)->bool
   Decimal.parse(str)->Decimal fails { ExtError } | .to_canonical()->str | .less_than/.less_than_or_equal/.greater_than/.greater_than_or_equal(Decimal)->bool
 
-Schema & Lint:
+Schema, Validation & Lint:
   parse_schema(str)->Schema fails { ParseError } | Schema.has_entity_type(Path)->bool | Schema.has_action(EntityUid)->bool
   lint_policies(PolicySet)->Vec<LintFinding> | validate_policies(PolicySet,Schema)->Vec<LintFinding>
+  validate_entities(EntityStore,Schema)->Vec<ValidationFinding> | validate_request(Request,Schema)->Vec<ValidationFinding>
+  validate_eval_json(str,str,Schema)->ValidationOutcome fails { JsonError }
 
 Partial Eval & Formal Analyzer:
   partial_eval_expr(Expr,EntityStore,PartialRequest)->PartialValue fails { EvalError } | partial_eval_policy(Policy,EntityStore,PartialRequest)->PartialPolicyOutcome

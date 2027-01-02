@@ -654,3 +654,337 @@ test "cli text mode & malformed JSON inputs return expected exit codes" {
     assert ast_text.exit_code == 0
     assert ast_text.stdout.contains("PolicySet")
 }
+
+// ============================================================================
+// Pure tests: eval --schema vs eval --schema --strict (issue #1 regression suite)
+// ============================================================================
+
+priv fn strict_context_schema() -> str {
+    """
+    entity Group;
+    entity User in [Group] = {
+        role: String,
+    };
+    entity Doc = {
+        owner: User,
+        public: Bool,
+    };
+    action "All";
+    action "view" in ["All"] appliesTo {
+        principal: [User],
+        resource: [Doc],
+        context: {
+            env: String,
+        },
+    };
+    """
+}
+
+test "cli eval --schema --strict: missing required string context field returns structured ValidationError distinct from policy decision" {
+    let pol = """
+        permit (
+            principal is User,
+            action == Action::"view",
+            resource is Doc
+        )
+        when { context.env == "prod" };
+    """
+    let req_omitting_env = """
+        {
+            "principal": {"type": "User", "id": "alice"},
+            "action": {"type": "Action", "id": "view"},
+            "resource": {"type": "Doc", "id": "pub"},
+            "context": {}
+        }
+    """
+
+    // 1. Default `eval --schema` (without `--strict`) guides decoding only and evaluates to Deny (exit 3)
+    let non_strict = run_eval_str_with(
+        pol,
+        sample_entities(),
+        req_omitting_env,
+        .Some(strict_context_schema()),
+        .None,
+        true,
+    )
+    assert non_strict.exit_code == 3
+    let j_ns = parse_json_line(non_strict.stdout)?
+    assert_envelope(j_ns, false, "eval", 3)
+    assert json_field(j_ns, "decision") == .Some(.Str { value: "Deny" })
+
+    // 2. Strict mode (`--schema` + `--strict`) fails BEFORE evaluation with exit 1 and ValidationError (no `decision`)
+    let strict_json = run_eval_str_strict(
+        StrictEvalInput {
+            policy: pol.clone(),
+            entities: sample_entities(),
+            request: req_omitting_env.clone(),
+            schema: strict_context_schema(),
+        },
+        true,
+    )
+    assert strict_json.exit_code == 1
+    assert strict_json.stderr.is_empty()
+    let j_s = parse_json_line(strict_json.stdout)?
+    assert_envelope(j_s, false, "eval", 1)
+    assert json_field(j_s, "decision").is_none()
+    let .Some(err_obj) = json_field(j_s, "error") else { assert false }
+    assert json_field(err_obj, "kind") == .Some(.Str { value: "ValidationError" })
+    let .Some(.List { items: findings }) = json_field(err_obj, "findings") else { assert false }
+    assert findings.len() == 1
+    let f0 = findings.get(0)
+    assert json_field(f0, "code") == .Some(.Str { value: "MissingRequiredContextAttr" })
+    assert json_field(f0, "target") == .Some(.Str { value: "request" })
+    assert json_field(f0, "path") == .Some(.Str { value: "context.env" })
+    let .Some(.Str { value: hint }) = json_field(f0, "fix_hint") else { assert false }
+    assert !hint.is_empty()
+
+    // 3. Text mode (`--explain` / default) emits stderr diagnostics and no Allow/Deny stdout
+    let strict_text = run_eval_str_strict(
+        StrictEvalInput {
+            policy: pol.clone(),
+            entities: sample_entities(),
+            request: req_omitting_env.clone(),
+            schema: strict_context_schema(),
+        },
+        false,
+    )
+    assert strict_text.exit_code == 1
+    assert strict_text.stdout.is_empty()
+    assert strict_text.stderr.contains("MissingRequiredContextAttr")
+    assert strict_text.stderr.contains("context.env")
+    assert !strict_text.stderr.contains("Decision:")
+}
+
+test "cli eval --schema --strict: valid request evaluates normally (Allow exit 0 / Deny exit 3)" {
+    let pol = """
+        permit (
+            principal is User,
+            action == Action::"view",
+            resource is Doc
+        )
+        when { context.env == "prod" };
+    """
+    let req_allow = """
+        {
+            "principal": {"type": "User", "id": "alice"},
+            "action": {"type": "Action", "id": "view"},
+            "resource": {"type": "Doc", "id": "pub"},
+            "context": {"env": "prod"}
+        }
+    """
+    let req_deny = """
+        {
+            "principal": {"type": "User", "id": "alice"},
+            "action": {"type": "Action", "id": "view"},
+            "resource": {"type": "Doc", "id": "pub"},
+            "context": {"env": "staging"}
+        }
+    """
+
+    let out_allow = run_eval_str_strict(
+        StrictEvalInput {
+            policy: pol.clone(),
+            entities: sample_entities(),
+            request: req_allow,
+            schema: strict_context_schema(),
+        },
+        true,
+    )
+    assert out_allow.exit_code == 0
+    let j_allow = parse_json_line(out_allow.stdout)?
+    assert_envelope(j_allow, true, "eval", 0)
+    assert json_field(j_allow, "decision") == .Some(.Str { value: "Allow" })
+
+    let out_deny = run_eval_str_strict(
+        StrictEvalInput {
+            policy: pol,
+            entities: sample_entities(),
+            request: req_deny,
+            schema: strict_context_schema(),
+        },
+        true,
+    )
+    assert out_deny.exit_code == 3
+    let j_deny = parse_json_line(out_deny.stdout)?
+    assert_envelope(j_deny, false, "eval", 3)
+    assert json_field(j_deny, "decision") == .Some(.Str { value: "Deny" })
+}
+
+test "cli eval --schema --strict: closed entity shapes, wrong types, invalid parents, and action applicability" {
+    let pol = "permit (principal, action, resource);"
+    let valid_req = """
+        {
+            "principal": {"type": "User", "id": "alice"},
+            "action": {"type": "Action", "id": "view"},
+            "resource": {"type": "Doc", "id": "pub"},
+            "context": {"env": "prod"}
+        }
+    """
+
+    // 1. Extra undeclared entity attribute (closed shape violation)
+    let ent_extra = """
+        [
+            {"uid": {"type": "User", "id": "alice"}, "attrs": {"role": "admin", "extra": 1}, "parents": []},
+            {"uid": {"type": "Doc", "id": "pub"}, "attrs": {"owner": {"type": "User", "id": "alice"}, "public": true}, "parents": []}
+        ]
+    """
+    let o_extra = run_eval_str_strict(
+        StrictEvalInput {
+            policy: pol.clone(),
+            entities: ent_extra,
+            request: valid_req.clone(),
+            schema: strict_context_schema(),
+        },
+        true,
+    )
+    assert o_extra.exit_code == 1
+    let j_extra = parse_json_line(o_extra.stdout)?
+    assert json_field(j_extra, "decision").is_none()
+    let .Some(err_extra) = json_field(j_extra, "error") else { assert false }
+    assert json_field(err_extra, "kind") == .Some(.Str { value: "ValidationError" })
+    let .Some(.List { items: f_extra }) = json_field(err_extra, "findings") else { assert false }
+    assert json_field(f_extra.get(0), "code") == .Some(.Str { value: "UnexpectedEntityAttr" })
+    assert json_field(f_extra.get(0), "target") == .Some(.Str { value: "entities" })
+
+    // 2. Missing required entity attribute + invalid parent type
+    let ent_missing = """
+        [
+            {"uid": {"type": "User", "id": "alice"}, "attrs": {}, "parents": [{"type": "Doc", "id": "pub"}]}
+        ]
+    """
+    let o_missing = run_eval_str_strict(
+        StrictEvalInput {
+            policy: pol.clone(),
+            entities: ent_missing,
+            request: valid_req,
+            schema: strict_context_schema(),
+        },
+        true,
+    )
+    assert o_missing.exit_code == 1
+    let j_missing = parse_json_line(o_missing.stdout)?
+    let .Some(err_missing) = json_field(j_missing, "error") else { assert false }
+    let .Some(.List { items: f_missing }) = json_field(err_missing, "findings") else { assert false }
+    assert f_missing.len() == 2
+
+    // 3. Wrong context field type (`env: 123` instead of String) + unexpected context field
+    let req_bad_ctx = """
+        {
+            "principal": {"type": "User", "id": "alice"},
+            "action": {"type": "Action", "id": "view"},
+            "resource": {"type": "Doc", "id": "pub"},
+            "context": {"env": 123, "extra": true}
+        }
+    """
+    let o_ctx = run_eval_str_strict(
+        StrictEvalInput {
+            policy: pol.clone(),
+            entities: sample_entities(),
+            request: req_bad_ctx,
+            schema: strict_context_schema(),
+        },
+        true,
+    )
+    assert o_ctx.exit_code == 1
+    let j_ctx = parse_json_line(o_ctx.stdout)?
+    assert json_field(j_ctx, "decision").is_none()
+    let .Some(err_ctx) = json_field(j_ctx, "error") else { assert false }
+    assert json_field(err_ctx, "kind") == .Some(.Str { value: "ValidationError" })
+    let .Some(.List { items: f_ctx }) = json_field(err_ctx, "findings") else { assert false }
+    assert f_ctx.len() == 2
+
+    // 4. Action applicability: wrong principal type (`Doc` instead of `User`) and wrong resource type (`User` instead of `Doc`)
+    let req_bad_app = """
+        {
+            "principal": {"type": "Doc", "id": "pub"},
+            "action": {"type": "Action", "id": "view"},
+            "resource": {"type": "User", "id": "alice"},
+            "context": {"env": "prod"}
+        }
+    """
+    let o_app = run_eval_str_strict(
+        StrictEvalInput {
+            policy: pol.clone(),
+            entities: sample_entities(),
+            request: req_bad_app,
+            schema: strict_context_schema(),
+        },
+        true,
+    )
+    assert o_app.exit_code == 1
+    let j_app = parse_json_line(o_app.stdout)?
+    let .Some(err_app) = json_field(j_app, "error") else { assert false }
+    let .Some(.List { items: f_app }) = json_field(err_app, "findings") else { assert false }
+    assert f_app.len() == 2
+    assert json_field(f_app.get(0), "code") == .Some(.Str { value: "IncompatiblePrincipalType" })
+    assert json_field(f_app.get(1), "code") == .Some(.Str { value: "IncompatibleResourceType" })
+
+    // 5. Unknown action
+    let req_unk_act = """
+        {
+            "principal": {"type": "User", "id": "alice"},
+            "action": {"type": "Action", "id": "unknown"},
+            "resource": {"type": "Doc", "id": "pub"},
+            "context": {}
+        }
+    """
+    let o_unk = run_eval_str_strict(
+        StrictEvalInput {
+            policy: pol,
+            entities: sample_entities(),
+            request: req_unk_act,
+            schema: strict_context_schema(),
+        },
+        true,
+    )
+    assert o_unk.exit_code == 1
+    let j_unk = parse_json_line(o_unk.stdout)?
+    let .Some(err_unk) = json_field(j_unk, "error") else { assert false }
+    let .Some(.List { items: f_unk }) = json_field(err_unk, "findings") else { assert false }
+    assert json_field(f_unk.get(0), "code") == .Some(.Str { value: "UnknownAction" })
+}
+
+test "cli dispatch: eval --strict flag parsing (requires --schema -> exit 2, works with --schema -> exit 1 / 0)" {
+    let files: Map<str, str> = Map.new()
+    files.insert("p.cedar", "permit (principal is User, action == Action::\"view\", resource is Doc) when { context.env == \"prod\" };")
+    files.insert("e.json", sample_entities())
+    files.insert("s.cedarschema", strict_context_schema())
+    files.insert("r_bad.json", "{\"principal\":{\"type\":\"User\",\"id\":\"alice\"},\"action\":{\"type\":\"Action\",\"id\":\"view\"},\"resource\":{\"type\":\"Doc\",\"id\":\"pub\"},\"context\":{}}")
+    files.insert("r_ok.json", "{\"principal\":{\"type\":\"User\",\"id\":\"alice\"},\"action\":{\"type\":\"Action\",\"id\":\"view\"},\"resource\":{\"type\":\"Doc\",\"id\":\"pub\"},\"context\":{\"env\":\"prod\"}}")
+
+    // --strict without --schema -> UsageError (exit 2)
+    let o_no_schema = dispatch_in_memory(
+        ["eval", "p.cedar", "--entities", "e.json", "--request", "r_ok.json", "--strict", "--json"],
+        files,
+        "",
+    )
+    assert o_no_schema.exit_code == 2
+    let j_ns = parse_json_line(o_no_schema.stdout)?
+    assert_envelope(j_ns, false, "eval", 2)
+    let .Some(err_ns) = json_field(j_ns, "error") else { assert false }
+    assert json_field(err_ns, "kind") == .Some(.Str { value: "UsageError" })
+
+    // --schema + --strict with missing required context field -> ValidationError (exit 1)
+    let o_bad = dispatch_in_memory(
+        ["--json", "eval", "p.cedar", "--entities", "e.json", "--request", "r_bad.json", "--schema", "s.cedarschema", "--strict"],
+        files,
+        "",
+    )
+    assert o_bad.exit_code == 1
+    let j_bad = parse_json_line(o_bad.stdout)?
+    assert_envelope(j_bad, false, "eval", 1)
+    assert json_field(j_bad, "decision").is_none()
+    let .Some(err_bad) = json_field(j_bad, "error") else { assert false }
+    assert json_field(err_bad, "kind") == .Some(.Str { value: "ValidationError" })
+
+    // --schema + --strict with valid request -> Allow (exit 0)
+    let o_ok = dispatch_in_memory(
+        ["eval", "p.cedar", "--entities", "e.json", "--request", "r_ok.json", "--schema", "s.cedarschema", "--strict", "--json"],
+        files,
+        "",
+    )
+    assert o_ok.exit_code == 0
+    let j_ok = parse_json_line(o_ok.stdout)?
+    assert_envelope(j_ok, true, "eval", 0)
+    assert json_field(j_ok, "decision") == .Some(.Str { value: "Allow" })
+}

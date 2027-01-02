@@ -1,0 +1,350 @@
+namespace cedar
+
+priv fn vldt_has_code(findings: Vec<ValidationFinding>, code: ValidationCode) -> bool {
+    for i in 0..findings.len() {
+        if findings[i].code == code {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vldt_schema() -> str {
+    """
+    namespace App {
+        type Meta = {
+            region: String,
+            ip?: ipaddr,
+        };
+
+        entity Role enum ["admin", "viewer"];
+        entity Group;
+        entity User in [Group] = {
+            name: String,
+            level?: Long,
+            role?: Role,
+        };
+        entity Doc = {
+            owner: User,
+            public: Bool,
+            reviewers: Set<User>,
+            meta: Meta,
+        } tags String;
+
+        action "All";
+        action "view" in ["All"] appliesTo {
+            principal: [User],
+            resource: [Doc],
+            context: {
+                env: String,
+                retries?: Long,
+                meta?: Meta,
+            },
+        };
+        action "edit" in ["All"] appliesTo {
+            principal: [User],
+            resource: [Doc],
+        };
+    }
+    """
+}
+
+priv fn vldt_valid_entities() -> str {
+    """
+    [
+      {
+        "uid": {"type": "App::Group", "id": "eng"},
+        "attrs": {},
+        "parents": []
+      },
+      {
+        "uid": {"type": "App::User", "id": "alice"},
+        "attrs": {"name": "Alice", "role": {"type": "App::Role", "id": "admin"}},
+        "parents": [{"type": "App::Group", "id": "eng"}]
+      },
+      {
+        "uid": {"type": "App::Doc", "id": "d1"},
+        "attrs": {
+          "owner": {"type": "App::User", "id": "alice"},
+          "public": true,
+          "reviewers": [{"type": "App::User", "id": "alice"}],
+          "meta": {"region": "us-east", "ip": "10.0.0.1"}
+        },
+        "parents": [],
+        "tags": {"tier": "gold"}
+      }
+    ]
+    """
+}
+
+priv fn vldt_valid_request() -> str {
+    """
+    {
+      "principal": {"type": "App::User", "id": "alice"},
+      "action": {"type": "App::Action", "id": "view"},
+      "resource": {"type": "App::Doc", "id": "d1"},
+      "context": {
+        "env": "prod",
+        "meta": {"region": "us-east", "ip": "10.0.0.2"}
+      }
+    }
+    """
+}
+
+test "validate_eval_json accepts valid namespaced entities and request with implicit refs and extensions" {
+    let schema = parse_schema(vldt_schema())?
+    let outcome = validate_eval_json(vldt_valid_entities(), vldt_valid_request(), schema)?
+    assert outcome is .Valid { .. }
+}
+
+test "validate_eval_json rejects missing required string context field (omitted key and omitted context object)" {
+    let schema = parse_schema(vldt_schema())?
+
+    // Empty context object `{}` omits required `env: String`
+    let req_empty_ctx = """
+    {
+      "principal": {"type": "App::User", "id": "alice"},
+      "action": {"type": "App::Action", "id": "view"},
+      "resource": {"type": "App::Doc", "id": "d1"},
+      "context": {}
+    }
+    """
+    let out1 = validate_eval_json(vldt_valid_entities(), req_empty_ctx, schema)?
+    let .Invalid(f1) = out1 else {
+        assert false
+        return
+    }
+    assert vldt_has_code(f1, .MissingRequiredContextAttr)
+    assert f1[0].target == .Request
+    assert f1[0].path == "context.env"
+
+    // Request omitting `"context"` altogether also fails when a context field is required
+    let req_no_ctx = """
+    {
+      "principal": {"type": "App::User", "id": "alice"},
+      "action": {"type": "App::Action", "id": "view"},
+      "resource": {"type": "App::Doc", "id": "d1"}
+    }
+    """
+    let out2 = validate_eval_json(vldt_valid_entities(), req_no_ctx, schema)?
+    let .Invalid(f2) = out2 else {
+        assert false
+        return
+    }
+    assert vldt_has_code(f2, .MissingRequiredContextAttr)
+    assert f2[0].path == "context.env"
+}
+
+test "validate_eval_json rejects unexpected context fields, wrong context types, and nested record violations" {
+    let schema = parse_schema(vldt_schema())?
+
+    let req_bad = """
+    {
+      "principal": {"type": "App::User", "id": "alice"},
+      "action": {"type": "App::Action", "id": "view"},
+      "resource": {"type": "App::Doc", "id": "d1"},
+      "context": {
+        "env": 42,
+        "extra_flag": true,
+        "meta": {"ip": "not-an-ip", "bogus": "x"}
+      }
+    }
+    """
+    let out = validate_eval_json(vldt_valid_entities(), req_bad, schema)?
+    let .Invalid(findings) = out else {
+        assert false
+        return
+    }
+    assert vldt_has_code(findings, .TypeMismatch)
+    assert vldt_has_code(findings, .UnexpectedContextAttr)
+    assert vldt_has_code(findings, .MissingRequiredRecordAttr)
+    assert vldt_has_code(findings, .UnexpectedRecordAttr)
+
+    // Action without context declaration has closed empty context `{}`
+    let req_edit_extra = """
+    {
+      "principal": {"type": "App::User", "id": "alice"},
+      "action": {"type": "App::Action", "id": "edit"},
+      "resource": {"type": "App::Doc", "id": "d1"},
+      "context": {"unexpected": "value"}
+    }
+    """
+    let out_edit = validate_eval_json(vldt_valid_entities(), req_edit_extra, schema)?
+    let .Invalid(f_edit) = out_edit else {
+        assert false
+        return
+    }
+    assert vldt_has_code(f_edit, .UnexpectedContextAttr)
+}
+
+test "validate_eval_json enforces closed entity shapes, types, parents, tags, and enum IDs" {
+    let schema = parse_schema(vldt_schema())?
+
+    let bad_entities = """
+    [
+      {
+        "uid": {"type": "App::User", "id": "u_missing_and_extra"},
+        "attrs": {"extra": "nope", "role": {"type": "App::Role", "id": "superroot"}},
+        "parents": [{"type": "App::Doc", "id": "d1"}],
+        "tags": {"k": "v"}
+      },
+      {
+        "uid": {"type": "App::Doc", "id": "d_bad_types"},
+        "attrs": {
+          "owner": {"type": "App::Group", "id": "eng"},
+          "public": "yes",
+          "reviewers": [{"type": "App::Doc", "id": "d1"}],
+          "meta": {"region": 99}
+        },
+        "parents": [],
+        "tags": {"tier": 123}
+      },
+      {
+        "uid": {"type": "App::Ghost", "id": "g1"},
+        "attrs": {},
+        "parents": []
+      }
+    ]
+    """
+    let out = validate_eval_json(bad_entities, vldt_valid_request(), schema)?
+    let .Invalid(findings) = out else {
+        assert false
+        return
+    }
+    assert vldt_has_code(findings, .MissingRequiredEntityAttr)
+    assert vldt_has_code(findings, .UnexpectedEntityAttr)
+    assert vldt_has_code(findings, .InvalidEnumEntityId)
+    assert vldt_has_code(findings, .InvalidParentType)
+    assert vldt_has_code(findings, .UnexpectedEntityTag)
+    assert vldt_has_code(findings, .TypeMismatch)
+    assert vldt_has_code(findings, .UnknownEntityType)
+}
+
+test "validate_eval_json enforces action existence, action applicability, and principal/resource types" {
+    let schema = parse_schema(vldt_schema())?
+
+    // 1. Unknown action
+    let req_unknown_act = """
+    {
+      "principal": {"type": "App::User", "id": "alice"},
+      "action": {"type": "App::Action", "id": "delete"},
+      "resource": {"type": "App::Doc", "id": "d1"},
+      "context": {}
+    }
+    """
+    let out1 = validate_eval_json(vldt_valid_entities(), req_unknown_act, schema)?
+    let .Invalid(f1) = out1 else { assert false; return }
+    assert vldt_has_code(f1, .UnknownAction)
+
+    // 2. Action group with no `appliesTo`
+    let req_group_act = """
+    {
+      "principal": {"type": "App::User", "id": "alice"},
+      "action": {"type": "App::Action", "id": "All"},
+      "resource": {"type": "App::Doc", "id": "d1"},
+      "context": {}
+    }
+    """
+    let out2 = validate_eval_json(vldt_valid_entities(), req_group_act, schema)?
+    let .Invalid(f2) = out2 else { assert false; return }
+    assert vldt_has_code(f2, .ActionNotApplicable)
+
+    // 3. Incompatible principal type (`App::Doc` instead of `App::User`)
+    let req_bad_prin = """
+    {
+      "principal": {"type": "App::Doc", "id": "d1"},
+      "action": {"type": "App::Action", "id": "view"},
+      "resource": {"type": "App::Doc", "id": "d1"},
+      "context": {"env": "prod"}
+    }
+    """
+    let out3 = validate_eval_json(vldt_valid_entities(), req_bad_prin, schema)?
+    let .Invalid(f3) = out3 else { assert false; return }
+    assert vldt_has_code(f3, .IncompatiblePrincipalType)
+
+    // 4. Incompatible resource type (`App::User` instead of `App::Doc`)
+    let req_bad_res = """
+    {
+      "principal": {"type": "App::User", "id": "alice"},
+      "action": {"type": "App::Action", "id": "view"},
+      "resource": {"type": "App::User", "id": "alice"},
+      "context": {"env": "prod"}
+    }
+    """
+    let out4 = validate_eval_json(vldt_valid_entities(), req_bad_res, schema)?
+    let .Invalid(f4) = out4 else { assert false; return }
+    assert vldt_has_code(f4, .IncompatibleResourceType)
+}
+
+test "validate_entities rejects unknown action entities, action attributes, and bogus action parents" {
+    let schema = parse_schema(vldt_schema())?
+
+    let bad_action_entities = """
+    [
+      {
+        "uid": {"type": "App::Action", "id": "nonexistent"},
+        "attrs": {},
+        "parents": []
+      },
+      {
+        "uid": {"type": "App::Action", "id": "view"},
+        "attrs": {"x": 1},
+        "parents": [{"type": "App::User", "id": "alice"}]
+      }
+    ]
+    """
+    let out = validate_eval_json(bad_action_entities, vldt_valid_request(), schema)?
+    let .Invalid(findings) = out else {
+        assert false
+        return
+    }
+    assert vldt_has_code(findings, .UnknownAction)
+    assert vldt_has_code(findings, .UnexpectedEntityAttr)
+    assert vldt_has_code(findings, .InvalidParentType)
+}
+
+test "validate_eval_json validates datetime/duration extensions and chained common type aliases" {
+    let schema = parse_schema(
+        """
+        type BaseCtx = {
+            at: datetime,
+            ttl: duration,
+        };
+        type AliasCtx = BaseCtx;
+        entity User;
+        entity Doc;
+        action "open" appliesTo {
+            principal: [User],
+            resource: [Doc],
+            context: AliasCtx,
+        };
+        """,
+    )?
+
+    let ok_req = """
+    {
+      "principal": {"type": "User", "id": "alice"},
+      "action": {"type": "Action", "id": "open"},
+      "resource": {"type": "Doc", "id": "d1"},
+      "context": {"at": "2026-01-01T00:00:00Z", "ttl": "1h"}
+    }
+    """
+    let ok_out = validate_eval_json("[]", ok_req, schema)?
+    assert ok_out is .Valid { .. }
+
+    let bad_req = """
+    {
+      "principal": {"type": "User", "id": "alice"},
+      "action": {"type": "Action", "id": "open"},
+      "resource": {"type": "Doc", "id": "d1"},
+      "context": {"at": "not-a-datetime"}
+    }
+    """
+    let bad_out = validate_eval_json("[]", bad_req, schema)?
+    let .Invalid(findings) = bad_out else {
+        assert false
+        return
+    }
+    assert vldt_has_code(findings, .MissingRequiredContextAttr)
+    assert vldt_has_code(findings, .TypeMismatch)
+}

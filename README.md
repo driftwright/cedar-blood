@@ -68,7 +68,7 @@ See [`docs/agent-guide.md#2-mcp-server-integration-cedar-mcp`](docs/agent-guide.
 | Command | Synopsis | Key `--json` Fields |
 | --- | --- | --- |
 | `check` | `cedar-cli check <file.cedar \| -> [--schema <file.cedarschema>] [--json]` | `policy_count`, `schema_validated`, `error_count`, `warning_count`, `findings[]` (`severity`, `code`, `policy_index`, `line`, `col`, `start`, `end`, `message`, `fix_hint`) |
-| `eval` | `cedar-cli eval <file.cedar \| -> --entities <e.json> --request <r.json> [--schema <s.cedarschema>] [--links <links.json>] [--explain \| --json]` | `decision` (`"Allow"`\|`"Deny"`), `determining_policies`, `errors[]`, `traces[]` |
+| `eval` | `cedar-cli eval <file.cedar \| -> --entities <e.json> --request <r.json> [--schema <s.cedarschema>] [--strict] [--links <links.json>] [--explain \| --json]` | `decision` (`"Allow"`\|`"Deny"`), `determining_policies`, `errors[]`, `traces[]` (or `error.kind == "ValidationError"` + `error.findings[]` on `--strict` failure) |
 | `diff` | `cedar-cli diff <old.cedar> <new.cedar> --entities <e.json> --action <Uid> [--action ...] [--json]` | `status` (`"equivalent"`\|`"more_restrictive"`\|`"regression"`\|`"changed"`), `total_checked`, `unchanged_allow`, `unchanged_deny`, `newly_allowed_count`, `newly_denied_count`, `newly_allowed[]`, `newly_denied[]` |
 | `partial` | `cedar-cli partial <file.cedar \| -> --entities <e.json> [--principal <Uid>] [--action <Uid>] [--resource <Uid>] [--json]` | `decision` (`"Allow"`\|`"Deny"`\|`"Residual"`), `satisfied_permits`, `satisfied_forbids`, `residual_count`, `residual_cedar`, `errors[]` |
 | `verify` | `cedar-cli verify <file.cedar \| -> --entities <e.json> --action <Uid> [--action ...] (--never-allow \| --must-allow) [--principal-type <Path>] [--principal <Uid>] [--resource-type <Path>] [--resource <Uid>] [--json]` | `property` (`"never_allow"`\|`"must_allow"`), `verdict` (`"Proved"`\|`"Violated"`), `checked`, `counterexample`, `determining_policies` |
@@ -76,13 +76,17 @@ See [`docs/agent-guide.md#2-mcp-server-integration-cedar-mcp`](docs/agent-guide.
 | `schema` | `cedar-cli schema <file.cedarschema \| -> [--json]` | `namespaces`, `entity_types`, `actions`, `common_types` |
 | `ast` | `cedar-cli ast <file.cedar \| -> [--json]` | `policy_count`, `ast` |
 
+**`eval --schema` vs `eval --schema --strict`:**
+- `--schema <s.cedarschema>` alone performs **schema-guided JSON decoding** (coercing implicit entity UIDs and extension strings like `ipaddr`/`decimal`/`datetime`/`duration`) and injects schema-declared action hierarchies; it does not reject missing or extra attributes before evaluation.
+- Adding `--strict` (requires `--schema`) validates **required context fields, closed entity/record/context shapes, recursive attribute/tag types, entity `memberOf` parent types, `enum` entity IDs, and action `appliesTo` applicability** before evaluation. Validation failures return exit code `1` with a structured `ValidationError` (`error.findings[]`) and no `decision` field, distinct from `Allow` (`0`) and `Deny` (`3`).
+
 **Deterministic Exit Codes** (in `--json` mode, `ok` is always `exit_code == 0`):
 
 | Exit Code | Meaning | Triggered By |
 | --- | --- | --- |
 | `0` | Success | `check` (0 errors), `eval` (`Allow`), `diff` (`newly_allowed_count == 0`), `partial`, `verify` (`Proved`), `fmt` (formatted or `--check` clean), `schema`, `ast`, `--help` |
-| `1` | Input / validation error | Parse error, schema error, `check` (`error_count > 0`), invalid JSON input, file I/O or UTF-8 error |
-| `2` | Invalid CLI usage | Unknown command/flag, missing required args, invalid EntityUid/Path arg, missing or conflicting `--never-allow`/`--must-allow` |
+| `1` | Input / validation error | Parse error, schema error, `eval --schema --strict` validation error (`ValidationError`), `check` (`error_count > 0`), invalid JSON input, file I/O or UTF-8 error |
+| `2` | Invalid CLI usage | Unknown command/flag, missing required args, `--strict` without `--schema`, invalid EntityUid/Path arg, missing or conflicting `--never-allow`/`--must-allow` |
 | `3` | Authorization `DENY` | `eval` returns `Deny` |
 | `4` | Policy gate failure | `diff` detects privilege escalation (`newly_allowed_count > 0`), `verify` returns `Violated`, or `fmt --check` finds unformatted input (`changed == true`) |
 

@@ -24,8 +24,8 @@ Every package declares its exact OS capabilities in `package.blood`, enforced st
 
 | Package | Path | Capabilities (`caps`) | Role & Trust Boundary |
 | --- | --- | --- | --- |
-| `cedar` | `pkg/cedar` | `[]` | Pure-Blood Cedar 4.x core: lexer, parser, AST, formatter, evaluator, `ipaddr`/`decimal`/`datetime`/`duration` extensions, entity `tags` (`hasTag`/`getTag`), template linking, schema-guided JSON loader, `.cedarschema` & Cedar 4.x JSON schema (`.cedarschema.json`) parser/validator/linter, partial evaluator, finite-domain analyzer. Zero FFI, zero `unsafe`, zero external deps. |
-| `cedar.wasm` | `apps/cedar-wasm` | `[]` | Freestanding `wasm32-unknown-unknown` `cdylib` with **zero host imports** (**115.1 KiB gzipped** / **324.9 KiB raw** with `--opt z --lto full`), live at [driftwright.github.io/cedar-blood](https://driftwright.github.io/cedar-blood/). |
+| `cedar` | `pkg/cedar` | `[]` | Pure-Blood Cedar 4.x core: lexer, parser (human `.cedar` + JSON EST policy format), AST, formatter, evaluator, `ipaddr`/`decimal`/`datetime`/`duration` extensions, entity `tags` (`hasTag`/`getTag`), template linking, schema-guided JSON loader, `.cedarschema` & Cedar 4.x JSON schema (`.cedarschema.json`) parser/validator/linter, partial evaluator, finite-domain analyzer. Zero FFI, zero `unsafe`, zero external deps. |
+| `cedar.wasm` | `apps/cedar-wasm` | `[]` | Freestanding `wasm32-unknown-unknown` `cdylib` with **zero host imports** (**142.0 KiB gzipped** / **417.9 KiB raw** with `--opt z --lto full`), live at [driftwright.github.io/cedar-blood](https://driftwright.github.io/cedar-blood/). |
 | `cedar.ffi` | `pkg/cedar-ffi` | `[]` | Native C-ABI shared library (`.dll` / `.so` / `.dylib`) + auto-generated C11 header (`cedar_ffi.h`). |
 | `cedar.mcp` | `apps/cedar-mcp` | `[.Stdio]` | Stdio JSON-RPC 2.0 MCP server (`cedar-blood-mcp`). Cannot access filesystem, network, or env vars. |
 | `cedar.cli` | `apps/cedar-cli` | `[.Fs, .Env, .Stdio]` | Agent-first native CLI with universal `--json`, stdin (`-`), `fix_hint` diagnostics, and deterministic exit codes `0`–`4`. |
@@ -96,10 +96,10 @@ See [`docs/agent-guide.md#2-mcp-server-integration-cedar-mcp`](docs/agent-guide.
 Add directly to any Blood project:
 
 ```sh
-blood pkg add github:driftwright/cedar-blood@v0.2.0 --path pkg/cedar
+blood pkg add github:driftwright/cedar-blood@v0.3.0 --path pkg/cedar
 ```
 
-Import `Dep { name: "cedar", caps: [] }` in any Blood package for zero-capability parsing (`parse_policy_set`, `parse_schema` — auto-detecting `.cedarschema` and `.cedarschema.json`, plus `parse_schema_json`), formatting (`format_policy_set`), linting/validation (`lint_policies`, `validate_policies`, `validate_entities`, `validate_request`, `validate_eval_json`), evaluation (`authorize`, `format_response_json`, `format_response_explain`), template linking (`link_policy_set`), partial evaluation (`partial_authorize`), and formal analysis (`verify_never_allow`, `verify_must_allow`, `find_shadowed_permits`, `diff_policy_sets`).
+Import `Dep { name: "cedar", caps: [] }` in any Blood package for zero-capability parsing (`parse_policy_set` — auto-detecting `.cedar` and Cedar 4.x JSON EST policies, plus `parse_policy_json` / `parse_policy_set_json`; `parse_schema` — auto-detecting `.cedarschema` and `.cedarschema.json`, plus `parse_schema_json`), formatting (`format_policy_set`, `format_policy_json`, `format_policy_set_json`), linting/validation (`lint_policies`, `validate_policies`, `validate_entities`, `validate_request`, `validate_eval_json`), evaluation (`authorize`, `format_response_json`, `format_response_explain`), template linking (`link_policy_set`), partial evaluation (`partial_authorize`), and formal analysis (`verify_never_allow`, `verify_must_allow`, `find_shadowed_permits`, `diff_policy_sets`).
 
 ### 4. `cedar.wasm` — Freestanding WebAssembly (`caps: []`)
 
@@ -121,7 +121,7 @@ Compiles to a standalone `.dll` / `.so` / `.dylib` with auto-generated C11 heade
 
 | Symbol | Purpose |
 | --- | --- |
-| `cedar_ffi_version(out, out_len)` | Library version string (`cedar-blood 0.2.0`) |
+| `cedar_ffi_version(out, out_len)` | Library version string (`cedar-blood 0.3.0`) |
 | `cedar_ffi_fmt(src, src_len, out, out_len)` | Canonical Cedar formatting |
 | `cedar_ffi_check(pol, pol_len, schema, schema_len, out, out_len)` | Linting + optional schema validation (`(NULL, 0)` for lint-only; accepts `.cedarschema` or `.cedarschema.json`) |
 | `cedar_ffi_eval_explain(pol, ..., entities, ..., req, ..., out, out_len)` | Human-readable decision + per-policy trace |

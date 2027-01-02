@@ -2,7 +2,7 @@
 /// schema validation, AST inspection, and request evaluation.
 Package {
     name: "cedar.wasm"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "."
     deps: [
         Dep { name: "cedar", caps: [] }

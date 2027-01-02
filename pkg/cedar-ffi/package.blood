@@ -3,7 +3,7 @@
 /// capabilities (`caps: []`) and an auto-generated C11 header (`--emit-header`).
 Package {
     name: "cedar.ffi"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "."
     deps: [
         Dep { name: "cedar", caps: [] }

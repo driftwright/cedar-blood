@@ -92,7 +92,7 @@ extern int32_t blood_cdylib_last_trap(void);
 
 | Symbol | Description |
 |---|---|
-| `cedar_ffi_version(out)` | Writes the library version string (e.g. `cedar-blood 0.2.0`) to `out`. |
+| `cedar_ffi_version(out)` | Writes the library version string (e.g. `cedar-blood 0.3.0`) to `out`. |
 | `cedar_ffi_fmt(src, out)` | Parses and formats a Cedar policy set into canonical Cedar syntax. |
 | `cedar_ffi_check(pol, schema, out)` | Parses, lints, and (when `schema_len > 0` and non-blank) validates policies against a `.cedarschema`. Pass `(NULL, 0)` for `schema` to run lint-only mode. |
 | `cedar_ffi_eval_explain(pol, entities, request, out)` | Evaluates a Cedar request JSON against policies and entities JSON, returning a human-readable decision, determining policies, advice, errors, and per-policy trace. |
@@ -192,7 +192,7 @@ def decode(rc: int) -> tuple[bool, str]:
 
 # 1. Version
 ok, version = decode(lib.cedar_ffi_version(buf, len(buf)))
-print("Version:", version)  # cedar-blood 0.2.0
+print("Version:", version)  # cedar-blood 0.3.0
 
 # Load example inputs
 ex = pathlib.Path("examples")

@@ -167,7 +167,7 @@ Send one compact JSON-RPC 2.0 object per newline on `stdin`; read one JSON-RPC 2
 
 **Response:**
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"cedar-blood-mcp","version":"0.2.0"}}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"cedar-blood-mcp","version":"0.3.0"}}}
 ```
 
 **Notification (produces no response line):**

@@ -78,7 +78,7 @@ Every `--json` response emits one compact JSON object on `stdout` with envelope:
 
 ## MCP Server (`cedar-mcp`)
 
-Build: `blood build cedar.mcp.main -o target/cedar-mcp`. Capabilities: `[.Stdio]` only (no filesystem, network, or env). Line-delimited JSON-RPC 2.0 (`protocolVersion`: `"2024-11-05"`, `serverInfo`: `{"name":"cedar-blood-mcp","version":"0.2.0"}`). Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`.
+Build: `blood build cedar.mcp.main -o target/cedar-mcp`. Capabilities: `[.Stdio]` only (no filesystem, network, or env). Line-delimited JSON-RPC 2.0 (`protocolVersion`: `"2024-11-05"`, `serverInfo`: `{"name":"cedar-blood-mcp","version":"0.3.0"}`). Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`.
 
 | Tool | Required args | Optional args | Output (`result.content[0].text`) |
 |---|---|---|---|

@@ -18,7 +18,7 @@ Capability boundaries are enforced statically by the Blood compiler (`toolchain:
 - [workspace.blood](workspace.blood): Blood workspace manifest (toolchain `0.0.30`).
 - [pkg/cedar/package.blood](pkg/cedar/package.blood): Core Cedar library (`cedar`, `caps: []`, zero FFI, zero external deps).
 - [apps/cedar-cli/main.blood](apps/cedar-cli/main.blood): Native CLI (`cedar.cli`, `caps: [.Fs, .Env, .Stdio]`) supporting `check`, `eval`, `diff`, `partial`, `verify`, `fmt`, `schema`, `ast` with `--json` and `-` stdin.
-- [apps/cedar-mcp/main.blood](apps/cedar-mcp/main.blood): Stdio JSON-RPC 2.0 / MCP server (`cedar.mcp`, `caps: [.Stdio]`, `cedar-blood-mcp` `0.2.0`).
+- [apps/cedar-mcp/main.blood](apps/cedar-mcp/main.blood): Stdio JSON-RPC 2.0 / MCP server (`cedar.mcp`, `caps: [.Stdio]`, `cedar-blood-mcp` `0.3.0`).
 - [apps/cedar-wasm/main.blood](apps/cedar-wasm/main.blood): Freestanding `wasm32-unknown-unknown` `cdylib` (`cedar.wasm`, `caps: []`, 0 host imports).
 - [pkg/cedar-ffi/main.blood](pkg/cedar-ffi/main.blood): Native C-ABI shared library (`cedar.ffi`, `caps: []`, `--emit-header`).
 - [web/index.html](web/index.html): Zero-dependency interactive browser playground backed by `web/cedar.wasm`.
@@ -36,7 +36,8 @@ Capability boundaries are enforced statically by the Blood compiler (`toolchain:
 - [pkg/cedar/error.blood](pkg/cedar/error.blood): `Span`, `LineCol`, `ErrorKind`, `ParseError`, `line_col`, `format_error`.
 - [pkg/cedar/lexer.blood](pkg/cedar/lexer.blood): Cedar 4.x lexer (`lex`).
 - [pkg/cedar/ast.blood](pkg/cedar/ast.blood): `PolicySet`, `Policy`, `Expr`, `EntityUid`, `Path`, `PatternElem`, constraints, and operators.
-- [pkg/cedar/parser.blood](pkg/cedar/parser.blood): Recursive-descent parser (`parse_policy_set`, `parse_policy`, `parse_expr`, `decode_string`, `decode_pattern`).
+- [pkg/cedar/parser.blood](pkg/cedar/parser.blood): Recursive-descent parser (`parse_policy_set` auto-detecting `.cedar` and JSON EST policies, `parse_policy`, `parse_expr`, `decode_string`, `decode_pattern`).
+- [pkg/cedar/est.blood](pkg/cedar/est.blood): Cedar 4.x JSON Policy Format (EST) parser and serializer (`parse_policy_json`, `parse_policy_set_json`, `format_policy_json`, `format_policy_set_json`).
 - [pkg/cedar/format.blood](pkg/cedar/format.blood): Canonical idempotent formatter (`format_policy_set`, `format_policy`, `format_expr`).
 - [pkg/cedar/value.blood](pkg/cedar/value.blood): Runtime `Value`, `ValueEntry`, `value_eq`, `value_record_get`, `value_set_from`, polynomial-time `match_like`.
 - [pkg/cedar/entity.blood](pkg/cedar/entity.blood): `Entity`, cycle-safe `EntityStore` (`is_in`, `insert`, `get_view`), `Request`.

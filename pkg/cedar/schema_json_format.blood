@@ -1,0 +1,1747 @@
+namespace cedar
+
+/// Error raised when parsing a Cedar 4.x JSON Schema Format (`.cedarschema.json`) document.
+@derive(Eq, Show)
+pub struct SchemaError {
+    pub span: Span
+    pub message: str
+}
+
+/// Construct a `SchemaError` at `span` with a human-readable message.
+pub fn SchemaError.new(span: Span, msg: str) -> SchemaError {
+    SchemaError { span, message: msg.clone() }
+}
+
+// ============================================================================
+// Private zero-DOM RFC 8259 streaming JSON scanner (`sjf_*`)
+// ============================================================================
+
+@derive(Copy)
+priv struct SjfScanner {
+    priv pos: u64
+    priv depth: u64
+}
+
+@derive(Copy, Eq)
+priv enum SjfTypeRole {
+    Standalone
+    RecordAttr
+}
+
+@derive(Copy, Eq)
+priv enum SjfTypeOrigin {
+    Builtin
+    EntityOnly
+    EntityOrCommon
+    ShorthandCommon
+}
+
+priv struct SjfParsedType {
+    priv ty: SchemaType
+    priv optional: bool
+    priv origin: SjfTypeOrigin
+    priv span: Span
+}
+
+priv struct SjfShorthandRef {
+    priv ns_idx: u64
+    priv target: Path
+    priv raw_name: str
+    priv span: Span
+}
+
+priv struct SjfPendingShape {
+    priv ns_idx: u64
+    priv item_idx: u64
+    priv target: Path
+    priv span: Span
+}
+
+priv struct SjfState {
+    priv pending_entity_shapes: Vec<SjfPendingShape>
+    priv pending_action_contexts: Vec<SjfPendingShape>
+    priv pending_shorthand_types: Vec<SjfShorthandRef>
+}
+
+priv fn sjf_err_at(pos: u64, msg: str) -> SchemaError {
+    SchemaError.new(Span.new(pos, pos), msg)
+}
+
+priv fn sjf_skip_ws(src: str, mut sc: SjfScanner) {
+    let n = src.len()
+    while sc.pos < n {
+        let b = src.byte(sc.pos)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            sc.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn sjf_enter(mut sc: SjfScanner) fails { SchemaError } {
+    if sc.depth >= 128 {
+        fail sjf_err_at(sc.pos, "invalid schema JSON: maximum nesting depth exceeded")
+    }
+    sc.depth += 1
+}
+
+priv fn sjf_expect_byte(src: str, mut sc: SjfScanner, want: u8, err: str) fails { SchemaError } {
+    sjf_skip_ws(src, mut sc)
+    if sc.pos >= src.len() || src.byte(sc.pos) != want {
+        fail sjf_err_at(sc.pos, err)
+    }
+    sc.pos += 1
+}
+
+priv fn sjf_expect_eof(src: str, mut sc: SjfScanner) fails { SchemaError } {
+    sjf_skip_ws(src, mut sc)
+    if sc.pos != src.len() {
+        fail sjf_err_at(sc.pos, "invalid schema JSON: trailing characters after root object")
+    }
+}
+
+priv fn sjf_matches_lit(src: str, pos: u64, lit: str) -> bool {
+    let l = lit.len()
+    if pos + l > src.len() {
+        return false
+    }
+    for i in 0..l {
+        if src.byte(pos + i) != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sjf_hex4(src: str, mut sc: SjfScanner) -> u32 fails { SchemaError } {
+    if sc.pos + 4 > src.len() {
+        fail sjf_err_at(sc.pos, "invalid schema JSON: incomplete `\\u` escape")
+    }
+    let val: u32 = 0
+    for _ in 0..4 {
+        let b = src.byte(sc.pos)
+        sc.pos += 1
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u32()
+        } else {
+            fail sjf_err_at(sc.pos - 1, "invalid schema JSON: invalid hex digit in `\\u` escape")
+        }
+        val = (val << 4) | d
+    }
+    val
+}
+
+priv fn sjf_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7F {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn sjf_read_str(src: str, mut sc: SjfScanner, err_not_str: str) -> str fails { SchemaError } {
+    sjf_skip_ws(src, mut sc)
+    let n = src.len()
+    if sc.pos >= n || src.byte(sc.pos) != '"' {
+        fail sjf_err_at(sc.pos, err_not_str)
+    }
+    let str_start = sc.pos
+    sc.pos += 1
+    let start = sc.pos
+
+    // Fast path: unescaped JSON string
+    while sc.pos < n {
+        let b = src.byte(sc.pos)
+        if b == '"' {
+            let slice: view str = src[start..sc.pos]
+            sc.pos += 1
+            return slice.to_owned()
+        }
+        if b == '\\' {
+            break
+        }
+        if b < 0x20 {
+            fail sjf_err_at(sc.pos, "invalid schema JSON: unescaped control character in string")
+        }
+        sc.pos += 1
+    }
+
+    if sc.pos >= n {
+        fail SchemaError.new(Span.new(str_start, n), "invalid schema JSON: unterminated string")
+    }
+
+    // Slow path: decode JSON escapes
+    let out = std.bytes.Bytes.with_capacity((sc.pos - start) + 16)
+    if sc.pos > start {
+        let prefix: view str = src[start..sc.pos]
+        out.push_str(prefix)
+    }
+
+    while sc.pos < n {
+        let b = src.byte(sc.pos)
+        if b == '"' {
+            sc.pos += 1
+            return out.to_str() catch {
+                std.Malformed { .. } => fail SchemaError.new(Span.new(str_start, sc.pos), "invalid schema JSON: invalid UTF-8 in string")
+            }
+        }
+        if b < 0x20 {
+            fail sjf_err_at(sc.pos, "invalid schema JSON: unescaped control character in string")
+        }
+        if b != '\\' {
+            out.push_byte(b)
+            sc.pos += 1
+            continue
+        }
+        sc.pos += 1
+        if sc.pos >= n {
+            fail SchemaError.new(Span.new(str_start, n), "invalid schema JSON: unterminated escape in string")
+        }
+        let esc = src.byte(sc.pos)
+        sc.pos += 1
+        match esc {
+            '"' => out.push_byte('"')
+            '\\' => out.push_byte('\\')
+            '/' => out.push_byte('/')
+            'b' => out.push_byte(8)
+            'f' => out.push_byte(12)
+            'n' => out.push_byte('\n')
+            'r' => out.push_byte('\r')
+            't' => out.push_byte('\t')
+            'u' => {
+                let u1 = sjf_hex4(src, mut sc)?
+                if u1 >= 0xD800 && u1 <= 0xDBFF {
+                    if sc.pos + 2 <= n && src.byte(sc.pos) == '\\' && src.byte(sc.pos + 1) == 'u' {
+                        let saved = sc.pos
+                        sc.pos += 2
+                        let u2 = sjf_hex4(src, mut sc)?
+                        if u2 >= 0xDC00 && u2 <= 0xDFFF {
+                            let cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
+                            sjf_push_utf8(mut out, cp)
+                        } else {
+                            sc.pos = saved
+                            sjf_push_utf8(mut out, 0xFFFD)
+                        }
+                    } else {
+                        sjf_push_utf8(mut out, 0xFFFD)
+                    }
+                } else if u1 >= 0xDC00 && u1 <= 0xDFFF {
+                    sjf_push_utf8(mut out, 0xFFFD)
+                } else {
+                    sjf_push_utf8(mut out, u1)
+                }
+            }
+            _ => fail sjf_err_at(sc.pos - 1, "invalid schema JSON: unknown escape sequence")
+        }
+    }
+    fail SchemaError.new(Span.new(str_start, n), "invalid schema JSON: unterminated string")
+}
+
+priv fn sjf_read_bool(src: str, mut sc: SjfScanner, err_not_bool: str) -> bool fails { SchemaError } {
+    sjf_skip_ws(src, mut sc)
+    if sc.pos < src.len() && sjf_matches_lit(src, sc.pos, "true") {
+        sc.pos += 4
+        return true
+    }
+    if sc.pos < src.len() && sjf_matches_lit(src, sc.pos, "false") {
+        sc.pos += 5
+        return false
+    }
+    fail sjf_err_at(sc.pos, err_not_bool)
+}
+
+priv fn sjf_skip_number(src: str, mut sc: SjfScanner) fails { SchemaError } {
+    let n = src.len()
+    if sc.pos < n && src.byte(sc.pos) == '-' {
+        sc.pos += 1
+    }
+    if sc.pos >= n {
+        fail sjf_err_at(sc.pos, "invalid schema JSON: expected digit in number")
+    }
+    let first = src.byte(sc.pos)
+    if first == '0' {
+        sc.pos += 1
+        if sc.pos < n {
+            let next = src.byte(sc.pos)
+            if next >= '0' && next <= '9' {
+                fail sjf_err_at(sc.pos, "invalid schema JSON: leading zero in number")
+            }
+        }
+    } else if first >= '1' && first <= '9' {
+        sc.pos += 1
+        while sc.pos < n && src.byte(sc.pos) >= '0' && src.byte(sc.pos) <= '9' {
+            sc.pos += 1
+        }
+    } else {
+        fail sjf_err_at(sc.pos, "invalid schema JSON: expected digit in number")
+    }
+    if sc.pos < n && src.byte(sc.pos) == '.' {
+        sc.pos += 1
+        if sc.pos >= n || src.byte(sc.pos) < '0' || src.byte(sc.pos) > '9' {
+            fail sjf_err_at(sc.pos, "invalid schema JSON: expected digit after decimal point")
+        }
+        while sc.pos < n && src.byte(sc.pos) >= '0' && src.byte(sc.pos) <= '9' {
+            sc.pos += 1
+        }
+    }
+    if sc.pos < n && (src.byte(sc.pos) == 'e' || src.byte(sc.pos) == 'E') {
+        sc.pos += 1
+        if sc.pos < n && (src.byte(sc.pos) == '+' || src.byte(sc.pos) == '-') {
+            sc.pos += 1
+        }
+        if sc.pos >= n || src.byte(sc.pos) < '0' || src.byte(sc.pos) > '9' {
+            fail sjf_err_at(sc.pos, "invalid schema JSON: expected digit in exponent")
+        }
+        while sc.pos < n && src.byte(sc.pos) >= '0' && src.byte(sc.pos) <= '9' {
+            sc.pos += 1
+        }
+    }
+}
+
+priv fn sjf_skip_value(src: str, mut sc: SjfScanner) fails { SchemaError } {
+    sjf_skip_ws(src, mut sc)
+    let n = src.len()
+    if sc.pos >= n {
+        fail sjf_err_at(sc.pos, "invalid schema JSON: unexpected end of input")
+    }
+    let c = src.byte(sc.pos)
+    if c == '"' {
+        let _ = sjf_read_str(src, mut sc, "invalid schema JSON: expected string")?
+        return
+    }
+    if c == 't' && sjf_matches_lit(src, sc.pos, "true") {
+        sc.pos += 4
+        return
+    }
+    if c == 'f' && sjf_matches_lit(src, sc.pos, "false") {
+        sc.pos += 5
+        return
+    }
+    if c == 'n' && sjf_matches_lit(src, sc.pos, "null") {
+        sc.pos += 4
+        return
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        sjf_skip_number(src, mut sc)?
+        return
+    }
+    if c == '[' {
+        sc.pos += 1
+        sjf_enter(mut sc)?
+        sjf_skip_ws(src, mut sc)
+        if sc.pos < n && src.byte(sc.pos) != ']' {
+            while true {
+                sjf_skip_value(src, mut sc)?
+                sjf_skip_ws(src, mut sc)
+                if sc.pos < n && src.byte(sc.pos) == ',' {
+                    sc.pos += 1
+                    continue
+                }
+                break
+            }
+        }
+        sjf_expect_byte(src, mut sc, ']', "invalid schema JSON: expected `]` after array")?
+        sc.depth -= 1
+        return
+    }
+    if c == '{' {
+        sc.pos += 1
+        sjf_enter(mut sc)?
+        sjf_skip_ws(src, mut sc)
+        if sc.pos < n && src.byte(sc.pos) != '}' {
+            while true {
+                let _ = sjf_read_str(src, mut sc, "invalid schema JSON: expected string key in object")?
+                sjf_expect_byte(src, mut sc, ':', "invalid schema JSON: expected `:` in object")?
+                sjf_skip_value(src, mut sc)?
+                sjf_skip_ws(src, mut sc)
+                if sc.pos < n && src.byte(sc.pos) == ',' {
+                    sc.pos += 1
+                    continue
+                }
+                break
+            }
+        }
+        sjf_expect_byte(src, mut sc, '}', "invalid schema JSON: expected `}` after object")?
+        sc.depth -= 1
+        return
+    }
+    fail sjf_err_at(sc.pos, "invalid schema JSON: unexpected character in value")
+}
+
+priv fn sjf_skip_object(src: str, mut sc: SjfScanner, err_not_obj: str) fails { SchemaError } {
+    sjf_skip_ws(src, mut sc)
+    if sc.pos >= src.len() || src.byte(sc.pos) != '{' {
+        fail sjf_err_at(sc.pos, err_not_obj)
+    }
+    sjf_skip_value(src, mut sc)?
+}
+
+// ============================================================================
+// Private Cedar identifier, namespace, and type-path helpers (`sjf_*`)
+// ============================================================================
+
+priv fn sjf_is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn sjf_is_ident_cont(c: u8) -> bool {
+    sjf_is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn sjf_is_valid_ident(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    if !sjf_is_ident_start(s.byte(0)) {
+        return false
+    }
+    for i in 1..s.len() {
+        if !sjf_is_ident_cont(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sjf_parse_namespace_key(s: str, span: Span) -> Vec<str> fails { SchemaError } {
+    if s.is_empty() {
+        return []
+    }
+    let parts: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == ':' {
+            if i + 1 >= n || s.byte(i + 1) != ':' {
+                fail SchemaError.new(span, "invalid namespace name `$s` in schema JSON")
+            }
+            let seg: view str = s[start..i]
+            if !sjf_is_valid_ident(seg) {
+                fail SchemaError.new(span, "invalid namespace name `$s` in schema JSON")
+            }
+            parts.push(seg.to_owned())
+            i += 2
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    let last: view str = s[start..n]
+    if !sjf_is_valid_ident(last) {
+        fail SchemaError.new(span, "invalid namespace name `$s` in schema JSON")
+    }
+    parts.push(last.to_owned())
+    if !parts.is_empty() && parts[0] == "__cedar" {
+        fail SchemaError.new(span, "reserved namespace `__cedar` cannot be declared in schema JSON")
+    }
+    parts
+}
+
+priv fn sjf_parse_path(s: str, span: Span, label: str) -> Path fails { SchemaError } {
+    let n = s.len()
+    if n == 0 {
+        fail SchemaError.new(span, "$label cannot be empty")
+    }
+    let namespaces: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == ':' {
+            if i + 1 >= n || s.byte(i + 1) != ':' {
+                fail SchemaError.new(span, "invalid $label `$s`")
+            }
+            let seg: view str = s[start..i]
+            if !sjf_is_valid_ident(seg) {
+                fail SchemaError.new(span, "invalid $label `$s`")
+            }
+            namespaces.push(seg.to_owned())
+            i += 2
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    let last: view str = s[start..n]
+    if !sjf_is_valid_ident(last) {
+        fail SchemaError.new(span, "invalid $label `$s`")
+    }
+    Path {
+        namespaces: move namespaces,
+        basename: last.to_owned(),
+    }
+}
+
+priv fn sjf_qualify_path(move p: Path, current_ns: Vec<str>) -> Path {
+    if p.namespaces.is_empty() && !current_ns.is_empty() {
+        return Path {
+            namespaces: current_ns.clone(),
+            basename: move p.basename,
+        }
+    }
+    p
+}
+
+priv fn sjf_builtin_type_from_cedar(name: str) -> Option<SchemaType> {
+    if name == "String" { return .Some(.String) }
+    if name == "Long" { return .Some(.Long) }
+    if name == "Bool" { return .Some(.Bool) }
+    if name == "ipaddr" { return .Some(.Extension("ipaddr")) }
+    if name == "decimal" { return .Some(.Extension("decimal")) }
+    if name == "datetime" { return .Some(.Extension("datetime")) }
+    if name == "duration" { return .Some(.Extension("duration")) }
+    .None
+}
+
+priv fn sjf_extension_type(raw_name: str, span: Span) -> SchemaType fails { SchemaError } {
+    let p = sjf_parse_path(raw_name, span, "extension type name")?
+    let valid_ns = p.namespaces.is_empty() || (p.namespaces.len() == 1 && p.namespaces[0] == "__cedar")
+    if valid_ns {
+        if p.basename == "ipaddr" { return .Extension("ipaddr") }
+        if p.basename == "decimal" { return .Extension("decimal") }
+        if p.basename == "datetime" { return .Extension("datetime") }
+        if p.basename == "duration" { return .Extension("duration") }
+    }
+    fail SchemaError.new(span, "unknown Cedar extension type `$raw_name`")
+}
+
+priv fn sjf_format_path(p: Path) -> str {
+    if p.namespaces.is_empty() {
+        return p.basename.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(p.basename.len() + p.namespaces.len() * 12)
+    for i in 0..p.namespaces.len() {
+        out.push_str(p.namespaces[i])
+        out.push_str("::")
+    }
+    out.push_str(p.basename)
+    out.to_str() ?? p.basename.clone()
+}
+
+// ============================================================================
+// Private Cedar 4.x JSON Schema decoders (`sjf_*`)
+// ============================================================================
+
+priv fn sjf_parse_record_attrs_obj(
+    src: str,
+    mut sc: SjfScanner,
+    ns_idx: u64,
+    current_ns: Vec<str>,
+    mut st: SjfState,
+) -> Vec<AttrDecl> fails { SchemaError } {
+    sjf_expect_byte(src, mut sc, '{', "`attributes` in `Record` type must be a JSON object")?
+    sjf_enter(mut sc)?
+    let attrs: Vec<AttrDecl> = []
+    sjf_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            sjf_skip_ws(src, mut sc)
+            let k_start = sc.pos
+            let attr_name = sjf_read_str(src, mut sc, "invalid schema JSON: expected attribute name string")?
+            let k_span = Span.new(k_start, sc.pos)
+            for i in 0..attrs.len() {
+                if attrs[i].name == attr_name {
+                    fail SchemaError.new(k_span, "duplicate attribute `$attr_name` in `Record` type")
+                }
+            }
+            sjf_expect_byte(src, mut sc, ':', "invalid schema JSON: expected `:` after attribute name")?
+            let parsed = sjf_parse_type_obj(src, mut sc, ns_idx, current_ns, .RecordAttr, mut st)?
+            attrs.push(AttrDecl {
+                name: move attr_name,
+                optional: parsed.optional,
+                ty: move parsed.ty,
+            })
+            sjf_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    sjf_expect_byte(src, mut sc, '}', "invalid schema JSON: expected `}` after `Record` `attributes`")?
+    sc.depth -= 1
+    attrs
+}
+
+priv fn sjf_parse_type_obj(
+    src: str,
+    mut sc: SjfScanner,
+    ns_idx: u64,
+    current_ns: Vec<str>,
+    role: SjfTypeRole,
+    mut st: SjfState,
+) -> SjfParsedType fails { SchemaError } {
+    sjf_skip_ws(src, mut sc)
+    let obj_start = sc.pos
+    sjf_expect_byte(src, mut sc, '{', "schema type must be a JSON object")?
+    sjf_enter(mut sc)?
+
+    let type_opt: Option<str> = .None
+    let type_span = Span.new(obj_start, obj_start)
+    let name_opt: Option<str> = .None
+    let name_span = Span.new(obj_start, obj_start)
+    let elem_opt: Option<SchemaType> = .None
+    let elem_span = Span.new(obj_start, obj_start)
+    let attrs_opt: Option<Vec<AttrDecl>> = .None
+    let attrs_span = Span.new(obj_start, obj_start)
+    let addl_attrs_opt: Option<bool> = .None
+    let addl_attrs_span = Span.new(obj_start, obj_start)
+    let required_opt: Option<bool> = .None
+    let seen_annotations = false
+
+    sjf_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            sjf_skip_ws(src, mut sc)
+            let k_start = sc.pos
+            let k = sjf_read_str(src, mut sc, "invalid schema JSON: expected field name in type object")?
+            let k_span = Span.new(k_start, sc.pos)
+            sjf_expect_byte(src, mut sc, ':', "invalid schema JSON: expected `:` in type object")?
+            sjf_skip_ws(src, mut sc)
+            let v_start = sc.pos
+
+            if k == "type" {
+                if type_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `type` field in schema type object")
+                }
+                let s = sjf_read_str(src, mut sc, "`type` field in schema type object must be a string")?
+                type_span = Span.new(v_start, sc.pos)
+                type_opt = .Some(move s)
+            } else if k == "name" {
+                if name_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `name` field in schema type object")
+                }
+                let s = sjf_read_str(src, mut sc, "`name` field in schema type object must be a string")?
+                name_span = Span.new(v_start, sc.pos)
+                name_opt = .Some(move s)
+            } else if k == "element" {
+                if elem_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `element` field in `Set` type object")
+                }
+                let elem = sjf_parse_type_obj(src, mut sc, ns_idx, current_ns, .Standalone, mut st)?
+                elem_span = Span.new(v_start, sc.pos)
+                elem_opt = .Some(move elem.ty)
+            } else if k == "attributes" {
+                if attrs_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `attributes` field in `Record` type object")
+                }
+                let attrs = sjf_parse_record_attrs_obj(src, mut sc, ns_idx, current_ns, mut st)?
+                attrs_span = Span.new(v_start, sc.pos)
+                attrs_opt = .Some(move attrs)
+            } else if k == "additionalAttributes" {
+                if addl_attrs_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `additionalAttributes` field in `Record` type object")
+                }
+                let b = sjf_read_bool(src, mut sc, "`additionalAttributes` field must be a JSON boolean")?
+                addl_attrs_span = Span.new(v_start, sc.pos)
+                addl_attrs_opt = .Some(b)
+            } else if k == "required" {
+                if role != .RecordAttr {
+                    fail SchemaError.new(k_span, "`required` field is only valid on record attribute declarations")
+                }
+                if required_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `required` field in attribute declaration")
+                }
+                let b = sjf_read_bool(src, mut sc, "`required` field must be a JSON boolean")?
+                required_opt = .Some(b)
+            } else if k == "annotations" {
+                if seen_annotations {
+                    fail SchemaError.new(k_span, "duplicate `annotations` field in schema type object")
+                }
+                seen_annotations = true
+                sjf_skip_object(src, mut sc, "`annotations` field must be a JSON object")?
+            } else {
+                fail SchemaError.new(k_span, "unexpected field `$k` in schema type object")
+            }
+
+            sjf_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+
+    sjf_expect_byte(src, mut sc, '}', "invalid schema JSON: expected `}` after type object")?
+    sc.depth -= 1
+    let obj_span = Span.new(obj_start, sc.pos)
+
+    let .Some(ty_tag) = type_opt else {
+        fail SchemaError.new(obj_span, "missing required `type` field in schema type object")
+    }
+    let optional = match required_opt {
+        .Some(req) => !req
+        .None => false
+    }
+
+    if ty_tag == "String" || ty_tag == "Long" || ty_tag == "Boolean" {
+        if name_opt is .Some(_) {
+            fail SchemaError.new(name_span, "unexpected `name` field in `$ty_tag` type")
+        }
+        if elem_opt is .Some(_) {
+            fail SchemaError.new(elem_span, "unexpected `element` field in `$ty_tag` type")
+        }
+        if attrs_opt is .Some(_) {
+            fail SchemaError.new(attrs_span, "unexpected `attributes` field in `$ty_tag` type")
+        }
+        if addl_attrs_opt is .Some(_) {
+            fail SchemaError.new(addl_attrs_span, "unexpected `additionalAttributes` field in `$ty_tag` type")
+        }
+        let prim: SchemaType = if ty_tag == "String" {
+            .String
+        } else if ty_tag == "Long" {
+            .Long
+        } else {
+            .Bool
+        }
+        return SjfParsedType { ty: move prim, optional, origin: .Builtin, span: obj_span }
+    }
+
+    if ty_tag == "Set" {
+        if name_opt is .Some(_) {
+            fail SchemaError.new(name_span, "unexpected `name` field in `Set` type")
+        }
+        if attrs_opt is .Some(_) {
+            fail SchemaError.new(attrs_span, "unexpected `attributes` field in `Set` type")
+        }
+        if addl_attrs_opt is .Some(_) {
+            fail SchemaError.new(addl_attrs_span, "unexpected `additionalAttributes` field in `Set` type")
+        }
+        let .Some(elem_ty) = move elem_opt else {
+            fail SchemaError.new(obj_span, "missing required `element` field in `Set` type")
+        }
+        return SjfParsedType {
+            ty: .Set(Box.new(move elem_ty)),
+            optional,
+            origin: .Builtin,
+            span: obj_span,
+        }
+    }
+
+    if ty_tag == "Record" {
+        if name_opt is .Some(_) {
+            fail SchemaError.new(name_span, "unexpected `name` field in `Record` type")
+        }
+        if elem_opt is .Some(_) {
+            fail SchemaError.new(elem_span, "unexpected `element` field in `Record` type")
+        }
+        let .Some(attrs) = move attrs_opt else {
+            fail SchemaError.new(obj_span, "missing required `attributes` field in `Record` type")
+        }
+        return SjfParsedType {
+            ty: .Record(move attrs),
+            optional,
+            origin: .Builtin,
+            span: obj_span,
+        }
+    }
+
+    if ty_tag == "Entity" {
+        if elem_opt is .Some(_) {
+            fail SchemaError.new(elem_span, "unexpected `element` field in `Entity` type")
+        }
+        if attrs_opt is .Some(_) {
+            fail SchemaError.new(attrs_span, "unexpected `attributes` field in `Entity` type")
+        }
+        if addl_attrs_opt is .Some(_) {
+            fail SchemaError.new(addl_attrs_span, "unexpected `additionalAttributes` field in `Entity` type")
+        }
+        let .Some(name_str) = name_opt else {
+            fail SchemaError.new(obj_span, "missing required `name` field in `Entity` type")
+        }
+        let raw_path = sjf_parse_path(name_str, name_span, "entity type name")?
+        let qual_path = sjf_qualify_path(move raw_path, current_ns)
+        return SjfParsedType {
+            ty: .EntityRef(move qual_path),
+            optional,
+            origin: .EntityOnly,
+            span: obj_span,
+        }
+    }
+
+    if ty_tag == "Extension" {
+        if elem_opt is .Some(_) {
+            fail SchemaError.new(elem_span, "unexpected `element` field in `Extension` type")
+        }
+        if attrs_opt is .Some(_) {
+            fail SchemaError.new(attrs_span, "unexpected `attributes` field in `Extension` type")
+        }
+        if addl_attrs_opt is .Some(_) {
+            fail SchemaError.new(addl_attrs_span, "unexpected `additionalAttributes` field in `Extension` type")
+        }
+        let .Some(name_str) = name_opt else {
+            fail SchemaError.new(obj_span, "missing required `name` field in `Extension` type")
+        }
+        let ext_ty = sjf_extension_type(name_str, name_span)?
+        return SjfParsedType {
+            ty: move ext_ty,
+            optional,
+            origin: .Builtin,
+            span: obj_span,
+        }
+    }
+
+    if ty_tag == "EntityOrCommon" {
+        if elem_opt is .Some(_) {
+            fail SchemaError.new(elem_span, "unexpected `element` field in `EntityOrCommon` type")
+        }
+        if attrs_opt is .Some(_) {
+            fail SchemaError.new(attrs_span, "unexpected `attributes` field in `EntityOrCommon` type")
+        }
+        if addl_attrs_opt is .Some(_) {
+            fail SchemaError.new(addl_attrs_span, "unexpected `additionalAttributes` field in `EntityOrCommon` type")
+        }
+        let .Some(name_str) = name_opt else {
+            fail SchemaError.new(obj_span, "missing required `name` field in `EntityOrCommon` type")
+        }
+        let raw_path = sjf_parse_path(name_str, name_span, "type name in `EntityOrCommon`")?
+        if raw_path.namespaces.len() == 1 && raw_path.namespaces[0] == "__cedar" {
+            if sjf_builtin_type_from_cedar(raw_path.basename) is .Some(bt) {
+                return SjfParsedType {
+                    ty: move bt,
+                    optional,
+                    origin: .Builtin,
+                    span: obj_span,
+                }
+            }
+            fail SchemaError.new(name_span, "unknown built-in type `$name_str` in `EntityOrCommon`")
+        }
+        let qual_path = sjf_qualify_path(move raw_path, current_ns)
+        return SjfParsedType {
+            ty: .EntityRef(move qual_path),
+            optional,
+            origin: .EntityOrCommon,
+            span: obj_span,
+        }
+    }
+
+    // Cedar shorthand common type reference (e.g., `{"type": "RequestNetwork"}` or `{"type": "Ns::MyType"}`)
+    if name_opt is .Some(_) {
+        fail SchemaError.new(name_span, "unexpected `name` field in type `$ty_tag`")
+    }
+    if elem_opt is .Some(_) {
+        fail SchemaError.new(elem_span, "unexpected `element` field in type `$ty_tag`")
+    }
+    if attrs_opt is .Some(_) {
+        fail SchemaError.new(attrs_span, "unexpected `attributes` field in type `$ty_tag`")
+    }
+    if addl_attrs_opt is .Some(_) {
+        fail SchemaError.new(addl_attrs_span, "unexpected `additionalAttributes` field in type `$ty_tag`")
+    }
+
+    let raw_path_res = try sjf_parse_path(ty_tag, type_span, "schema type")
+    let .Ok(raw_path) = move raw_path_res else {
+        fail SchemaError.new(type_span, "unknown schema type `$ty_tag`")
+    }
+    if raw_path.namespaces.len() == 1 && raw_path.namespaces[0] == "__cedar" {
+        if sjf_builtin_type_from_cedar(raw_path.basename) is .Some(bt) {
+            return SjfParsedType {
+                ty: move bt,
+                optional,
+                origin: .Builtin,
+                span: obj_span,
+            }
+        }
+        fail SchemaError.new(type_span, "unknown schema type `$ty_tag`")
+    }
+
+    let qual_path = sjf_qualify_path(move raw_path, current_ns)
+    st.pending_shorthand_types.push(SjfShorthandRef {
+        ns_idx,
+        target: qual_path.clone(),
+        raw_name: move ty_tag,
+        span: type_span,
+    })
+    SjfParsedType {
+        ty: .TypeRef(move qual_path),
+        optional,
+        origin: .ShorthandCommon,
+        span: obj_span,
+    }
+}
+
+priv fn sjf_parse_path_array(
+    src: str,
+    mut sc: SjfScanner,
+    current_ns: Vec<str>,
+    field_label: str,
+) -> Vec<Path> fails { SchemaError } {
+    sjf_expect_byte(src, mut sc, '[', "$field_label must be a JSON array")?
+    sjf_enter(mut sc)?
+    let out: Vec<Path> = []
+    sjf_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != ']' {
+        while true {
+            sjf_skip_ws(src, mut sc)
+            let v_start = sc.pos
+            let s = sjf_read_str(src, mut sc, "$field_label entries must be strings")?
+            let v_span = Span.new(v_start, sc.pos)
+            let raw_path = sjf_parse_path(s, v_span, "entity type name")?
+            out.push(sjf_qualify_path(move raw_path, current_ns))
+            sjf_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    sjf_expect_byte(src, mut sc, ']', "invalid schema JSON: expected `]` after $field_label")?
+    sc.depth -= 1
+    out
+}
+
+priv fn sjf_parse_enum_array(src: str, mut sc: SjfScanner) -> Vec<str> fails { SchemaError } {
+    sjf_skip_ws(src, mut sc)
+    let arr_start = sc.pos
+    sjf_expect_byte(src, mut sc, '[', "entity `enum` field must be a JSON array of strings")?
+    sjf_enter(mut sc)?
+    let choices: Vec<str> = []
+    sjf_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != ']' {
+        while true {
+            choices.push(sjf_read_str(src, mut sc, "entity `enum` entries must be strings")?)
+            sjf_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    sjf_expect_byte(src, mut sc, ']', "invalid schema JSON: expected `]` after entity `enum` array")?
+    sc.depth -= 1
+    if choices.is_empty() {
+        fail SchemaError.new(Span.new(arr_start, sc.pos), "entity `enum` array must not be empty")
+    }
+    choices
+}
+
+priv fn sjf_parse_common_types_map(
+    src: str,
+    mut sc: SjfScanner,
+    ns_idx: u64,
+    current_ns: Vec<str>,
+    mut st: SjfState,
+) -> Vec<CommonTypeDecl> fails { SchemaError } {
+    sjf_expect_byte(src, mut sc, '{', "`commonTypes` must be a JSON object")?
+    sjf_enter(mut sc)?
+    let out: Vec<CommonTypeDecl> = []
+    sjf_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            sjf_skip_ws(src, mut sc)
+            let k_start = sc.pos
+            let name = sjf_read_str(src, mut sc, "invalid schema JSON: expected common type name string")?
+            let k_span = Span.new(k_start, sc.pos)
+            if !sjf_is_valid_ident(name) {
+                fail SchemaError.new(k_span, "invalid common type name `$name`")
+            }
+            for i in 0..out.len() {
+                if out[i].name == name {
+                    fail SchemaError.new(k_span, "duplicate common type `$name`")
+                }
+            }
+            sjf_expect_byte(src, mut sc, ':', "invalid schema JSON: expected `:` after common type name")?
+            let parsed = sjf_parse_type_obj(src, mut sc, ns_idx, current_ns, .Standalone, mut st)?
+            out.push(CommonTypeDecl { name: move name, ty: move parsed.ty })
+            sjf_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    sjf_expect_byte(src, mut sc, '}', "invalid schema JSON: expected `}` after `commonTypes`")?
+    sc.depth -= 1
+    out
+}
+
+priv fn sjf_parse_entity_decl(
+    src: str,
+    mut sc: SjfScanner,
+    ns_idx: u64,
+    ent_idx: u64,
+    current_ns: Vec<str>,
+    move ent_name: str,
+    mut st: SjfState,
+) -> EntityTypeDecl fails { SchemaError } {
+    sjf_skip_ws(src, mut sc)
+    let obj_start = sc.pos
+    sjf_expect_byte(src, mut sc, '{', "entity type `$ent_name` definition must be a JSON object")?
+    sjf_enter(mut sc)?
+
+    let member_of_opt: Option<Vec<Path>> = .None
+    let shape_opt: Option<SjfParsedType> = .None
+    let enum_opt: Option<Vec<str>> = .None
+    let tags_opt: Option<SchemaType> = .None
+    let seen_annotations = false
+
+    sjf_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            sjf_skip_ws(src, mut sc)
+            let k_start = sc.pos
+            let k = sjf_read_str(src, mut sc, "invalid schema JSON: expected field name in entity type `$ent_name`")?
+            let k_span = Span.new(k_start, sc.pos)
+            sjf_expect_byte(src, mut sc, ':', "invalid schema JSON: expected `:` in entity type `$ent_name`")?
+
+            if k == "memberOfTypes" {
+                if member_of_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `memberOfTypes` field in entity type `$ent_name`")
+                }
+                member_of_opt = .Some(sjf_parse_path_array(src, mut sc, current_ns, "`memberOfTypes`")?)
+            } else if k == "shape" {
+                if shape_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `shape` field in entity type `$ent_name`")
+                }
+                shape_opt = .Some(sjf_parse_type_obj(src, mut sc, ns_idx, current_ns, .Standalone, mut st)?)
+            } else if k == "enum" {
+                if enum_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `enum` field in entity type `$ent_name`")
+                }
+                enum_opt = .Some(sjf_parse_enum_array(src, mut sc)?)
+            } else if k == "tags" {
+                if tags_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `tags` field in entity type `$ent_name`")
+                }
+                let parsed = sjf_parse_type_obj(src, mut sc, ns_idx, current_ns, .Standalone, mut st)?
+                tags_opt = .Some(move parsed.ty)
+            } else if k == "annotations" {
+                if seen_annotations {
+                    fail SchemaError.new(k_span, "duplicate `annotations` field in entity type `$ent_name`")
+                }
+                seen_annotations = true
+                sjf_skip_object(src, mut sc, "`annotations` field must be a JSON object")?
+            } else {
+                fail SchemaError.new(k_span, "unexpected field `$k` in entity type `$ent_name`")
+            }
+
+            sjf_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+
+    sjf_expect_byte(src, mut sc, '}', "invalid schema JSON: expected `}` after entity type `$ent_name`")?
+    sc.depth -= 1
+    let obj_span = Span.new(obj_start, sc.pos)
+
+    if enum_opt is .Some(_) {
+        if member_of_opt is .Some(_) || shape_opt is .Some(_) || tags_opt is .Some(_) {
+            fail SchemaError.new(
+                obj_span,
+                "enum entity type `$ent_name` cannot declare `memberOfTypes`, `shape`, or `tags`",
+            )
+        }
+        return EntityTypeDecl {
+            name: move ent_name,
+            member_of: [],
+            attrs: [],
+            tags: .None,
+            enum_choices: move enum_opt,
+        }
+    }
+
+    let member_of: Vec<Path> = match move member_of_opt {
+        .Some(m) => move m
+        .None => []
+    }
+
+    let attrs: Vec<AttrDecl> = match move shape_opt {
+        .None => []
+        .Some(parsed) => match move parsed.ty {
+            .Record(rec_attrs) => move rec_attrs
+            .TypeRef(ref_path) => {
+                st.pending_entity_shapes.push(SjfPendingShape {
+                    ns_idx,
+                    item_idx: ent_idx,
+                    target: move ref_path,
+                    span: parsed.span,
+                })
+                []
+            }
+            .EntityRef(ref_path) => {
+                if parsed.origin == .EntityOrCommon {
+                    st.pending_entity_shapes.push(SjfPendingShape {
+                        ns_idx,
+                        item_idx: ent_idx,
+                        target: move ref_path,
+                        span: parsed.span,
+                    })
+                    []
+                } else {
+                    fail SchemaError.new(
+                        parsed.span,
+                        "entity `$ent_name` `shape` must be a `Record` type or common type alias",
+                    )
+                }
+            }
+            _ => {
+                fail SchemaError.new(
+                    parsed.span,
+                    "entity `$ent_name` `shape` must be a `Record` type or common type alias",
+                )
+            }
+        }
+    }
+
+    EntityTypeDecl {
+        name: move ent_name,
+        member_of: move member_of,
+        attrs: move attrs,
+        tags: move tags_opt,
+        enum_choices: .None,
+    }
+}
+
+priv fn sjf_parse_entity_types_map(
+    src: str,
+    mut sc: SjfScanner,
+    ns_idx: u64,
+    current_ns: Vec<str>,
+    mut st: SjfState,
+) -> Vec<EntityTypeDecl> fails { SchemaError } {
+    sjf_expect_byte(src, mut sc, '{', "`entityTypes` must be a JSON object")?
+    sjf_enter(mut sc)?
+    let out: Vec<EntityTypeDecl> = []
+    sjf_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            sjf_skip_ws(src, mut sc)
+            let k_start = sc.pos
+            let name = sjf_read_str(src, mut sc, "invalid schema JSON: expected entity type name string")?
+            let k_span = Span.new(k_start, sc.pos)
+            if !sjf_is_valid_ident(name) {
+                fail SchemaError.new(k_span, "invalid entity type name `$name`")
+            }
+            for i in 0..out.len() {
+                if out[i].name == name {
+                    fail SchemaError.new(k_span, "duplicate entity type `$name`")
+                }
+            }
+            sjf_expect_byte(src, mut sc, ':', "invalid schema JSON: expected `:` after entity type name")?
+            let ent_idx = out.len()
+            let decl = sjf_parse_entity_decl(src, mut sc, ns_idx, ent_idx, current_ns, move name, mut st)?
+            out.push(move decl)
+            sjf_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    sjf_expect_byte(src, mut sc, '}', "invalid schema JSON: expected `}` after `entityTypes`")?
+    sc.depth -= 1
+    out
+}
+
+priv fn sjf_parse_action_member_of_entry(
+    src: str,
+    mut sc: SjfScanner,
+    current_ns: Vec<str>,
+) -> EntityUid fails { SchemaError } {
+    sjf_skip_ws(src, mut sc)
+    let obj_start = sc.pos
+    sjf_expect_byte(src, mut sc, '{', "action `memberOf` entry must be a JSON object")?
+    sjf_enter(mut sc)?
+
+    let id_opt: Option<str> = .None
+    let type_opt: Option<str> = .None
+    let type_span = Span.new(obj_start, obj_start)
+
+    sjf_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            sjf_skip_ws(src, mut sc)
+            let k_start = sc.pos
+            let k = sjf_read_str(src, mut sc, "invalid schema JSON: expected field name in action `memberOf` entry")?
+            let k_span = Span.new(k_start, sc.pos)
+            sjf_expect_byte(src, mut sc, ':', "invalid schema JSON: expected `:` in action `memberOf` entry")?
+            sjf_skip_ws(src, mut sc)
+            let v_start = sc.pos
+
+            if k == "id" {
+                if id_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `id` field in action `memberOf` entry")
+                }
+                id_opt = .Some(sjf_read_str(src, mut sc, "action `memberOf` `id` field must be a string")?)
+            } else if k == "type" {
+                if type_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `type` field in action `memberOf` entry")
+                }
+                let s = sjf_read_str(src, mut sc, "action `memberOf` `type` field must be a string")?
+                type_span = Span.new(v_start, sc.pos)
+                type_opt = .Some(move s)
+            } else {
+                fail SchemaError.new(k_span, "unexpected field `$k` in action `memberOf` entry")
+            }
+
+            sjf_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+
+    sjf_expect_byte(src, mut sc, '}', "invalid schema JSON: expected `}` after action `memberOf` entry")?
+    sc.depth -= 1
+    let obj_span = Span.new(obj_start, sc.pos)
+
+    let .Some(id) = id_opt else {
+        fail SchemaError.new(obj_span, "missing required `id` field in action `memberOf` entry")
+    }
+    let entity_type = match type_opt {
+        .None => Path { namespaces: current_ns.clone(), basename: "Action" }
+        .Some(ty_str) => {
+            let raw_path = sjf_parse_path(ty_str, type_span, "action `memberOf` type")?
+            sjf_qualify_path(move raw_path, current_ns)
+        }
+    }
+    EntityUid { entity_type: move entity_type, id: move id }
+}
+
+priv fn sjf_parse_action_member_of_array(
+    src: str,
+    mut sc: SjfScanner,
+    current_ns: Vec<str>,
+) -> Vec<EntityUid> fails { SchemaError } {
+    sjf_expect_byte(src, mut sc, '[', "action `memberOf` must be a JSON array")?
+    sjf_enter(mut sc)?
+    let out: Vec<EntityUid> = []
+    sjf_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != ']' {
+        while true {
+            out.push(sjf_parse_action_member_of_entry(src, mut sc, current_ns)?)
+            sjf_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    sjf_expect_byte(src, mut sc, ']', "invalid schema JSON: expected `]` after action `memberOf`")?
+    sc.depth -= 1
+    out
+}
+
+priv fn sjf_parse_applies_to(
+    src: str,
+    mut sc: SjfScanner,
+    ns_idx: u64,
+    act_idx: u64,
+    current_ns: Vec<str>,
+    act_name: str,
+    mut st: SjfState,
+) -> AppliesTo fails { SchemaError } {
+    sjf_expect_byte(src, mut sc, '{', "action `$act_name` `appliesTo` must be a JSON object")?
+    sjf_enter(mut sc)?
+
+    let principal_opt: Option<Vec<Path>> = .None
+    let resource_opt: Option<Vec<Path>> = .None
+    let context_opt: Option<SjfParsedType> = .None
+
+    sjf_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            sjf_skip_ws(src, mut sc)
+            let k_start = sc.pos
+            let k = sjf_read_str(src, mut sc, "invalid schema JSON: expected field name in `appliesTo`")?
+            let k_span = Span.new(k_start, sc.pos)
+            sjf_expect_byte(src, mut sc, ':', "invalid schema JSON: expected `:` in `appliesTo`")?
+
+            if k == "principalTypes" {
+                if principal_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `principalTypes` field in `appliesTo`")
+                }
+                principal_opt = .Some(sjf_parse_path_array(src, mut sc, current_ns, "`principalTypes`")?)
+            } else if k == "resourceTypes" {
+                if resource_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `resourceTypes` field in `appliesTo`")
+                }
+                resource_opt = .Some(sjf_parse_path_array(src, mut sc, current_ns, "`resourceTypes`")?)
+            } else if k == "context" {
+                if context_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `context` field in `appliesTo`")
+                }
+                context_opt = .Some(sjf_parse_type_obj(src, mut sc, ns_idx, current_ns, .Standalone, mut st)?)
+            } else {
+                fail SchemaError.new(k_span, "unexpected field `$k` in `appliesTo` for action `$act_name`")
+            }
+
+            sjf_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+
+    sjf_expect_byte(src, mut sc, '}', "invalid schema JSON: expected `}` after `appliesTo`")?
+    sc.depth -= 1
+
+    let principal_types: Vec<Path> = match move principal_opt {
+        .Some(ps) => move ps
+        .None => []
+    }
+    let resource_types: Vec<Path> = match move resource_opt {
+        .Some(rs) => move rs
+        .None => []
+    }
+    let context_attrs: Vec<AttrDecl> = match move context_opt {
+        .None => []
+        .Some(parsed) => match move parsed.ty {
+            .Record(rec_attrs) => move rec_attrs
+            .TypeRef(ref_path) => {
+                st.pending_action_contexts.push(SjfPendingShape {
+                    ns_idx,
+                    item_idx: act_idx,
+                    target: move ref_path,
+                    span: parsed.span,
+                })
+                []
+            }
+            .EntityRef(ref_path) => {
+                if parsed.origin == .EntityOrCommon {
+                    st.pending_action_contexts.push(SjfPendingShape {
+                        ns_idx,
+                        item_idx: act_idx,
+                        target: move ref_path,
+                        span: parsed.span,
+                    })
+                    []
+                } else {
+                    fail SchemaError.new(
+                        parsed.span,
+                        "action `$act_name` `context` must be a `Record` type or common type alias",
+                    )
+                }
+            }
+            _ => {
+                fail SchemaError.new(
+                    parsed.span,
+                    "action `$act_name` `context` must be a `Record` type or common type alias",
+                )
+            }
+        }
+    }
+
+    AppliesTo {
+        principal_types: move principal_types,
+        resource_types: move resource_types,
+        context_attrs: move context_attrs,
+    }
+}
+
+priv fn sjf_parse_action_decl(
+    src: str,
+    mut sc: SjfScanner,
+    ns_idx: u64,
+    act_idx: u64,
+    current_ns: Vec<str>,
+    move act_name: str,
+    mut st: SjfState,
+) -> ActionDecl fails { SchemaError } {
+    sjf_expect_byte(src, mut sc, '{', "action `$act_name` definition must be a JSON object")?
+    sjf_enter(mut sc)?
+
+    let member_of_opt: Option<Vec<EntityUid>> = .None
+    let applies_to_opt: Option<AppliesTo> = .None
+    let seen_attributes = false
+    let seen_annotations = false
+
+    sjf_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            sjf_skip_ws(src, mut sc)
+            let k_start = sc.pos
+            let k = sjf_read_str(src, mut sc, "invalid schema JSON: expected field name in action `$act_name`")?
+            let k_span = Span.new(k_start, sc.pos)
+            sjf_expect_byte(src, mut sc, ':', "invalid schema JSON: expected `:` in action `$act_name`")?
+
+            if k == "memberOf" {
+                if member_of_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `memberOf` field in action `$act_name`")
+                }
+                member_of_opt = .Some(sjf_parse_action_member_of_array(src, mut sc, current_ns)?)
+            } else if k == "appliesTo" {
+                if applies_to_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `appliesTo` field in action `$act_name`")
+                }
+                applies_to_opt = .Some(sjf_parse_applies_to(src, mut sc, ns_idx, act_idx, current_ns, act_name, mut st)?)
+            } else if k == "attributes" {
+                if seen_attributes {
+                    fail SchemaError.new(k_span, "duplicate `attributes` field in action `$act_name`")
+                }
+                seen_attributes = true
+                sjf_skip_object(src, mut sc, "action `$act_name` `attributes` must be a JSON object")?
+            } else if k == "annotations" {
+                if seen_annotations {
+                    fail SchemaError.new(k_span, "duplicate `annotations` field in action `$act_name`")
+                }
+                seen_annotations = true
+                sjf_skip_object(src, mut sc, "`annotations` field must be a JSON object")?
+            } else {
+                fail SchemaError.new(k_span, "unexpected field `$k` in action `$act_name`")
+            }
+
+            sjf_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+
+    sjf_expect_byte(src, mut sc, '}', "invalid schema JSON: expected `}` after action `$act_name`")?
+    sc.depth -= 1
+
+    let member_of: Vec<EntityUid> = match move member_of_opt {
+        .Some(m) => move m
+        .None => []
+    }
+    ActionDecl {
+        name: move act_name,
+        member_of: move member_of,
+        applies_to: move applies_to_opt,
+    }
+}
+
+priv fn sjf_parse_actions_map(
+    src: str,
+    mut sc: SjfScanner,
+    ns_idx: u64,
+    current_ns: Vec<str>,
+    mut st: SjfState,
+) -> Vec<ActionDecl> fails { SchemaError } {
+    sjf_expect_byte(src, mut sc, '{', "`actions` must be a JSON object")?
+    sjf_enter(mut sc)?
+    let out: Vec<ActionDecl> = []
+    sjf_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            sjf_skip_ws(src, mut sc)
+            let k_start = sc.pos
+            let name = sjf_read_str(src, mut sc, "invalid schema JSON: expected action name string")?
+            let k_span = Span.new(k_start, sc.pos)
+            for i in 0..out.len() {
+                if out[i].name == name {
+                    fail SchemaError.new(k_span, "duplicate action `$name`")
+                }
+            }
+            sjf_expect_byte(src, mut sc, ':', "invalid schema JSON: expected `:` after action name")?
+            let act_idx = out.len()
+            let decl = sjf_parse_action_decl(src, mut sc, ns_idx, act_idx, current_ns, move name, mut st)?
+            out.push(move decl)
+            sjf_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+    sjf_expect_byte(src, mut sc, '}', "invalid schema JSON: expected `}` after `actions`")?
+    sc.depth -= 1
+    out
+}
+
+priv fn sjf_parse_namespace_obj(
+    src: str,
+    mut sc: SjfScanner,
+    ns_idx: u64,
+    move ns_name: Vec<str>,
+    mut st: SjfState,
+) -> NamespaceDecl fails { SchemaError } {
+    sjf_expect_byte(src, mut sc, '{', "namespace definition in schema JSON must be a JSON object")?
+    sjf_enter(mut sc)?
+
+    let common_opt: Option<Vec<CommonTypeDecl>> = .None
+    let entities_opt: Option<Vec<EntityTypeDecl>> = .None
+    let actions_opt: Option<Vec<ActionDecl>> = .None
+    let seen_annotations = false
+
+    sjf_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            sjf_skip_ws(src, mut sc)
+            let k_start = sc.pos
+            let k = sjf_read_str(src, mut sc, "invalid schema JSON: expected field name in namespace object")?
+            let k_span = Span.new(k_start, sc.pos)
+            sjf_expect_byte(src, mut sc, ':', "invalid schema JSON: expected `:` in namespace object")?
+
+            if k == "commonTypes" {
+                if common_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `commonTypes` field in namespace object")
+                }
+                common_opt = .Some(sjf_parse_common_types_map(src, mut sc, ns_idx, ns_name, mut st)?)
+            } else if k == "entityTypes" {
+                if entities_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `entityTypes` field in namespace object")
+                }
+                entities_opt = .Some(sjf_parse_entity_types_map(src, mut sc, ns_idx, ns_name, mut st)?)
+            } else if k == "actions" {
+                if actions_opt is .Some(_) {
+                    fail SchemaError.new(k_span, "duplicate `actions` field in namespace object")
+                }
+                actions_opt = .Some(sjf_parse_actions_map(src, mut sc, ns_idx, ns_name, mut st)?)
+            } else if k == "annotations" {
+                if seen_annotations {
+                    fail SchemaError.new(k_span, "duplicate `annotations` field in namespace object")
+                }
+                seen_annotations = true
+                sjf_skip_object(src, mut sc, "`annotations` field must be a JSON object")?
+            } else {
+                fail SchemaError.new(k_span, "unexpected field `$k` in namespace object")
+            }
+
+            sjf_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+
+    sjf_expect_byte(src, mut sc, '}', "invalid schema JSON: expected `}` after namespace object")?
+    sc.depth -= 1
+
+    let common_types: Vec<CommonTypeDecl> = match move common_opt {
+        .Some(c) => move c
+        .None => []
+    }
+    let entity_types: Vec<EntityTypeDecl> = match move entities_opt {
+        .Some(e) => move e
+        .None => []
+    }
+    let actions: Vec<ActionDecl> = match move actions_opt {
+        .Some(a) => move a
+        .None => []
+    }
+    NamespaceDecl {
+        name: move ns_name,
+        entity_types: move entity_types,
+        actions: move actions,
+        common_types: move common_types,
+    }
+}
+
+// ============================================================================
+// Post-parse resolution and validation helpers (`sjf_*`)
+// ============================================================================
+
+priv fn sjf_resolve_unshadowed_builtin(
+    schema: Schema,
+    cur_ns_idx: u64,
+    move ty: SchemaType,
+) -> SchemaType {
+    match move ty {
+        .EntityRef(p) => {
+            if p.namespaces == schema.namespaces[cur_ns_idx].name {
+                if sjf_builtin_type_from_cedar(p.basename) is .Some(bt) {
+                    if !Schema.has_entity_type(schema, p) && sch_find_ct_exact(schema, p.namespaces, p.basename).is_none() {
+                        return bt
+                    }
+                }
+            }
+            .EntityRef(move p)
+        }
+        .Set(inner) => {
+            let elem = inner.take()
+            inner.set(sjf_resolve_unshadowed_builtin(schema, cur_ns_idx, move elem))
+            .Set(move inner)
+        }
+        .Record(attrs) => {
+            sjf_resolve_unshadowed_builtins_attrs(schema, cur_ns_idx, mut attrs)
+            .Record(move attrs)
+        }
+        other => other
+    }
+}
+
+priv fn sjf_resolve_unshadowed_builtins_attrs(
+    schema: Schema,
+    cur_ns_idx: u64,
+    mut attrs: Vec<AttrDecl>,
+) {
+    for attr in mut attrs {
+        let old_ty = std.mem.replace(mut attr.ty, .Bool)
+        attr.ty = sjf_resolve_unshadowed_builtin(schema, cur_ns_idx, move old_ty)
+    }
+}
+
+priv fn sjf_resolve_unshadowed_builtins_schema(move raw: Schema) -> Schema {
+    for i in 0..raw.namespaces.len() {
+        let ct_len = raw.namespaces[i].common_types.len()
+        for j in 0..ct_len {
+            let old_ty = std.mem.replace(mut raw.namespaces[i].common_types[j].ty, .Bool)
+            raw.namespaces[i].common_types[j].ty = sjf_resolve_unshadowed_builtin(raw, i, move old_ty)
+        }
+
+        let ent_len = raw.namespaces[i].entity_types.len()
+        for j in 0..ent_len {
+            let attrs = std.mem.replace(mut raw.namespaces[i].entity_types[j].attrs, [])
+            sjf_resolve_unshadowed_builtins_attrs(raw, i, mut attrs)
+            raw.namespaces[i].entity_types[j].attrs = move attrs
+
+            let old_tags = std.mem.replace(mut raw.namespaces[i].entity_types[j].tags, .None)
+            raw.namespaces[i].entity_types[j].tags = match move old_tags {
+                .Some(t) => .Some(sjf_resolve_unshadowed_builtin(raw, i, move t))
+                .None => .None
+            }
+        }
+
+        let act_len = raw.namespaces[i].actions.len()
+        for j in 0..act_len {
+            let old_at = std.mem.replace(mut raw.namespaces[i].actions[j].applies_to, .None)
+            raw.namespaces[i].actions[j].applies_to = match move old_at {
+                .Some(at) => {
+                    sjf_resolve_unshadowed_builtins_attrs(raw, i, mut at.context_attrs)
+                    .Some(move at)
+                }
+                .None => .None
+            }
+        }
+    }
+    raw
+}
+
+// ============================================================================
+// Public Cedar 4.x JSON Schema Format parser entrypoint
+// ============================================================================
+
+/// Parse a Cedar 4.x JSON Schema Format (`.cedarschema.json`) document into a `Schema`.
+///
+/// Supports multiple namespaces (including the empty root namespace `""` and nested
+/// `A::B` namespaces), `commonTypes` (including chained aliases), `entityTypes`
+/// (`memberOfTypes`, `shape`, `enum`, `tags`), `actions` (`memberOf`, `appliesTo`,
+/// `attributes`), and all Cedar 4.x type encodings (`String`, `Long`, `Boolean`,
+/// `Set`, `Record` with `required` and `additionalAttributes`, `Entity`, `Extension`,
+/// `EntityOrCommon`, `__cedar::*` built-ins, and shorthand common type names).
+pub fn parse_schema_json(src: str) -> Schema fails { SchemaError } {
+    let sc = SjfScanner { pos: 0, depth: 0 }
+    sjf_expect_byte(src, mut sc, '{', "schema JSON root must be a JSON object")?
+    sjf_enter(mut sc)?
+
+    let st = SjfState {
+        pending_entity_shapes: [],
+        pending_action_contexts: [],
+        pending_shorthand_types: [],
+    }
+    let namespaces: Vec<NamespaceDecl> = []
+
+    sjf_skip_ws(src, mut sc)
+    if sc.pos < src.len() && src.byte(sc.pos) != '}' {
+        while true {
+            sjf_skip_ws(src, mut sc)
+            let k_start = sc.pos
+            let ns_key = sjf_read_str(src, mut sc, "invalid schema JSON: expected namespace key string")?
+            let k_span = Span.new(k_start, sc.pos)
+            let ns_parts = sjf_parse_namespace_key(ns_key, k_span)?
+            for i in 0..namespaces.len() {
+                if namespaces[i].name == ns_parts {
+                    fail SchemaError.new(k_span, "duplicate namespace `$ns_key` in schema JSON")
+                }
+            }
+            sjf_expect_byte(src, mut sc, ':', "invalid schema JSON: expected `:` after namespace key")?
+            let ns_idx = namespaces.len()
+            let ns_decl = sjf_parse_namespace_obj(src, mut sc, ns_idx, move ns_parts, mut st)?
+            namespaces.push(move ns_decl)
+
+            sjf_skip_ws(src, mut sc)
+            if sc.pos < src.len() && src.byte(sc.pos) == ',' {
+                sc.pos += 1
+                continue
+            }
+            break
+        }
+    }
+
+    sjf_expect_byte(src, mut sc, '}', "invalid schema JSON: expected `}` after schema JSON root")?
+    sc.depth -= 1
+    sjf_expect_eof(src, mut sc)?
+
+    let raw = Schema { namespaces: move namespaces }
+
+    // 1. Validate that all shorthand `{"type": "CommonType"}` references refer to declared common types.
+    for i in 0..st.pending_shorthand_types.len() {
+        let r = st.pending_shorthand_types[i]
+        if sch_lookup_ct_loc(raw, r.ns_idx, r.target).is_none() {
+            fail SchemaError.new(r.span, "unknown schema type `${r.raw_name}`")
+        }
+    }
+
+    // 2. Resolve any unshadowed built-in type names written via `EntityOrCommon`.
+    let pre = sjf_resolve_unshadowed_builtins_schema(move raw)
+
+    // 3. Run shared schema finalization (`EntityRef` -> `TypeRef`, shape/context common-type expansion).
+    let sch_shapes: Vec<SchPendingRef> = Vec.with_capacity<SchPendingRef>(st.pending_entity_shapes.len())
+    for i in 0..st.pending_entity_shapes.len() {
+        let r = st.pending_entity_shapes[i]
+        sch_shapes.push(SchPendingRef {
+            ns_idx: r.ns_idx,
+            item_idx: r.item_idx,
+            target: r.target.clone(),
+        })
+    }
+    let sch_contexts: Vec<SchPendingRef> = Vec.with_capacity<SchPendingRef>(st.pending_action_contexts.len())
+    for i in 0..st.pending_action_contexts.len() {
+        let r = st.pending_action_contexts[i]
+        sch_contexts.push(SchPendingRef {
+            ns_idx: r.ns_idx,
+            item_idx: r.item_idx,
+            target: r.target.clone(),
+        })
+    }
+    let finalized = sch_finalize_schema(move pre, sch_shapes, sch_contexts)
+
+    // 4. Verify that every entity `shape` and action `context` alias resolved to a `Record` type.
+    for i in 0..st.pending_entity_shapes.len() {
+        let r = st.pending_entity_shapes[i]
+        if sch_resolve_ct_record(finalized, r.ns_idx, r.target).is_none() {
+            fail SchemaError.new(
+                r.span,
+                "entity `shape` type `${sjf_format_path(r.target)}` does not resolve to a `Record` type",
+            )
+        }
+    }
+    for i in 0..st.pending_action_contexts.len() {
+        let r = st.pending_action_contexts[i]
+        if sch_resolve_ct_record(finalized, r.ns_idx, r.target).is_none() {
+            fail SchemaError.new(
+                r.span,
+                "action `context` type `${sjf_format_path(r.target)}` does not resolve to a `Record` type",
+            )
+        }
+    }
+
+    finalized
+}

@@ -1062,8 +1062,24 @@ priv fn sch_finalize_schema(
 // Public parser entrypoint and lookup helpers
 // ============================================================================
 
-/// Parse a Cedar 4.x human-readable `.cedarschema` source string.
+/// Parse a Cedar 4.x human-readable `.cedarschema` or JSON `.cedarschema.json` source string.
 pub fn parse_schema(src: str) -> Schema fails { ParseError } {
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        let b = src.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i < n && src.byte(i) == '{' {
+        return parse_schema_json(src) catch {
+            SchemaError { span, message } => fail ParseError.new(.UnexpectedToken, span, message)
+        }
+    }
+
     let tokens = sch_lex(src)?
     let p = SchParser {
         tokens: move tokens,

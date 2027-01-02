@@ -1,0 +1,1105 @@
+namespace cedar
+
+priv fn sjft_uid(ns: Vec<str>, ty: str, id: str) -> EntityUid {
+    EntityUid {
+        entity_type: Path { namespaces: ns.clone(), basename: ty.clone() },
+        id: id.clone(),
+    }
+}
+
+priv fn sjft_path(ns: Vec<str>, name: str) -> Path {
+    Path { namespaces: ns.clone(), basename: name.clone() }
+}
+
+priv fn sjft_has_validation_code(findings: Vec<ValidationFinding>, code: ValidationCode) -> bool {
+    for i in 0..findings.len() {
+        if findings[i].code == code {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sjft_photoflash_schema_cedar() -> str {
+    """
+    namespace PhotoFlash {
+        type RequestNetwork = {
+            source_ip: ipaddr,
+            authenticated: Bool,
+        };
+
+        entity Account = {
+            owner: User,
+            admins: Set<User>,
+            suspended: Bool,
+        };
+
+        entity UserGroup;
+
+        entity User in [UserGroup] = {
+            department: String,
+            jobLevel: Long,
+            suspended: Bool,
+        };
+
+        entity Album in [Account, Album] = {
+            account: Account,
+            owner: User,
+            private: Bool,
+        };
+
+        entity Photo in [Account, Album] = {
+            account: Account,
+            owner: User,
+            filename: String,
+            private: Bool,
+            labels: Set<String>,
+            sharedWith?: Set<User>,
+        };
+
+        action viewPhoto appliesTo {
+            principal: [User],
+            resource: [Photo],
+            context: {
+                network: RequestNetwork,
+                quality_score?: decimal,
+            }
+        };
+
+        action editPhoto, deletePhoto appliesTo {
+            principal: [User],
+            resource: [Photo],
+            context: {
+                network: RequestNetwork,
+            }
+        };
+
+        action listPhotos appliesTo {
+            principal: [User],
+            resource: [Album],
+            context: {
+                network: RequestNetwork,
+            }
+        };
+
+        action uploadPhoto appliesTo {
+            principal: [User],
+            resource: [Album],
+            context: {
+                network: RequestNetwork,
+                filetype: String,
+                filesize_mb: Long,
+            }
+        };
+    }
+    """
+}
+
+priv fn sjft_photoflash_schema_json() -> str {
+    """
+    {
+      "PhotoFlash": {
+        "commonTypes": {
+          "RequestNetwork": {
+            "type": "Record",
+            "attributes": {
+              "source_ip": { "type": "Extension", "name": "ipaddr" },
+              "authenticated": { "type": "Boolean" }
+            },
+            "additionalAttributes": false
+          }
+        },
+        "entityTypes": {
+          "Account": {
+            "shape": {
+              "type": "Record",
+              "attributes": {
+                "owner": { "type": "Entity", "name": "User" },
+                "admins": {
+                  "type": "Set",
+                  "element": { "type": "Entity", "name": "User" }
+                },
+                "suspended": { "type": "Boolean" }
+              },
+              "additionalAttributes": false
+            }
+          },
+          "UserGroup": {},
+          "User": {
+            "memberOfTypes": ["UserGroup"],
+            "shape": {
+              "type": "Record",
+              "attributes": {
+                "department": { "type": "String" },
+                "jobLevel": { "type": "Long" },
+                "suspended": { "type": "Boolean" }
+              }
+            }
+          },
+          "Album": {
+            "memberOfTypes": ["Account", "Album"],
+            "shape": {
+              "type": "Record",
+              "attributes": {
+                "account": { "type": "Entity", "name": "Account" },
+                "owner": { "type": "Entity", "name": "User" },
+                "private": { "type": "Boolean" }
+              }
+            }
+          },
+          "Photo": {
+            "memberOfTypes": ["Account", "Album"],
+            "shape": {
+              "type": "Record",
+              "attributes": {
+                "account": { "type": "Entity", "name": "Account" },
+                "owner": { "type": "Entity", "name": "User" },
+                "filename": { "type": "String" },
+                "private": { "type": "Boolean" },
+                "labels": {
+                  "type": "Set",
+                  "element": { "type": "String" }
+                },
+                "sharedWith": {
+                  "type": "Set",
+                  "element": { "type": "Entity", "name": "User" },
+                  "required": false
+                }
+              }
+            }
+          }
+        },
+        "actions": {
+          "viewPhoto": {
+            "appliesTo": {
+              "principalTypes": ["User"],
+              "resourceTypes": ["Photo"],
+              "context": {
+                "type": "Record",
+                "attributes": {
+                  "network": { "type": "EntityOrCommon", "name": "RequestNetwork" },
+                  "quality_score": {
+                    "type": "Extension",
+                    "name": "decimal",
+                    "required": false
+                  }
+                }
+              }
+            }
+          },
+          "editPhoto": {
+            "appliesTo": {
+              "principalTypes": ["User"],
+              "resourceTypes": ["Photo"],
+              "context": {
+                "type": "Record",
+                "attributes": {
+                  "network": { "type": "RequestNetwork" }
+                }
+              }
+            }
+          },
+          "deletePhoto": {
+            "appliesTo": {
+              "principalTypes": ["User"],
+              "resourceTypes": ["Photo"],
+              "context": {
+                "type": "Record",
+                "attributes": {
+                  "network": { "type": "RequestNetwork" }
+                }
+              }
+            }
+          },
+          "listPhotos": {
+            "appliesTo": {
+              "principalTypes": ["User"],
+              "resourceTypes": ["Album"],
+              "context": {
+                "type": "Record",
+                "attributes": {
+                  "network": { "type": "EntityOrCommon", "name": "RequestNetwork" }
+                }
+              }
+            }
+          },
+          "uploadPhoto": {
+            "appliesTo": {
+              "principalTypes": ["User"],
+              "resourceTypes": ["Album"],
+              "context": {
+                "type": "Record",
+                "attributes": {
+                  "network": { "type": "EntityOrCommon", "name": "RequestNetwork" },
+                  "filetype": { "type": "String" },
+                  "filesize_mb": { "type": "Long" }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    """
+}
+
+priv fn sjft_photoflash_policies() -> str {
+    """
+    @id("owner-full-access")
+    permit (
+        principal is PhotoFlash::User,
+        action in [
+            PhotoFlash::Action::"viewPhoto",
+            PhotoFlash::Action::"editPhoto",
+            PhotoFlash::Action::"deletePhoto",
+        ],
+        resource is PhotoFlash::Photo
+    )
+    when { resource.owner == principal };
+
+    @id("public-showcase-view")
+    @audit
+    permit (
+        principal is PhotoFlash::User in PhotoFlash::UserGroup::"photographers",
+        action == PhotoFlash::Action::"viewPhoto",
+        resource is PhotoFlash::Photo in PhotoFlash::Album::"public_showcase"
+    )
+    when {
+        (resource.filename like "*.jpg" || resource.filename like "*.png") &&
+        context has quality_score &&
+        context.quality_score.greaterThanOrEqual(decimal("0.80"))
+    };
+
+    @id("shared-photo-view")
+    permit (
+        principal is PhotoFlash::User,
+        action == PhotoFlash::Action::"viewPhoto",
+        resource is PhotoFlash::Photo
+    )
+    when {
+        resource has sharedWith &&
+        resource.sharedWith.contains(principal)
+    };
+
+    @id("corporate-upload")
+    permit (
+        principal is PhotoFlash::User,
+        action == PhotoFlash::Action::"uploadPhoto",
+        resource is PhotoFlash::Album
+    )
+    when {
+        context has network &&
+        context.network.source_ip.isInRange(ip("10.0.0.0/8"))
+    }
+    when {
+        (["JPEG", "PNG"].contains(context.filetype) && context.filesize_mb <= 10) ||
+        (context.filetype == "RAW" &&
+         context.filesize_mb <= 100 &&
+         principal in PhotoFlash::UserGroup::"AVTeam")
+    };
+
+    @id("private-photo-forbid")
+    @advice("Only the photo owner or account admins may access private photos.")
+    forbid (
+        principal,
+        action,
+        resource is PhotoFlash::Photo
+    )
+    when { resource.private }
+    unless {
+        resource.owner == principal ||
+        (resource has account.admins && resource.account.admins.contains(principal))
+    };
+
+    @id("require-auth-and-valid-source")
+    forbid (
+        principal is PhotoFlash::User,
+        action,
+        resource
+    )
+    unless {
+        context.network.authenticated &&
+        !principal.suspended &&
+        !(context.network.source_ip.isLoopback()) &&
+        !(context.network.source_ip.isMulticast())
+    };
+    """
+}
+
+priv fn sjft_photoflash_entities() -> str {
+    """
+    [
+      {
+        "uid": { "type": "PhotoFlash::UserGroup", "id": "photographers" },
+        "attrs": {},
+        "parents": []
+      },
+      {
+        "uid": { "type": "PhotoFlash::UserGroup", "id": "AVTeam" },
+        "attrs": {},
+        "parents": []
+      },
+      {
+        "uid": { "type": "PhotoFlash::User", "id": "alice" },
+        "attrs": {
+          "department": "Photography",
+          "jobLevel": 4,
+          "suspended": false
+        },
+        "parents": [
+          { "type": "PhotoFlash::UserGroup", "id": "photographers" },
+          { "type": "PhotoFlash::UserGroup", "id": "AVTeam" }
+        ]
+      },
+      {
+        "uid": { "type": "PhotoFlash::User", "id": "bob" },
+        "attrs": {
+          "department": "Engineering",
+          "jobLevel": 6,
+          "suspended": false
+        },
+        "parents": [
+          { "type": "PhotoFlash::UserGroup", "id": "photographers" }
+        ]
+      },
+      {
+        "uid": { "type": "PhotoFlash::Account", "id": "acme_media" },
+        "attrs": {
+          "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+          "admins": [{ "__entity": { "type": "PhotoFlash::User", "id": "bob" } }],
+          "suspended": false
+        },
+        "parents": []
+      },
+      {
+        "uid": { "type": "PhotoFlash::Album", "id": "public_showcase" },
+        "attrs": {
+          "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+          "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+          "private": false
+        },
+        "parents": [{ "type": "PhotoFlash::Account", "id": "acme_media" }]
+      },
+      {
+        "uid": { "type": "PhotoFlash::Photo", "id": "sunset.jpg" },
+        "attrs": {
+          "account": { "__entity": { "type": "PhotoFlash::Account", "id": "acme_media" } },
+          "owner": { "__entity": { "type": "PhotoFlash::User", "id": "bob" } },
+          "filename": "sunset.jpg",
+          "private": false,
+          "labels": ["landscape", "featured"]
+        },
+        "parents": [{ "type": "PhotoFlash::Album", "id": "public_showcase" }]
+      }
+    ]
+    """
+}
+
+priv fn sjft_photoflash_valid_request() -> str {
+    """
+    {
+      "principal": { "type": "PhotoFlash::User", "id": "alice" },
+      "action": { "type": "PhotoFlash::Action", "id": "viewPhoto" },
+      "resource": { "type": "PhotoFlash::Photo", "id": "sunset.jpg" },
+      "context": {
+        "network": {
+          "source_ip": { "__extn": { "fn": "ip", "arg": "10.24.0.15" } },
+          "authenticated": true
+        },
+        "quality_score": { "__extn": { "fn": "decimal", "arg": "0.95" } }
+      }
+    }
+    """
+}
+
+// ============================================================================
+// 1. Full PhotoFlash JSON schema parity tests
+// ============================================================================
+
+test "parse_schema auto-detects PhotoFlash JSON schema and matches cedarschema validation" {
+    let json_schema = parse_schema(sjft_photoflash_schema_json())?
+    let cedar_schema = parse_schema(sjft_photoflash_schema_cedar())?
+
+    assert json_schema.namespaces.len() == 1
+    assert json_schema.namespaces[0].name == ["PhotoFlash"]
+    assert Schema.has_entity_type(json_schema, sjft_path(["PhotoFlash"], "User"))
+    assert Schema.has_entity_type(json_schema, sjft_path(["PhotoFlash"], "Photo"))
+    assert Schema.has_entity_type(json_schema, sjft_path(["PhotoFlash"], "Album"))
+    assert Schema.has_action(json_schema, sjft_uid(["PhotoFlash"], "Action", "viewPhoto"))
+    assert Schema.has_action(json_schema, sjft_uid(["PhotoFlash"], "Action", "uploadPhoto"))
+
+    // Validate all PhotoFlash policies with 0 findings
+    let policies = parse_policy_set(sjft_photoflash_policies())?
+    assert validate_policies(policies, json_schema).is_empty()
+    assert validate_policies(policies, cedar_schema).is_empty()
+
+    // Valid request & entities produce Valid + identical Allow decision
+    let out_json = validate_eval_json(sjft_photoflash_entities(), sjft_photoflash_valid_request(), json_schema)?
+    let out_cedar = validate_eval_json(sjft_photoflash_entities(), sjft_photoflash_valid_request(), cedar_schema)?
+
+    let .Valid { store: s_json, request: r_json } = out_json else {
+        assert false
+        return
+    }
+    let .Valid { store: s_cedar, request: r_cedar } = out_cedar else {
+        assert false
+        return
+    }
+    let resp_json = authorize(policies, s_json, r_json)
+    let resp_cedar = authorize(policies, s_cedar, r_cedar)
+    assert resp_json.decision == .Allow
+    assert resp_json.decision == resp_cedar.decision
+
+    // Invalid request: missing required `network` context attr and wrong resource type
+    let bad_req = """
+    {
+      "principal": { "type": "PhotoFlash::User", "id": "alice" },
+      "action": { "type": "PhotoFlash::Action", "id": "viewPhoto" },
+      "resource": { "type": "PhotoFlash::Album", "id": "public_showcase" },
+      "context": {}
+    }
+    """
+    let inv_json = validate_eval_json(sjft_photoflash_entities(), bad_req, json_schema)?
+    let inv_cedar = validate_eval_json(sjft_photoflash_entities(), bad_req, cedar_schema)?
+    let .Invalid(fj) = inv_json else { assert false; return }
+    let .Invalid(fc) = inv_cedar else { assert false; return }
+    assert fj.len() == fc.len()
+    assert sjft_has_validation_code(fj, .IncompatibleResourceType)
+    assert sjft_has_validation_code(fj, .MissingRequiredContextAttr)
+    assert sjft_has_validation_code(fc, .IncompatibleResourceType)
+    assert sjft_has_validation_code(fc, .MissingRequiredContextAttr)
+}
+
+// ============================================================================
+// 2. Empty root namespace `""`, nested namespaces `App::Auth`, and empty `{}`
+// ============================================================================
+
+test "parse_schema_json supports empty schema, root namespace, and nested namespaces" {
+    let empty = parse_schema_json("{}")?
+    assert empty.namespaces.is_empty()
+
+    let src = """
+    {
+      "": {
+        "entityTypes": {
+          "GlobalUser": {},
+          "GlobalDoc": {}
+        },
+        "actions": {
+          "ping": {
+            "appliesTo": {
+              "principalTypes": ["GlobalUser"],
+              "resourceTypes": ["GlobalDoc"]
+            }
+          }
+        }
+      },
+      "App::Auth": {
+        "entityTypes": {
+          "Session": {
+            "shape": {
+              "type": "Record",
+              "attributes": {
+                "actor": { "type": "Entity", "name": "GlobalUser" }
+              }
+            }
+          },
+          "Token": {
+            "memberOfTypes": ["Session"]
+          }
+        },
+        "actions": {
+          "verify": {
+            "appliesTo": {
+              "principalTypes": ["Token"],
+              "resourceTypes": ["Session"]
+            }
+          }
+        }
+      }
+    }
+    """
+    let schema = parse_schema(src)?
+    assert schema.namespaces.len() == 2
+    assert schema.namespaces[0].name.is_empty()
+    assert schema.namespaces[1].name == ["App", "Auth"]
+
+    assert Schema.has_entity_type(schema, Path.single("GlobalUser"))
+    assert Schema.has_entity_type(schema, sjft_path(["App", "Auth"], "Session"))
+    assert Schema.has_entity_type(schema, sjft_path(["App", "Auth"], "Token"))
+    assert Schema.has_action(schema, sjft_uid([], "Action", "ping"))
+    assert Schema.has_action(schema, sjft_uid(["App", "Auth"], "Action", "verify"))
+
+    // Unqualified names inside `App::Auth` qualify to `App::Auth::*`
+    let token = schema.namespaces[1].entity_types[1]
+    assert token.member_of == [sjft_path(["App", "Auth"], "Session")]
+    let verify = schema.namespaces[1].actions[0]
+    let .Some(at) = verify.applies_to else { assert false; return }
+    assert at.principal_types == [sjft_path(["App", "Auth"], "Token")]
+    assert at.resource_types == [sjft_path(["App", "Auth"], "Session")]
+}
+
+// ============================================================================
+// 3. Common types (chained aliases), Record options, Set, Entity, EntityOrCommon, Extensions
+// ============================================================================
+
+test "parse_schema_json handles chained commonTypes, Record options, extensions, and __cedar builtins" {
+    let src = """
+    {
+      "Acme": {
+        "commonTypes": {
+          "Alias2": { "type": "EntityOrCommon", "name": "Alias1" },
+          "Alias1": { "type": "BaseShape" },
+          "BaseShape": {
+            "attributes": {
+              "ip": { "name": "ipaddr", "type": "Extension" },
+              "price": { "type": "Extension", "name": "__cedar::decimal", "required": false },
+              "created": { "type": "Extension", "name": "datetime" },
+              "ttl": { "type": "Extension", "name": "duration", "required": false },
+              "note": { "type": "EntityOrCommon", "name": "__cedar::String", "required": false },
+              "count": { "type": "EntityOrCommon", "name": "__cedar::Long" },
+              "enabled": { "type": "EntityOrCommon", "name": "__cedar::Bool" },
+              "src_ip": { "type": "EntityOrCommon", "name": "__cedar::ipaddr", "required": false },
+              "rate": { "type": "EntityOrCommon", "name": "__cedar::decimal", "required": false },
+              "ts": { "type": "EntityOrCommon", "name": "__cedar::datetime", "required": false },
+              "span": { "type": "EntityOrCommon", "name": "__cedar::duration", "required": false },
+              "matrix": {
+                "element": {
+                  "type": "Set",
+                  "element": { "type": "String" }
+                },
+                "type": "Set"
+              }
+            },
+            "additionalAttributes": true,
+            "type": "Record"
+          },
+          "CtxAlias": { "type": "EntityOrCommon", "name": "CtxRec" },
+          "CtxRec": {
+            "type": "Record",
+            "attributes": {
+              "req_id": { "type": "String" },
+              "debug": { "required": false, "type": "Boolean" }
+            },
+            "additionalAttributes": true
+          }
+        },
+        "entityTypes": {
+          "Item": {
+            "shape": { "type": "EntityOrCommon", "name": "Alias2" }
+          },
+          "User": {
+            "shape": { "type": "BaseShape" }
+          }
+        },
+        "actions": {
+          "inspect": {
+            "appliesTo": {
+              "principalTypes": ["User"],
+              "resourceTypes": ["Item"],
+              "context": { "type": "CtxAlias" }
+            },
+            "attributes": { "cost": 1, "tags": ["read", "safe"], "meta": null },
+            "annotations": { "doc": "Inspect an item" }
+          }
+        }
+      }
+    }
+    """
+
+    let schema = parse_schema_json(src)?
+    let ns = schema.namespaces[0]
+    assert ns.common_types.len() == 5
+
+    // Verify chained alias expansion on Item.shape (`Alias2 -> Alias1 -> BaseShape`)
+    let item = ns.entity_types[0]
+    assert item.name == "Item"
+    assert item.attrs.len() == 12
+    assert item.attrs[0] == AttrDecl { name: "ip", optional: false, ty: .Extension("ipaddr") }
+    assert item.attrs[1] == AttrDecl { name: "price", optional: true, ty: .Extension("decimal") }
+    assert item.attrs[2] == AttrDecl { name: "created", optional: false, ty: .Extension("datetime") }
+    assert item.attrs[3] == AttrDecl { name: "ttl", optional: true, ty: .Extension("duration") }
+    assert item.attrs[4] == AttrDecl { name: "note", optional: true, ty: .String }
+    assert item.attrs[5] == AttrDecl { name: "count", optional: false, ty: .Long }
+    assert item.attrs[6] == AttrDecl { name: "enabled", optional: false, ty: .Bool }
+    assert item.attrs[7] == AttrDecl { name: "src_ip", optional: true, ty: .Extension("ipaddr") }
+    assert item.attrs[8] == AttrDecl { name: "rate", optional: true, ty: .Extension("decimal") }
+    assert item.attrs[9] == AttrDecl { name: "ts", optional: true, ty: .Extension("datetime") }
+    assert item.attrs[10] == AttrDecl { name: "span", optional: true, ty: .Extension("duration") }
+    assert item.attrs[11] == AttrDecl {
+        name: "matrix",
+        optional: false,
+        ty: .Set(Box.new(SchemaType.Set(Box.new(SchemaType.String)))),
+    }
+
+    // Verify shorthand shape expansion on User.shape (`BaseShape`)
+    let user = ns.entity_types[1]
+    assert user.attrs == item.attrs
+
+    // Verify chained alias expansion on action `context` (`CtxAlias -> CtxRec`)
+    let act = ns.actions[0]
+    let .Some(at) = act.applies_to else { assert false; return }
+    assert at.context_attrs.len() == 2
+    assert at.context_attrs[0] == AttrDecl { name: "req_id", optional: false, ty: .String }
+    assert at.context_attrs[1] == AttrDecl { name: "debug", optional: true, ty: .Bool }
+
+    // Validate concrete entity + request with all extension types
+    let entities = """
+    [
+      {
+        "uid": { "type": "Acme::User", "id": "u1" },
+        "attrs": {
+          "ip": "10.0.0.1",
+          "created": "2026-01-01T00:00:00Z",
+          "count": 7,
+          "enabled": true,
+          "matrix": [["a", "b"]]
+        },
+        "parents": []
+      },
+      {
+        "uid": { "type": "Acme::Item", "id": "i1" },
+        "attrs": {
+          "ip": "192.168.1.1",
+          "price": "19.99",
+          "created": "2026-01-02T12:30:00Z",
+          "ttl": "1h30m",
+          "count": 1,
+          "enabled": false,
+          "matrix": []
+        },
+        "parents": []
+      }
+    ]
+    """
+    let req = """
+    {
+      "principal": { "type": "Acme::User", "id": "u1" },
+      "action": { "type": "Acme::Action", "id": "inspect" },
+      "resource": { "type": "Acme::Item", "id": "i1" },
+      "context": { "req_id": "r-42" }
+    }
+    """
+    let out = validate_eval_json(entities, req, schema)?
+    assert out is .Valid { .. }
+}
+
+// ============================================================================
+// 4. Enum entity types and entity tags (enforced by validate_entities)
+// ============================================================================
+
+test "parse_schema_json supports enum entity types and entity tags enforced by validate_entities" {
+    let src = """
+    {
+      "Sec": {
+        "entityTypes": {
+          "Role": {
+            "enum": ["admin", "editor", "viewer"],
+            "annotations": { "doc": "Fixed role set" }
+          },
+          "User": {
+            "shape": {
+              "type": "Record",
+              "attributes": {
+                "role": { "type": "Entity", "name": "Role" }
+              }
+            },
+            "tags": { "type": "Set", "element": { "type": "String" } }
+          },
+          "Doc": {
+            "tags": { "type": "String" }
+          }
+        },
+        "actions": {
+          "read": {
+            "appliesTo": {
+              "principalTypes": ["User"],
+              "resourceTypes": ["Doc"]
+            }
+          }
+        }
+      }
+    }
+    """
+    let schema = parse_schema(src)?
+
+    // Check parsed AST fields directly
+    let role_decl = schema.namespaces[0].entity_types[0]
+    assert role_decl.enum_choices == .Some(["admin", "editor", "viewer"])
+    let user_decl = schema.namespaces[0].entity_types[1]
+    assert user_decl.tags == .Some(.Set(Box.new(SchemaType.String)))
+    let doc_decl = schema.namespaces[0].entity_types[2]
+    assert doc_decl.tags == .Some(.String)
+
+    // Valid entities pass strict validation
+    let good_entities = """
+    [
+      {
+        "uid": { "type": "Sec::Role", "id": "admin" },
+        "attrs": {},
+        "parents": []
+      },
+      {
+        "uid": { "type": "Sec::User", "id": "alice" },
+        "attrs": { "role": { "type": "Sec::Role", "id": "editor" } },
+        "parents": [],
+        "tags": { "teams": ["core", "sec"] }
+      },
+      {
+        "uid": { "type": "Sec::Doc", "id": "d1" },
+        "attrs": {},
+        "parents": [],
+        "tags": { "classification": "public" }
+      }
+    ]
+    """
+    let good_req = """
+    {
+      "principal": { "type": "Sec::User", "id": "alice" },
+      "action": { "type": "Sec::Action", "id": "read" },
+      "resource": { "type": "Sec::Doc", "id": "d1" },
+      "context": {}
+    }
+    """
+    assert validate_eval_json(good_entities, good_req, schema)? is .Valid { .. }
+
+    // Invalid enum ID, wrong tag type, and tag on entity without `tags`
+    let bad_entities = """
+    [
+      {
+        "uid": { "type": "Sec::Role", "id": "superadmin" },
+        "attrs": {},
+        "parents": [],
+        "tags": { "oops": "nope" }
+      },
+      {
+        "uid": { "type": "Sec::Doc", "id": "d2" },
+        "attrs": {},
+        "parents": [],
+        "tags": { "classification": 404 }
+      }
+    ]
+    """
+    let out = validate_eval_json(bad_entities, good_req, schema)?
+    let .Invalid(findings) = out else {
+        assert false
+        return
+    }
+    assert sjft_has_validation_code(findings, .InvalidEnumEntityId)
+    assert sjft_has_validation_code(findings, .UnexpectedEntityTag)
+    assert sjft_has_validation_code(findings, .TypeMismatch)
+}
+
+// ============================================================================
+// 5. Action memberOf hierarchies (omitted type, unqualified type, qualified type)
+// ============================================================================
+
+test "parse_schema_json resolves action memberOf hierarchies with omitted and explicit types" {
+    let src = """
+    {
+      "Base": {
+        "actions": {
+          "GlobalRead": {}
+        }
+      },
+      "Org": {
+        "entityTypes": {
+          "User": {},
+          "Doc": {}
+        },
+        "actions": {
+          "AllActions": {},
+          "ReadActions": {
+            "memberOf": [
+              { "id": "AllActions" },
+              { "id": "GlobalRead", "type": "Base::Action" }
+            ]
+          },
+          "ViewDoc": {
+            "memberOf": [
+              { "id": "ReadActions", "type": "Action" }
+            ],
+            "appliesTo": {
+              "principalTypes": ["User"],
+              "resourceTypes": ["Doc"]
+            }
+          }
+        }
+      }
+    }
+    """
+    let schema = parse_schema(src)?
+
+    let org = schema.namespaces[1]
+    assert org.actions[1].member_of == [
+        sjft_uid(["Org"], "Action", "AllActions"),
+        sjft_uid(["Base"], "Action", "GlobalRead"),
+    ]
+    assert org.actions[2].member_of == [
+        sjft_uid(["Org"], "Action", "ReadActions"),
+    ]
+
+    // Verify action hierarchy in EntityStore.add_schema_actions
+    let store = EntityStore.new()
+    store.add_schema_actions(schema)
+    assert store.is_in(sjft_uid(["Org"], "Action", "ViewDoc"), sjft_uid(["Org"], "Action", "ReadActions"))
+    assert store.is_in(sjft_uid(["Org"], "Action", "ViewDoc"), sjft_uid(["Org"], "Action", "AllActions"))
+    assert store.is_in(sjft_uid(["Org"], "Action", "ViewDoc"), sjft_uid(["Base"], "Action", "GlobalRead"))
+
+    // Verify validate_policies respects action hierarchy descendants
+    let ok_pols = parse_policy_set("""
+        permit(
+            principal is Org::User,
+            action in Base::Action::"GlobalRead",
+            resource is Org::Doc
+        );
+    """)?
+    assert validate_policies(ok_pols, schema).is_empty()
+
+    let bad_pols = parse_policy_set("""
+        permit(
+            principal is Org::Doc,
+            action in Org::Action::"AllActions",
+            resource is Org::Doc
+        );
+    """)?
+    let findings = validate_policies(bad_pols, schema)
+    assert findings.len() == 1
+    assert findings[0].code == .IncompatiblePrincipal
+}
+
+// ============================================================================
+// 6. Error cases: malformed JSON, invalid types, missing fields, bad shapes
+// ============================================================================
+
+test "parse_schema_json rejects malformed JSON and non-object roots" {
+    assert (try parse_schema_json("")).is_err()
+    assert (try parse_schema_json("   ")).is_err()
+    assert (try parse_schema_json("[]")).is_err()
+    assert (try parse_schema_json("123")).is_err()
+    assert (try parse_schema_json("\"hello\"")).is_err()
+    assert (try parse_schema_json("true")).is_err()
+    assert (try parse_schema_json("null")).is_err()
+    assert (try parse_schema_json("{")).is_err()
+    assert (try parse_schema_json("{\"\": {},}")).is_err()
+    assert (try parse_schema_json("{} trailing")).is_err()
+    assert (try parse_schema_json("{\"unterminated")).is_err()
+
+    // parse_schema auto-dispatch converts SchemaError into ParseError
+    assert (try parse_schema("  { bad json")).is_err()
+}
+
+test "parse_schema_json rejects unknown types, missing required fields, and invalid attributes" {
+    // Unknown "type"
+    let r_unknown_ty = try parse_schema_json("""
+    {
+      "": {
+        "entityTypes": {
+          "User": {
+            "shape": {
+              "type": "Record",
+              "attributes": {
+                "x": { "type": "Integer" }
+              }
+            }
+          }
+        }
+      }
+    }
+    """)
+    assert r_unknown_ty.is_err()
+
+    // Missing "element" on Set
+    let r_missing_elem = try parse_schema_json("""
+    {
+      "": {
+        "entityTypes": {
+          "User": {
+            "shape": {
+              "type": "Record",
+              "attributes": {
+                "tags": { "type": "Set" }
+              }
+            }
+          }
+        }
+      }
+    }
+    """)
+    assert r_missing_elem.is_err()
+
+    // Missing "attributes" on Record
+    let r_missing_attrs = try parse_schema_json("""
+    {
+      "": {
+        "entityTypes": {
+          "User": {
+            "shape": { "type": "Record" }
+          }
+        }
+      }
+    }
+    """)
+    assert r_missing_attrs.is_err()
+
+    // Invalid "required" type (string instead of bool)
+    let r_bad_req = try parse_schema_json("""
+    {
+      "": {
+        "entityTypes": {
+          "User": {
+            "shape": {
+              "type": "Record",
+              "attributes": {
+                "name": { "type": "String", "required": "yes" }
+              }
+            }
+          }
+        }
+      }
+    }
+    """)
+    assert r_bad_req.is_err()
+
+    // Invalid "additionalAttributes" type
+    let r_bad_addl = try parse_schema_json("""
+    {
+      "": {
+        "entityTypes": {
+          "User": {
+            "shape": {
+              "type": "Record",
+              "attributes": {},
+              "additionalAttributes": "false"
+            }
+          }
+        }
+      }
+    }
+    """)
+    assert r_bad_addl.is_err()
+
+    // "required" disallowed outside record attribute
+    let r_req_top = try parse_schema_json("""
+    {
+      "": {
+        "commonTypes": {
+          "T": { "type": "String", "required": false }
+        }
+      }
+    }
+    """)
+    assert r_req_top.is_err()
+
+    // Unknown extension type
+    let r_bad_ext = try parse_schema_json("""
+    {
+      "": {
+        "commonTypes": {
+          "T": { "type": "Extension", "name": "regex" }
+        }
+      }
+    }
+    """)
+    assert r_bad_ext.is_err()
+
+    // Non-Record entity shape and commonType shape pointing to non-Record
+    let r_prim_shape = try parse_schema_json("""
+    {
+      "": {
+        "entityTypes": {
+          "User": { "shape": { "type": "String" } }
+        }
+      }
+    }
+    """)
+    assert r_prim_shape.is_err()
+
+    let r_ct_non_rec_shape = try parse_schema_json("""
+    {
+      "": {
+        "commonTypes": { "Str": { "type": "String" } },
+        "entityTypes": {
+          "User": { "shape": { "type": "Str" } }
+        }
+      }
+    }
+    """)
+    assert r_ct_non_rec_shape.is_err()
+
+    // Enum errors: empty array, or combined with shape
+    let r_empty_enum = try parse_schema_json("""
+    { "": { "entityTypes": { "Role": { "enum": [] } } } }
+    """)
+    assert r_empty_enum.is_err()
+
+    let r_enum_with_shape = try parse_schema_json("""
+    {
+      "": {
+        "entityTypes": {
+          "Role": {
+            "enum": ["a"],
+            "shape": { "type": "Record", "attributes": {} }
+          }
+        }
+      }
+    }
+    """)
+    assert r_enum_with_shape.is_err()
+
+    // Invalid namespace name and reserved `__cedar`
+    assert (try parse_schema_json("{ \"::A\": {} }")).is_err()
+    assert (try parse_schema_json("{ \"A::\": {} }")).is_err()
+    assert (try parse_schema_json("{ \"__cedar\": {} }")).is_err()
+
+    // Action memberOf missing id
+    let r_act_no_id = try parse_schema_json("""
+    {
+      "": {
+        "actions": {
+          "view": { "memberOf": [{ "type": "Action" }] }
+        }
+      }
+    }
+    """)
+    assert r_act_no_id.is_err()
+
+    // Duplicate keys in schema JSON objects
+    assert (try parse_schema_json("{ \"A\": {}, \"A\": {} }")).is_err()
+    assert (try parse_schema_json("{ \"\": { \"entityTypes\": { \"U\": {}, \"U\": {} } } }")).is_err()
+    assert (try parse_schema_json("{ \"\": { \"entityTypes\": { \"U\": { \"shape\": { \"type\": \"Record\", \"attributes\": { \"a\": { \"type\": \"String\" }, \"a\": { \"type\": \"Long\" } } } } } } }")).is_err()
+}
+
+test "parse_schema_json supports cross-namespace commonTypes, escaped action names, and leading whitespace" {
+    let src = "  \n\t {\n      \"Shared\": {\n        \"commonTypes\": {\n          \"Ip\": { \"type\": \"EntityOrCommon\", \"name\": \"ipaddr\" },\n          \"Meta\": {\n            \"type\": \"Record\",\n            \"attributes\": {\n              \"origin\": { \"type\": \"EntityOrCommon\", \"name\": \"Ip\" }\n            }\n          }\n        }\n      },\n      \"App\": {\n        \"entityTypes\": {\n          \"User\": { \"shape\": { \"type\": \"Shared::Meta\" } }\n        },\n        \"actions\": {\n          \"read\\u0021\": {\n            \"appliesTo\": {\n              \"principalTypes\": [\"User\"],\n              \"resourceTypes\": [\"User\"],\n              \"context\": { \"type\": \"EntityOrCommon\", \"name\": \"Shared::Meta\" }\n            }\n          }\n        }\n      }\n    }"
+
+    let schema = parse_schema(src)?
+    assert Schema.has_action(schema, sjft_uid(["App"], "Action", "read!"))
+    let user = schema.namespaces[1].entity_types[0]
+    assert user.attrs.len() == 1
+    assert user.attrs[0] == AttrDecl {
+        name: "origin",
+        optional: false,
+        ty: .TypeRef(sjft_path(["Shared"], "Ip")),
+    }
+
+    let entities = """
+    [
+      {
+        "uid": { "type": "App::User", "id": "u1" },
+        "attrs": { "origin": "10.0.0.5" },
+        "parents": []
+      }
+    ]
+    """
+    let req = """
+    {
+      "principal": { "type": "App::User", "id": "u1" },
+      "action": { "type": "App::Action", "id": "read!" },
+      "resource": { "type": "App::User", "id": "u1" },
+      "context": { "origin": "10.0.0.6" }
+    }
+    """
+    assert validate_eval_json(entities, req, schema)? is .Valid { .. }
+}
+
